@@ -444,3 +444,92 @@ func TestReplayHiddenCapsLargeLogs(t *testing.T) {
 		t.Fatal("replay should keep head and tail")
 	}
 }
+
+func TestOfficialCatalog(t *testing.T) {
+	seen := map[string]bool{}
+	for _, g := range OfficialGames {
+		if g.Name == "" || g.Title == "" {
+			t.Fatalf("empty catalog entry: %+v", g)
+		}
+		if seen[g.Name] {
+			t.Fatalf("duplicate official game %q", g.Name)
+		}
+		seen[g.Name] = true
+		urls, ok := RepoURLs(g.Name)
+		if !ok || len(urls) == 0 {
+			t.Fatalf("RepoURLs(%q) missing", g.Name)
+		}
+		if !strings.HasSuffix(urls[0], "/kaula-game-"+g.Name+".git") {
+			t.Fatalf("unexpected repo url: %v", urls)
+		}
+		if _, ok := LookupOfficial("kaula-game-" + g.Name); !ok {
+			t.Fatalf("LookupOfficial prefix form failed for %q", g.Name)
+		}
+	}
+	if _, ok := RepoURLs("no-such-game"); ok {
+		t.Fatal("unknown game must not resolve")
+	}
+}
+
+func TestParseRequestFlagsAndConfig(t *testing.T) {
+	dir := t.TempDir()
+	oldwd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(oldwd)
+
+	t.Setenv(EnvEnabled, "")
+	t.Setenv(EnvGame, "")
+	t.Setenv(EnvThreshold, "")
+
+	// 默认关闭
+	if _, ok := parseRequest([]string{"main.kl"}, nil, nil, nil); ok {
+		t.Fatal("arcade must be off by default")
+	}
+	// 显式启用 + 默认阈值
+	req, ok := parseRequest([]string{"--arcade", "main.kl"}, nil, nil, nil)
+	if !ok || req.Threshold != DefaultThreshold || req.Game != "" || !req.Explicit {
+		t.Fatalf("unexpected request: %+v ok=%v", req, ok)
+	}
+	// 指定游戏 + 阈值 + cc
+	req, ok = parseRequest([]string{"--arcade-game", "snake", "--arcade-threshold", "5", "--cc", "gcc", "main.kl"}, nil, nil, nil)
+	if !ok || req.Game != "snake" || req.Threshold != 5*time.Second || req.CC != "gcc" {
+		t.Fatalf("unexpected request: %+v ok=%v", req, ok)
+	}
+	// 子命令 / 非编译命令不包装
+	for _, args := range [][]string{
+		{"--arcade", "pkg", "add", "x"},
+		{"--arcade", "arcade", "list"},
+		{"--arcade", "--version"},
+		{"--arcade", "--init"},
+		{"--arcade", "--cache-stats"},
+	} {
+		if _, ok := parseRequest(args, nil, nil, nil); ok {
+			t.Fatalf("must not supervise %v", args)
+		}
+	}
+	// 没有 .kl 输入不包装
+	if _, ok := parseRequest([]string{"--arcade"}, nil, nil, nil); ok {
+		t.Fatal("must not supervise without .kl input")
+	}
+
+	// 环境变量
+	t.Setenv(EnvEnabled, "1")
+	t.Setenv(EnvGame, "2048")
+	t.Setenv(EnvThreshold, "3")
+	req, ok = parseRequest([]string{"main.kl"}, nil, nil, nil)
+	if !ok || req.Game != "2048" || req.Threshold != 3*time.Second {
+		t.Fatalf("env not applied: %+v ok=%v", req, ok)
+	}
+
+	// kaula.json
+	t.Setenv(EnvEnabled, "")
+	t.Setenv(EnvGame, "")
+	t.Setenv(EnvThreshold, "")
+	os.WriteFile(filepath.Join(dir, "kaula.json"), []byte(`{"arcade":true,"arcade_game":"breakout","arcade_threshold_sec":7}`), 0o644)
+	req, ok = parseRequest([]string{"main.kl"}, nil, nil, nil)
+	if !ok || req.Game != "breakout" || req.Threshold != 7*time.Second {
+		t.Fatalf("config not applied: %+v ok=%v", req, ok)
+	}
+}
