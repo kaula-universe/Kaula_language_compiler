@@ -140,11 +140,11 @@ enum Color {
 
 ```kla
 // 单行
-let add = fn(x: i32, y: i32) i32 { x + y }
+auto add = fn(x: i32, y: i32) i32 { return x + y }
 
 // 多行
-let process = fn(data: Slice[i32]) {
-    for item in data {
+auto process = fn(n: i64) {
+    for item in range(n) {
         // ...
     }
 }
