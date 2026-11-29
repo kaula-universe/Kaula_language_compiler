@@ -163,3 +163,86 @@ Kaula 的 `import` 语句按以下顺序查找模块：
 ## 完整示例
 
 参见 [examples/hello.kl](examples/hello.kl) 和 [examples/variables.kl](examples/variables.kl)。
+
+### std.serialize — 二进制序列化（Tagged Binary Format）
+
+`Serializer` 写 / `Deserializer` 读，载荷为带类型标签的二进制流
+（nil=0xc0、tag=0xc1 等标记，见 `std/serialize/serialize.c` 头注释）。
+签名共 45 个（`compiler/stdlib.json` `std.serialize`），覆盖标量、字符串、
+二进制、数组、map、tag 与文件 IO。
+
+```kaula
+import std.io
+import std.string
+import std.serialize
+
+fn main() {
+    Serializer* s = std.serialize.serializer_create()
+    std.serialize.serializer_write_i64(s, 42)
+    std.serialize.serializer_write_string(s, "kaula")
+    std.serialize.serializer_begin_map(s, 1)
+    std.serialize.serializer_write_key(s, "pi")
+    std.serialize.serializer_write_f64(s, 3.14)
+
+    u64 len = 0
+    u8* buf = std.serialize.serializer_get_buffer(s, &len)
+    bool ok = std.serialize.serializer_to_file(s, "/tmp/data.bin")
+    std.serialize.serializer_destroy(s)
+
+    Deserializer* d = std.serialize.deserializer_create(buf, len)
+    i64 v = std.serialize.deserializer_read_i64(d)
+    String text = std.serialize.deserializer_read_string(d)   # 独立载荷，作用域回收
+    std.serialize.deserializer_destroy(d)
+    std.io.println(v, " ", text, " saved=", ok)
+}
+```
+
+要点：
+
+- **读出顺序必须与写入顺序严格一致**（流式格式，无字段名索引；map 用
+  `deserializer_read_key` 读键、紧随其后的 read_* 读值）；
+- `deserializer_read_string` / `read_key` / `read_tag` 返回的 `String`
+  拥有独立载荷，作用域出口自动回收；
+- `deserializer_is_null` / `peek_type` 是 **peek（不消费游标）**；
+  `deserializer_at_end` 判断游标是否到末尾；
+- 未知级别/类型回退：`deserializer_peek_type` 对未知 tag 返回
+  `SER_NULL`（序数 0），`SerializeType` 各枚举序数见 `serialize.h`。
+
+### std.logging — 日志
+
+19 个函数（`compiler/stdlib.json` `std.logging`）。API 为**定长签名**
+（Kaula 无法调用 C varargs，见 known-limitations §1），消息由调用方用
+`std.string` 拼接。
+
+```kaula
+import std.logging
+import std.string
+
+fn main() {
+    Logger* logger = std.logging.logger_create()
+    std.logging.logger_set_level(logger, 1)               # 0=DEBUG 1=INFO 2=WARN 3=ERROR 4=FATAL
+    std.logging.logger_set_file(logger, "/tmp/app.log")   # 打开文件并启用文件输出
+    std.logging.logger_enable_color(logger, true)         # console ANSI 配色
+
+    std.logging.logger_info(logger, "net", "server started")
+    std.logging.logger_warn(logger, "net", std.string.concat(std.string.create("retry "), std.string.create("x3")))
+    std.logging.logger_log_at(logger, 3, "net", "main.kl", 42, "connection refused")
+
+    std.logging.logger_destroy(logger)
+
+    # 全局 logger：log_init 幂等；log_shutdown 销毁并置空
+    std.logging.log_init()
+    std.logging.logger_info(std.logging.log_global_logger(), "app", "hello")
+    std.logging.log_shutdown()
+}
+```
+
+要点：
+
+- 级别过滤：低于 `min_level` 的记录直接丢弃（`logger_debug` 在默认 INFO
+  级下不输出）；
+- 输出行格式：`[时间] [级别] [模块] 消息 (file:line)`；级别列宽 5 对齐；
+- `logger_set_file` 打开文件并把 `file_output` 置位；`log_level_to_string`
+  返回静态字符串（零拷贝视图）；
+- **单写者假设**（与 `std.task` 的队列同级约束）：多线程请各自持有独立
+  Logger；分配走 KMM，`logger_destroy` 归还（TLAB 载荷随作用域回收）。

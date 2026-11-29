@@ -3958,17 +3958,118 @@
   "std.logging": {
     "header": "std/logging/logging.h",
     "types": {
-      "LogLevel": {
-        "fields": [
-          "LOG_LEVEL_DEBUG",
-          "LOG_LEVEL_INFO",
-          "LOG_LEVEL_WARN",
-          "LOG_LEVEL_ERROR",
-          "LOG_LEVEL_FATAL"
-        ]
-      },
+      "LogLevel": {},
+      "LogEntry": {},
       "Logger": {}
-    }
+    },
+    "logger_create": {
+      "return": "Logger*"
+    },
+    "logger_destroy": {
+      "args": [
+        "Logger*"
+      ]
+    },
+    "logger_set_level": {
+      "args": [
+        "Logger*",
+        "LogLevel"
+      ]
+    },
+    "logger_set_file": {
+      "args": [
+        "Logger*",
+        "const char*"
+      ]
+    },
+    "logger_enable_console": {
+      "args": [
+        "Logger*",
+        "bool_t"
+      ]
+    },
+    "logger_enable_file": {
+      "args": [
+        "Logger*",
+        "bool_t"
+      ]
+    },
+    "logger_enable_color": {
+      "args": [
+        "Logger*",
+        "bool_t"
+      ]
+    },
+    "logger_log_at": {
+      "args": [
+        "Logger*",
+        "LogLevel",
+        "const char*",
+        "const char*",
+        "int",
+        "const char*"
+      ]
+    },
+    "logger_log": {
+      "args": [
+        "Logger*",
+        "LogLevel",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "logger_debug": {
+      "args": [
+        "Logger*",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "logger_info": {
+      "args": [
+        "Logger*",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "logger_warn": {
+      "args": [
+        "Logger*",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "logger_error": {
+      "args": [
+        "Logger*",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "logger_fatal": {
+      "args": [
+        "Logger*",
+        "const char*",
+        "const char*"
+      ]
+    },
+    "log_level_to_string": {
+      "args": [
+        "LogLevel"
+      ],
+      "return": "const char*"
+    },
+    "log_level_from_string": {
+      "args": [
+        "const char*"
+      ],
+      "return": "LogLevel"
+    },
+    "log_global_logger": {
+      "return": "Logger*"
+    },
+    "log_init": {},
+    "log_shutdown": {}
   },
   "std.testing": {
     "header": "std/testing/testing.h",
@@ -5373,7 +5474,281 @@
     }
   },
   "std.serialize": {
-    "header": "serialize/serialize.h"
+    "header": "serialize/serialize.h",
+    "types": {
+      "Serializer": {},
+      "Deserializer": {},
+      "SerializeType": {}
+    },
+    "serializer_create": {
+      "return": "Serializer*"
+    },
+    "serializer_destroy": {
+      "args": [
+        "Serializer*"
+      ]
+    },
+    "serializer_write_bool": {
+      "args": [
+        "Serializer*",
+        "bool_t"
+      ]
+    },
+    "serializer_write_i8": {
+      "args": [
+        "Serializer*",
+        "i8"
+      ]
+    },
+    "serializer_write_i16": {
+      "args": [
+        "Serializer*",
+        "i16"
+      ]
+    },
+    "serializer_write_i32": {
+      "args": [
+        "Serializer*",
+        "i32"
+      ]
+    },
+    "serializer_write_i64": {
+      "args": [
+        "Serializer*",
+        "i64"
+      ]
+    },
+    "serializer_write_u8": {
+      "args": [
+        "Serializer*",
+        "u8"
+      ]
+    },
+    "serializer_write_u16": {
+      "args": [
+        "Serializer*",
+        "u16"
+      ]
+    },
+    "serializer_write_u32": {
+      "args": [
+        "Serializer*",
+        "u32"
+      ]
+    },
+    "serializer_write_u64": {
+      "args": [
+        "Serializer*",
+        "u64"
+      ]
+    },
+    "serializer_write_f32": {
+      "args": [
+        "Serializer*",
+        "f32"
+      ]
+    },
+    "serializer_write_f64": {
+      "args": [
+        "Serializer*",
+        "f64"
+      ]
+    },
+    "serializer_write_string": {
+      "args": [
+        "Serializer*",
+        "const char*"
+      ]
+    },
+    "serializer_write_binary": {
+      "args": [
+        "Serializer*",
+        "const void*",
+        "size_t"
+      ]
+    },
+    "serializer_write_null": {
+      "args": [
+        "Serializer*"
+      ]
+    },
+    "serializer_begin_array": {
+      "args": [
+        "Serializer*",
+        "size_t"
+      ]
+    },
+    "serializer_begin_map": {
+      "args": [
+        "Serializer*",
+        "size_t"
+      ]
+    },
+    "serializer_write_key": {
+      "args": [
+        "Serializer*",
+        "const char*"
+      ]
+    },
+    "serializer_write_tag": {
+      "args": [
+        "Serializer*",
+        "const char*"
+      ]
+    },
+    "serializer_get_buffer": {
+      "args": [
+        "Serializer*",
+        "size_t*"
+      ],
+      "return": "u8*"
+    },
+    "deserializer_create": {
+      "args": [
+        "const u8*",
+        "size_t"
+      ],
+      "return": "Deserializer*"
+    },
+    "deserializer_destroy": {
+      "args": [
+        "Deserializer*"
+      ]
+    },
+    "deserializer_read_bool": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "bool_t"
+    },
+    "deserializer_read_i8": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "i8"
+    },
+    "deserializer_read_i16": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "i16"
+    },
+    "deserializer_read_i32": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "i32"
+    },
+    "deserializer_read_i64": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "i64"
+    },
+    "deserializer_read_u8": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "u8"
+    },
+    "deserializer_read_u16": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "u16"
+    },
+    "deserializer_read_u32": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "u32"
+    },
+    "deserializer_read_u64": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "u64"
+    },
+    "deserializer_read_f32": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "f32"
+    },
+    "deserializer_read_f64": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "f64"
+    },
+    "deserializer_read_string": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "String"
+    },
+    "deserializer_read_binary": {
+      "args": [
+        "Deserializer*",
+        "size_t*"
+      ],
+      "return": "void*"
+    },
+    "deserializer_peek_type": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "SerializeType"
+    },
+    "deserializer_begin_array": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "size_t"
+    },
+    "deserializer_begin_map": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "size_t"
+    },
+    "deserializer_read_key": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "String"
+    },
+    "deserializer_read_tag": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "String"
+    },
+    "deserializer_is_null": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "bool_t"
+    },
+    "deserializer_at_end": {
+      "args": [
+        "Deserializer*"
+      ],
+      "return": "bool_t"
+    },
+    "serializer_to_file": {
+      "args": [
+        "Serializer*",
+        "const char*"
+      ],
+      "return": "bool_t"
+    },
+    "deserializer_from_file": {
+      "args": [
+        "const char*"
+      ],
+      "return": "Deserializer*"
+    }
   },
   "std.option": {
     "header": "option/option.h",

@@ -123,7 +123,29 @@
   已知边界（未改，保守保留）：纯值**结构体**局部变量仍走 KMM 作用域——字段类型
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
-### Fixed
+### Added / Fixed（标准库登记与实现缺口清理）
+- **std.logging 从空桩到可用实现**：`std/logging/logging.c` 此前是 0 字节
+  空文件，stdlib.json 只登记 `LogLevel`/`LogEntry`/`Logger` 类型，import
+  成功但无可调用函数。补齐头文件重写（**定长签名**，无 varargs——Kaula
+  前端无法调用 C 变参）与完整实现（19 个函数）：级别过滤、console/文件
+  双输出、ANSI 配色、来源位置（file:line）、全局 logger（幂等 init/
+  shutdown）。分配走 KMM；单写者假设（与 std.task 队列同级约束）。
+  签名登记进 stdlib.json；语料 `test/logging_basic.kl`（级别互转/过滤/
+  文件读回逐行校验/全局生命周期，双模式）。
+- **std.serialize 签名登记**：C 实现（`serializer_*`/`deserializer_*`
+  45 个函数）早已链接进 libkaula_std.a，但 stdlib.json 只登记 header、
+  无签名，语言层无法调用。补齐全部签名与类型登记（Serializer/
+  Deserializer/SerializeType）；语料 `test/serialize_roundtrip.kl`
+  （标量/字符串/二进制/数组/map/tag/文件 IO/peek 边界 23 项，双模式）。
+- **删除 std.gui / std.i18n**：两模块实现残缺（gui 116 行、i18n 951 行）
+  且长期未登记进 stdlib.json、全仓库零引用（编译器/脚本/语料/头文件均无
+  依赖），经评估直接移除源码；`scripts/stdlib_stats.py` 未登记目录
+  gui/i18n 清零。若未来需要，按「先实现 → 再登记 → 语料守护」流程重建。
+- **标准库函数级核对**：62 个已登记 `std.*` 模块逐函数比对
+  `stdlib.json 声明 → std/ 源码 → src/ 运行时库符号`，声明与实现
+  一一对应，不存在「登记了但未实现」的链接期缺口；
+  `docs/known-limitations.md` §2 已按当下状态复核改写。
+  语料 148/148 双模式通过；Go 全量测试通过；valgrind 零错误零泄漏。
 - **循环内纯字面量长字符串零分配优化——静态常量别名（Bug1，循环外提）**：
   高频刷新程序（60 FPS 渲染循环）每轮 `String row =
   std.string.create("……")` 都是一次 KMM 分配 + 全量 memcpy + 出口释放。

@@ -32,14 +32,18 @@
 ## 2. 标准库登记与实现缺口
 
 以 `compiler/stdlib.json` 为权威登记；源码存在 ≠ 已登记可调。
+函数级核对口径：`python scripts/stdlib_stats.py` + 逐函数比对
+`stdlib.json 声明 → std/ 源码 → src/ 运行时库`。
 
 | 模块 | 现状 | 备注 / 去向 |
 |---|---|---|
-| `std.logging` | **仅头文件占位**：`std/logging/logging.c` 为空文件，`stdlib.json` 只登记 `LogLevel` 枚举、无函数签名 | 日志输出暂用 `std.io.print*`；待补实现与签名登记 |
-| `std.serialize` | **源码已实现**（`std/serialize/serialize.c`），但 `stdlib.json` 仅登记 `header`、**无函数签名** | 编译器调用检查缺少签名信息；待补签名登记后可被类型检查 |
-| `std.gui` | 有实现目录（`std/gui/gui.c` 116 行 + `gui.h`），**未登记进 `stdlib.json`** | 暂不能以 `std.gui.*` 调用；待登记与平台依赖补齐 |
-| `std.i18n` | 有实现目录（`std/i18n/i18n.c` 951 行 + `i18n.h`），**未登记进 `stdlib.json`** | 同上，待登记 |
+| ~~`std.logging`~~ | **已实现**（v1.1.x）：`logging.c` 空桩补齐为完整实现（19 个函数，定长签名无 varargs），签名已登记 | 见 [stdlib-usage.md](tutorials/stdlib-usage.md) std.logging 章节 |
+| ~~`std.serialize`~~ | **已登记**（v1.1.x）：45 个 `serializer_*` / `deserializer_*` 签名补齐，round-trip 语料 `test/serialize_roundtrip.kl` | 同上 |
+| ~~`std.gui` / `std.i18n`~~ | **已删除**（v1.1.x）：实现残缺且长期未登记、无引用，经评估直接移除源码与静态库产物 | 若未来需要，按「先实现 → 再登记 → 语料守护」流程重建 |
 | 自动暴露签名范围 | 类成员方法、模板值返回类型暂不自动暴露到调用签名表 | 见 [stdlib-integration.md](stdlib-integration.md) 签名提取约束 |
+
+> 除上表外，62 个已登记 `std.*` 模块经函数级核对（含 `src/` 运行时库符号）
+> **声明与实现一一对应**，不存在「登记了但未实现」的链接期缺口。
 
 ## 3. CLI 与工具链
 
