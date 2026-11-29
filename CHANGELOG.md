@@ -26,6 +26,8 @@
     的字节区间用于回放；channel 满时对读端背压，不丢日志。
   - 游戏包复用 `pkglib`：`kaulac arcade install/remove/list/info/play`；包目录必须带
     `kaula-game.json`（`kind = "kaula-game"`）专属标识，入口/名称做穿越与合法性校验。
+  - 安装复用 pkglib 的**测速选源**（`pkgmgr.RankGitSources`：并发 `git ls-remote`
+    测延迟，最快优先；仅克隆失败才按测速顺序降级），不再固定 Gitee→GitHub 失败回退。
   - 游戏运行时契约：`KAULA_ARCADE_STOP`（停止文件）、`KAULA_ARCADE_SAVE`（存档）、
     `KAULA_ARCADE_STATS`（score/best 等键值）、宽高与随机种子；游戏自行决定存档格式。
   - 终端：Linux/macOS termios raw（`VMIN=0/VTIME=1`）+ `TIOCGWINSZ`，Windows

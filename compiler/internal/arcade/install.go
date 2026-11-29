@@ -5,12 +5,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"kaula/internal/pkgcmd"
+	"kaula/internal/pkgmgr"
 )
 
 // Install 下载并校验一个游戏包。nameOrURL 可以是官方游戏名（snake/2048/
-// breakout）或任意 Git/归档 URL。官方游戏按主注册源 → 回退源依次尝试。
+// breakout）或任意 Git/归档 URL。
+//
+// 多源安装复用 pkglib 的测速选源：并发 git ls-remote 测延迟，按最快优先
+// 克隆；只有克隆真正失败时才按测速顺序降级到下一源（而不是固定顺序试错）。
 func Install(nameOrURL, ref, pkglib string) (*Manifest, error) {
 	target, err := pkgcmd.NewPkgTarget(pkglib)
 	if err != nil {
@@ -26,8 +31,13 @@ func Install(nameOrURL, ref, pkglib string) (*Manifest, error) {
 		urls = []string{nameOrURL}
 	}
 
+	ordered, rankErr := rankInstallSources(urls)
+	if rankErr != nil {
+		return nil, fmt.Errorf("安装游戏 %s 失败: %w", nameOrURL, rankErr)
+	}
+
 	var lastErr error
-	for _, url := range urls {
+	for _, url := range ordered {
 		pkgName := ""
 		if official {
 			pkgName = "kaula-game-" + name
@@ -35,6 +45,7 @@ func Install(nameOrURL, ref, pkglib string) (*Manifest, error) {
 		info, err := target.AddGitRepo(url, pkgName, ref)
 		if err != nil {
 			lastErr = err
+			fmt.Printf("[arcade] 源 %s 克隆失败: %v\n", url, err)
 			continue
 		}
 		m, merr := LoadManifest(info.Dir)
@@ -47,6 +58,34 @@ func Install(nameOrURL, ref, pkglib string) (*Manifest, error) {
 		lastErr = fmt.Errorf("没有可用的下载地址")
 	}
 	return nil, fmt.Errorf("安装游戏 %s 失败: %w", nameOrURL, lastErr)
+}
+
+// rankInstallSources 复用 pkglib 的 git 源测速（并发 git ls-remote）：
+// 返回按延迟升序的可达源；全部不可达时返回聚合错误。
+func rankInstallSources(urls []string) ([]string, error) {
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("没有可用的下载地址")
+	}
+	if len(urls) == 1 {
+		fmt.Printf("[arcade] 使用源: %s\n", urls[0])
+		return urls, nil
+	}
+	ranks, rankErr := pkgmgr.RankGitSources(urls)
+	fmt.Printf("[arcade] 测速选源（并发 git ls-remote）:\n")
+	reachable := make([]string, 0, len(ranks))
+	for _, r := range ranks {
+		if r.Err != nil {
+			fmt.Printf("  ✗ %s  %v\n", r.URL, r.Err)
+			continue
+		}
+		fmt.Printf("  ✓ %s  %s\n", r.URL, r.Latency.Round(time.Millisecond))
+		reachable = append(reachable, r.URL)
+	}
+	if len(reachable) == 0 {
+		return nil, fmt.Errorf("所有游戏源均不可达: %w", rankErr)
+	}
+	fmt.Printf("[arcade] 选择最快源: %s\n", reachable[0])
+	return reachable, nil
 }
 
 func isURL(s string) bool {

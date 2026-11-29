@@ -14,7 +14,7 @@ Kaula 编译器内置的「长编译小游戏」：当一次编译超过阈值�
 ## 1. 快速开始
 
 ```bash
-# 1) 安装一个官方游戏（复用 pkglib 下载，默认走 Gitee，失败回退 GitHub）
+# 1) 安装一个官方游戏（复用 pkglib 下载：Gitee/GitHub 并发测速，选最快源）
 kaulac arcade install snake
 
 # 2) 照常编译，加上 --arcade
@@ -86,7 +86,7 @@ kaulac --arcade main.kl
 | `KAULA_ARCADE=1` | 等价 `--arcade` |
 | `KAULA_ARCADE_GAME=snake` | 等价 `--arcade-game snake` |
 | `KAULA_ARCADE_THRESHOLD=10` | 等价 `--arcade-threshold 10` |
-| `KAULA_ARCADE_REGISTRY=<基地址>` | 官方游戏注册源，默认 `https://gitee.com/kaula-universe` |
+| `KAULA_ARCADE_REGISTRY=<基地址>` | 官方游戏注册源；默认与 pkglib 一致（Gitee+GitHub 双源测速），显式设置则只用该源 |
 | `KAULA_ARCADE_SAVE_DIR=<目录>` | 存档目录，默认 `~/.kaula/arcade/saves` |
 | `KAULA_ARCADE_BUILD_DIR=<目录>` | 游戏编译缓存，默认 `~/.kaula/arcade/build` |
 | `KAULA_ARCADE_LOG_DIR=<目录>` | 编译日志目录，默认 `<项目>/.kaula/logs` |

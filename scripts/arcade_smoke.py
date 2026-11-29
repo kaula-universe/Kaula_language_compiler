@@ -110,12 +110,19 @@ def main() -> int:
         )
         try:
             time.sleep(2.5)
-            for _ in range(10):
-                proc.stdin.write(b"aaa")
-                proc.stdin.flush()
+            for _ in range(8):
+                try:
+                    proc.stdin.write(b"aaa")
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    # 编译可能已结束、script 已退出；按键不再需要。
+                    break
                 time.sleep(0.3)
             time.sleep(6)
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
             proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
             proc.kill()

@@ -112,3 +112,33 @@ func SelectBestMirror(mirrors []string, timeout time.Duration) (string, []Mirror
 	fmt.Printf("  Best mirror: %s (%.1f KB/s)\n", mirrors[bestIdx], bestSpeed/1024)
 	return mirrors[bestIdx], results
 }
+
+// SourceRank 是候选 Git 源的测速结果（导出给 arcade 等复用同一套选源逻辑）。
+type SourceRank struct {
+	URL     string
+	Latency time.Duration
+	Err     error
+}
+
+// RankGitSources 并发测速候选 Git 仓库源（git ls-remote），按延迟升序返回；
+// 不可达源排在末尾（Err 非空）。全部失败时仍返回每个源的结果，err 为聚合错误。
+//
+// 这是 pkglib 依赖拉取（Fetch/probeBestSource）同一套「测速选源」能力的导出
+// 入口：调用方应先按本结果选择最快源，而不是固定顺序失败重试。
+func RankGitSources(repoURLs []string) ([]SourceRank, error) {
+	if len(repoURLs) == 0 {
+		return nil, fmt.Errorf("no git source candidates")
+	}
+	if len(repoURLs) == 1 {
+		// 单源没有可比较对象：仍做一次探测，让调用方拿到可达性/延迟。
+		start := time.Now()
+		_, err := ListTags(repoURLs[0])
+		return []SourceRank{{URL: repoURLs[0], Latency: time.Since(start), Err: err}}, err
+	}
+	probes, err := probeBestSource(gitProbe, repoURLs)
+	ranks := make([]SourceRank, 0, len(probes))
+	for _, p := range probes {
+		ranks = append(ranks, SourceRank{URL: p.repoURL, Latency: p.latency, Err: p.err})
+	}
+	return ranks, err
+}

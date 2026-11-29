@@ -458,6 +458,7 @@ func TestReplayHiddenCapsLargeLogs(t *testing.T) {
 }
 
 func TestOfficialCatalog(t *testing.T) {
+	t.Setenv("KAULA_ARCADE_REGISTRY", "")
 	seen := map[string]bool{}
 	for _, g := range OfficialGames {
 		if g.Name == "" || g.Title == "" {
@@ -480,6 +481,23 @@ func TestOfficialCatalog(t *testing.T) {
 	}
 	if _, ok := RepoURLs("no-such-game"); ok {
 		t.Fatal("unknown game must not resolve")
+	}
+
+	// 显式注册源只保留单一候选（尊重用户覆盖）。
+	t.Setenv("KAULA_ARCADE_REGISTRY", "https://github.com/kaula-universe")
+	urls, ok := RepoURLs("snake")
+	if !ok || len(urls) != 1 || !strings.Contains(urls[0], "github.com") {
+		t.Fatalf("custom registry must stay single: %v ok=%v", urls, ok)
+	}
+}
+
+func TestRankInstallSourcesSingle(t *testing.T) {
+	ordered, err := rankInstallSources([]string{"https://example.invalid/kaula-game-x.git"})
+	if err != nil || len(ordered) != 1 {
+		t.Fatalf("single source must pass through: %v %v", ordered, err)
+	}
+	if _, err := rankInstallSources(nil); err == nil {
+		t.Fatal("empty candidates must error")
 	}
 }
 

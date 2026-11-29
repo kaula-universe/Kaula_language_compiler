@@ -3,6 +3,8 @@ package arcade
 import (
 	"os"
 	"strings"
+
+	"kaula/internal/pkgmgr"
 )
 
 // CatalogEntry 是官方游戏目录中的一项。官方游戏独立建仓，按需下载：
@@ -21,14 +23,12 @@ var OfficialGames = []CatalogEntry{
 	{Name: "breakout", Title: "打砖块", Description: "挡板接球，清空砖墙"},
 }
 
-// DefaultRegistry 是官方游戏仓库的默认基地址（Gitee 优先，国内更快）。
-// 可用 KAULA_ARCADE_REGISTRY 覆盖，例如指向 GitHub：
+// DefaultRegistry 是官方游戏仓库的默认基地址。默认情况下与 pkglib 依赖
+// 拉取共用同一套候选源（Gitee + GitHub 镜像），安装时并发测速选最快。
+// 可用 KAULA_ARCADE_REGISTRY 覆盖为单一自定义源，例如：
 //
 //	KAULA_ARCADE_REGISTRY=https://github.com/kaula-universe
-const DefaultRegistry = "https://gitee.com/kaula-universe"
-
-// FallbackRegistry 是主注册源不可用时的回退基地址。
-const FallbackRegistry = "https://github.com/kaula-universe"
+const DefaultRegistry = pkgmgr.DefaultRegistry
 
 // Registry 返回当前生效的注册源基地址。
 func Registry() string {
@@ -38,7 +38,9 @@ func Registry() string {
 	return DefaultRegistry
 }
 
-// RepoURLs 返回某官方游戏仓库的候选 URL（主源在前，回退源在后）。
+// RepoURLs 返回某官方游戏仓库的候选 URL。候选源与 pkglib 依赖拉取一致：
+// 默认是 Gitee + GitHub 双镜像（安装时并发测速选最快），显式
+// KAULA_ARCADE_REGISTRY 时只使用该源。
 // 第二个返回值为 false 表示不是官方游戏。
 func RepoURLs(name string) ([]string, bool) {
 	name = strings.TrimPrefix(name, "kaula-game-")
@@ -47,12 +49,10 @@ func RepoURLs(name string) ([]string, bool) {
 			continue
 		}
 		repo := "kaula-game-" + g.Name + ".git"
-		primary := Registry() + "/" + repo
-		var urls []string
-		urls = append(urls, primary)
-		fallback := FallbackRegistry + "/" + repo
-		if fallback != primary {
-			urls = append(urls, fallback)
+		regs := pkgmgr.RegistryCandidates(Registry())
+		urls := make([]string, 0, len(regs))
+		for _, reg := range regs {
+			urls = append(urls, strings.TrimRight(reg, "/")+"/"+repo)
 		}
 		return urls, true
 	}
