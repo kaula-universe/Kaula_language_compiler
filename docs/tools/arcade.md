@@ -248,7 +248,7 @@ fn main() {
 | 平台 | 状态 |
 |------|------|
 | Linux / macOS | ✅ 完整支持（termios raw 模式 + `TIOCGWINSZ`） |
-| Windows | ✅ 支持（Console Mode + VT 输出；按键走 `_kbhit/_getch`） |
+| Windows | ✅ 已适配（Console Mode + VT 输出；按键走 `_kbhit/_getch`；Linux/macOS 为完整实测平台） |
 | 其他 | 自动关闭小游戏，编译不受影响 |
 
 自动化验证：
