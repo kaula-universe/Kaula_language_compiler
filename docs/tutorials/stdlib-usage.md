@@ -69,20 +69,22 @@ fn main() {
 }
 ```
 
-#### 方法形式（`s.length()` / `s.substring(a, b)`）
+#### 方法形式与链式调用（`s.trim().to_upper()`）
 
-`string` 和 `String` 都可以直接用方法，编译器会改写成对应的 std 函数，
-不必写全限定名，也不用手动 `as<size_t>` 转换：
+`string` / `String` 可以直接用方法：编译器把 `s.<name>(...)` 改写成
+`string_<name>(s, ...)`，因此 `std.string` 里第一个参数是 `String` 的函数
+都可以当方法用，返回 `String` 的还可以继续链式调用：
 
 ```kaula
 import std.io
 import std.string
 
 fn main() {
-    String s = std.string.create("abcdef")
-    std.io.println(s.length())        # 6
-    String sub = s.substring(1, 3)
-    std.io.println(sub.length())     # 2，链式也能用
+    String s = std.string.create("  Kaula  ")
+    String up = s.trim().to_upper()          # 链式：trim → to_upper
+    String head = up.substring(0, 2)         # KA
+    i64 n = s.trim().length()                # 5（链式取长度）
+    std.io.println(up, " ", head, " ", n)
 }
 ```
 
@@ -92,6 +94,11 @@ fn main() {
 |---|---|
 | `s.length()` | `string_length(s)` |
 | `s.substring(a, b)` | `string_substring(s, (size_t)a, (size_t)b)` |
+| `s.trim()` | `string_trim(s)` |
+| `s.trim().to_upper()` | `string_to_upper(string_trim(s))` |
+
+> `std.string.to_upper(s).length()` 这种「模块调用后再接方法」的写法不支持
+> （会被解析成链式 std 名 `string_to_upper_length`）；先赋值给 `String` 再链式调用。
 
 > 注意 `s[a:b]` 这种切片写法**还没有**。数组也没有：`xs.length` 不成立，
 > 需要显式把长度作为参数传入。`extract` 同样不能用于字符串——它是 SOR 的

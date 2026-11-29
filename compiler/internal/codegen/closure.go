@@ -39,7 +39,23 @@ func closureParts(t string) ([]string, bool) {
 	if !strings.HasPrefix(t, "closure<") || !strings.HasSuffix(t, ">") {
 		return nil, false
 	}
-	return splitTopLevelCommas(t[8 : len(t)-1]), true
+	parts := splitTopLevelCommas(t[8 : len(t)-1])
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts, true
+}
+
+// canonicalClosureType 规范化闭包类型字符串（去除参数两端空格），用于
+// 生成稳定的 C 结构体名。sema 侧已按同一规则比较类型，代码生成侧必须
+// 一致，否则 `closure<i64,i64,i64>` 与 `closure<i64, i64, i64>` 会生成
+// 两个不同的 typedef，导致「类型检查通过、C 编译失败」。
+func canonicalClosureType(t string) string {
+	parts, ok := closureParts(t)
+	if !ok {
+		return t
+	}
+	return "closure<" + strings.Join(parts, ",") + ">"
 }
 func lambdaType(e *ast.LambdaExpression) string {
 	p := append([]string(nil), e.ParamTypes...)
@@ -59,7 +75,8 @@ func (tg *TypeGenerator) closureType(t string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	name := fmt.Sprintf("_kaula_closure_%x", sha256.Sum256([]byte(t)))[:31]
+	canonical := canonicalClosureType(t)
+	name := fmt.Sprintf("_kaula_closure_%x", sha256.Sum256([]byte(canonical)))[:31]
 	args := []string{"void*"}
 	for _, a := range p[:len(p)-1] {
 		args = append(args, tg.MapKaulaTypeToC(strings.TrimSpace(a)))
@@ -115,11 +132,16 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	savedKmmDepth := cg.kmmScopeDepth
 	savedEmitsPromote := cg.funcEmitsPromote
 	savedHasCheckpoint := cg.funcHasKMMCheckpoint
+	savedStopScope := cg.survivorStopScope
 	cg.kmmScopeDepth = 0
 	cg.funcEmitsPromote = false
 	cg.funcHasKMMCheckpoint = false
 
 	cg.EnterScope("lambda")
+	// lambda 是独立的函数边界：return 路径的 per-object 回收不得越过它去
+	// 释放外层函数的局部变量（否则 lambda 体里会生成 __kaula_deepfree_<外层类型>(外层变量)，
+	// 在外层作用域之外引用未声明标识符，C 编译直接失败）。
+	cg.survivorStopScope = cg.GetCurrentScope()
 	previous := cg.currentCaptureSet
 	cg.currentCaptureSet = nil
 	oldAliases := eg.closureAliases
@@ -147,6 +169,7 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	cg.currentCaptureSet = previous
 	eg.closureAliases = oldAliases
 	cg.ExitScope()
+	cg.survivorStopScope = savedStopScope
 	cg.kmmScopeDepth = savedKmmDepth
 	cg.funcEmitsPromote = savedEmitsPromote
 	cg.funcHasKMMCheckpoint = savedHasCheckpoint

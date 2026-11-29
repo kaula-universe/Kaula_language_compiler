@@ -459,6 +459,10 @@ type CodeGenerator struct {
 	retHoistSeq       int // F17: return 表达式求值提升的临时变量序号
 	lambdaCounter     int
 	lambdaDefinitions []string
+	// lambdaBlock 是最终组装时插在 classImplCode 之前、functionCode 之前的
+	// lambda 定义块。class 方法里也可能定义 lambda，因此不能再只拼到
+	// functionCode 前（那样 classImplCode 会先使用后定义）。
+	lambdaBlock string
 
 	// 编译期常量表：const 变量名 → 求值后的字面量
 	// 用于在 codegen 阶段将 const 引用内联为字面量，实现编译期常量求值
@@ -2488,17 +2492,14 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 	// 在最终组装时注入到函数原型（forwardDecls）之前，
 	// 确保实例化类型定义（如 K_Option_int 的 typedef）先于引用它的原型。
 
-	// 将 lambda 定义插入到 functionCode 之前
+	// 将 lambda 定义收集为独立块：最终组装时插到 classImplCode 之前。
+	// 不能只拼到 functionCode 前——class 方法体（classImplCode）也可能定义
+	// lambda，必须保证 lambda 的 env typedef/函数定义先于使用点。
 	var lambdaCode strings.Builder
 	for _, def := range cg.lambdaDefinitions {
 		lambdaCode.WriteString(def)
 	}
-	// 将 lambda 定义合并到 functionCode 前面
-	if lambdaCode.Len() > 0 {
-		combined := lambdaCode.String() + functionCode.String()
-		functionCode.Reset()
-		functionCode.WriteString(combined)
-	}
+	cg.lambdaBlock = lambdaCode.String()
 
 	// 将泛型实例化代码注入到 functionCode 之前，
 	// 确保定义在 main 中调用之前
@@ -3160,6 +3161,9 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			if funcAndImpl != "" {
 				funcAndImpl += "\n"
 			}
+			if cg.lambdaBlock != "" {
+				funcAndImpl += cg.lambdaBlock + "\n"
+			}
 			funcAndImpl += cg.classImplCode.String() + "\n" + functionCode.String()
 			// 生成 #[derive] 派生实现
 			if len(deriveTypes) > 0 {
@@ -3243,6 +3247,12 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			resultBuilder.WriteString("\n")
 		}
 
+		// lambda 定义必须先于 class 方法体（class 方法内可能定义 lambda）
+		if cg.lambdaBlock != "" {
+			resultBuilder.WriteString(cg.lambdaBlock)
+			resultBuilder.WriteString("\n")
+		}
+
 		// class 构造器/方法体：依赖 forwardDecls 与全局变量，先于普通函数体输出
 		if cg.classImplCode.Len() > 0 {
 			resultBuilder.WriteString("\n")
@@ -3257,6 +3267,9 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 		funcOffset = globalOffset + strings.Count(globalVars.String(), "\n") + 1
 		if classGlobalVars.Len() > 0 {
 			funcOffset += 1 + strings.Count(classGlobalVars.String(), "\n")
+		}
+		if cg.lambdaBlock != "" {
+			funcOffset += 1 + strings.Count(cg.lambdaBlock, "\n")
 		}
 		if cg.deepPromoteCBBlock != "" {
 			funcOffset += strings.Count(cg.deepPromoteCBBlock, "\n") + 1

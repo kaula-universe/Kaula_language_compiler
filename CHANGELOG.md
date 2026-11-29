@@ -124,6 +124,27 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Fixed
+- **现代语法在 class/lambda 组合下的五处代码生成缺陷**（由三款官方游戏的现代语法重写暴露）：
+  1. **lambda 体内错误回收外层变量**：lambda 的 return 清理沿作用域链越过了 lambda
+     边界，把外层 `class` 变量生成 `__kaula_deepfree_T(outer)`，在 lambda 作用域内
+     引用未声明标识符 → C 编译失败。修复：lambda 生成时把 `survivorStopScope`
+     设为自身作用域并在退出时恢复。
+  2. **`closure<...>` 类型空格敏感**：`closure<i64,i64,i64>` 与
+     `closure<i64, i64, i64>` 被判为不同类型（sema 误报 arg_type_mismatch，
+     codegen 还会生成两个不同 typedef）。修复：sema 类型比较与 codegen 类型名
+     统一按「去参数两端空格」规范化。
+  3. **class 方法内 `match self.dir` 生成裸 case**：目标类型推断只认标识符，
+     枚举字段落到 `case Up:`（未限定 `Dir_Kind_Up`）。修复：`inferEnumName`
+     支持 `self.<字段>`、class/struct 字段链与方法返回值。
+  4. **字符串方法链退化成 `Object_*`**：`s.trim().to_upper()` 只特判了
+     `length`/`substring`，其余 `std.string.<fn>` 未映射，且方法返回类型不参与
+     链式推断。修复：字符串方法统一映射到 `string_<name>(s, ...)`，并按
+     `std.string` 签名跟踪返回类型；`s.trim().length()` 等链式可用。
+  5. **方法 return 回收 `self`**：return 清理把方法接收者当局部变量发射
+     `survivor_free(self)`/`deepfree_T(self)`。修复：回收时跳过 `self`。
+  另修复 `match` 分支裸表达式被误报 `unused_value`（`auto x = match(v){...}`）。
+  回归：新增 `test/modern_syntax.kl`（class/interface/enum/lambda/链式/range step）
+  与 `internal/codegen/modern_syntax_test.go` 六项定向单测；语料 138/138 双模式通过。
 - **org-sync 把「GitHub 新建仓库」误判为 Gitee 已删除并删库**：单侧存在时旧逻辑按
   `PRIMARY=gitee` 直接备份并删除 GitHub 侧，导致「先提交 GitHub、再走流水线同步」
   的新仓库在首次同步时被删（本次三个官方游戏仓库即因此被删后重建）。修复：默认

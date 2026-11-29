@@ -5037,6 +5037,10 @@ func (sg *StatementGenerator) generateSurvivorFreeForReturn(excludeName string) 
 
 		names := make([]string, 0, len(symbols))
 		for name := range symbols {
+			// self 是方法接收者（借用），不属于本函数所有，return 时不得释放。
+			if name == "self" {
+				continue
+			}
 			names = append(names, name)
 		}
 		sort.Strings(names)

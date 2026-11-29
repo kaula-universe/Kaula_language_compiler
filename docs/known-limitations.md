@@ -17,8 +17,8 @@
 | 限制 | 现状 / 行为 | 推荐替代 | 来源 |
 |---|---|---|---|
 | **多返回值** | 不支持 `fn f() -> (A, B)` 元组返回 | 用结构体聚合返回，或指针/输出参数带回结果 | [functions.md](tutorials/functions.md) |
-| **lambda 捕获外层变量** | lambda 不能捕获外层局部变量（编译报错） | 改用嵌套函数，嵌套函数按引用捕获外层变量 | [functions.md](tutorials/functions.md) |
-| **闭包逃逸（带捕获的函数返回出去）** | 捕获指针仅在原作用域有效，带捕获的嵌套函数作为返回值传递不支持 | 需要跨作用域传值时封装成结构体持有 | [functions.md](tutorials/functions.md) |
+| **lambda 捕获 class/结构体/数组** | 不支持（`closure capture requires a scalar, string, or closure value`）；标量、`String`、闭包可捕获 | 把类实例/数组作为显式参数传入，或用嵌套函数按引用捕获 | [functions.md](tutorials/functions.md) |
+| **嵌套函数捕获逃逸** | 嵌套函数按引用捕获外层局部变量，捕获指针仅在原作用域有效，不能作为返回值/跨作用域携带 | 需要逃逸时改用 lambda（`closure<...>`，环境堆分配，可返回与存储） | [functions.md](tutorials/functions.md) |
 | **extern C 变参 `(...)`** | `extern fn printf(fmt, ...)` 形式未实现，无法直接调用 C 变参函数 | 为固定签名的 C 函数逐个写 `extern fn` 声明 | [extern-and-ffi.md](tutorials/extern-and-ffi.md) |
 | **`cstring("...")` 内置** | 字符串字面量到 C `const char*` 的内置转换未提供；但 `String.ptr` 成员由 codegen 做 SSO 感知改写，生成 `string_cdata(s)` 直接取得 `const char*`（freestanding 亦可，无需 `-cflags`） | 用 `type CStr = adopt const char*` + `extern fn`，实参传 `msg.ptr`，详见 [extern-and-ffi.md](tutorials/extern-and-ffi.md) 的 adopt 章节 | [extern-and-ffi.md](tutorials/extern-and-ffi.md) |
 | **`transmute<T>` / 无检查位重解释** | 编译器不存在该内置；类型转换以 `as<T>()` 为唯一显式通道 | 需要位重解释时经 `extern` 对接 C 辅助函数 | [extern-and-ffi.md](tutorials/extern-and-ffi.md) |

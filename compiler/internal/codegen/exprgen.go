@@ -1093,6 +1093,7 @@ func (eg *ExpressionGenerator) liftInterfaceArgsIfNeeded(funcName string, args [
 // 覆盖两处装箱需求：
 //   - 变量声明：Shape sh = Circle(2.0)
 //   - 方法返回接口：fn grow() Shape { return Circle(...) }
+//
 // 二者在 C 侧都必须是 K_<Iface> 句柄（方法组 + 对象指针），直接赋/返回
 // 具体类指针会报 incompatible type。
 func (eg *ExpressionGenerator) liftInterfaceValue(targetType, value string, valueAST ast.Expression) string {
@@ -1323,7 +1324,9 @@ func (eg *ExpressionGenerator) generateEnumConstructor(enumBase string, variant 
 
 // parseGenericEnumArgsFromCtx 从当前编译上下文解析泛型 enum 的完整类型参数。
 // 顺序：① 声明上下文 pendingEnumCtxType（`Result r = Result.Ok(42)`）；
-//       ② 返回类型 currentFunctionReturnType（`return Result.Ok(42)`，fn -> Result）。
+//
+//	② 返回类型 currentFunctionReturnType（`return Result.Ok(42)`，fn -> Result）。
+//
 // 上下文类型必须是 `enumBase<arg1, arg2, ...>` 形态且参数个数 == nParams，
 // 否则返回 nil（调用方走参数推断 fallback）。
 // 参数用平衡扫描解析，支持嵌套泛型（Result<Vec<i64>, i64>）。
@@ -1663,6 +1666,20 @@ func (eg *ExpressionGenerator) generateMethodCall(memberAccess *ast.MemberAccess
 // generateObjectMethodCall 生成对象方法调用代码
 // objectAST 是原始的对象表达式 AST，用于从符号表推断真实类名
 func (eg *ExpressionGenerator) generateObjectMethodCall(objectAST ast.Expression, object string, methodName string, args []ast.Expression) string {
+	// 字符串方法语法：s.trim() / s.to_upper() / s.replace(...) 直接映射到
+	// std.string.<method>（与 s.length()/s.substring() 的特判同一族）。
+	// 这样 s.trim().to_upper() 这类链式调用无需手写 std.string.xxx(s)。
+	if eg.symbolTypeIsStringLike(objectAST) && eg.codegen.stdlibConfig != nil {
+		if fn := eg.codegen.stdlibConfig.GetFunction("std.string", "string_"+methodName); fn != nil && len(fn.Args) >= 1 {
+			rest := *fn
+			rest.Args = fn.Args[1:]
+			callArgs := eg.generateStdlibArgs(args, &rest)
+			if callArgs != "" {
+				callArgs = ", " + callArgs
+			}
+			return "string_" + methodName + "(" + object + callArgs + ")"
+		}
+	}
 	className := eg.inferClassType(objectAST)
 	if className == "" {
 		// 无法推断类型时，降级为 Object
@@ -1817,13 +1834,15 @@ func (eg *ExpressionGenerator) symbolTypeIsStringLike(expr ast.Expression) bool 
 		}
 		return sym.Type == "string" || sym.Type == "String"
 	}
-	// 链式：s.substring(0, 2).length() —— 接收者是"返回 String 的方法调用"。
-	// 这类表达式没有符号表条目，inferType 也拿不到类型，必须按调用形态判定，
-	// 否则 length 会落到类方法分支生成不存在的 Object_length。
+	// 链式：s.substring(0, 2).length() / s.trim().to_upper() —— 接收者是
+	// "返回 String 的方法调用"。这类表达式没有符号表条目，inferType 也拿不到
+	// 类型，必须按调用形态判定，否则会退化成 Object_xxx 不存在的 C 符号。
 	if call, ok := expr.(*ast.CallExpression); ok {
+		if t := eg.callResultTypeName(call); t == "String" || t == "string" {
+			return true
+		}
 		if ma, isMember := call.Function.(*ast.MemberAccessExpression); isMember {
-			if ma.Member == "substring" &&
-				eg.symbolTypeIsStringLike(ma.Object) {
+			if ma.Member == "substring" && eg.symbolTypeIsStringLike(ma.Object) {
 				return true
 			}
 		}
@@ -2189,6 +2208,7 @@ func (eg *ExpressionGenerator) qualifiedRegisteredInferType(fn ast.Expression) (
 //   - 其它指针（u8*/void*/T*）若判成 "cstr"，`p == q` 会落到 strcmp 分支去
 //     解引用指针，必须避免；
 //   - 判成 "d" 时三者都安全：不解包、直接整数比较、%d 打印。
+//
 // 代价是直接把裸指针传给 println 会按整数格式化，但那是外观问题；把指针
 // 提升成独立类型码需要改动所有打印/比较路径，收益远小于风险。
 // 已验证：指针返回的 stdlib 调用在 auto 绑定、null 比较、传给指针形参、
@@ -2632,6 +2652,12 @@ func (eg *ExpressionGenerator) memberFieldKaulaType(e *ast.MemberAccessExpressio
 func (eg *ExpressionGenerator) memberMethodReturnType(e *ast.MemberAccessExpression) string {
 	if eg.codegen.program == nil {
 		return ""
+	}
+	// 字符串方法调用（s.trim()/s.to_upper()）：返回类型来自 std.string 签名。
+	if eg.symbolTypeIsStringLike(e.Object) && eg.codegen.stdlibConfig != nil {
+		if fn := eg.codegen.stdlibConfig.GetFunction("std.string", "string_"+e.Member); fn != nil {
+			return fn.Return
+		}
 	}
 	className := eg.memberObjectClassName(e.Object)
 	if className == "" {
@@ -4000,22 +4026,61 @@ func (eg *ExpressionGenerator) generateMatchExpression(e *ast.MatchExpression) s
 // 泛型枚举（如 Option<int>）返回基名 Option；C 枚举名（如 Option_int）由
 // inferEnumCName 单独计算，用于生成 case 标签前缀。
 func (eg *ExpressionGenerator) inferEnumName(expr ast.Expression) string {
-	if ident, ok := expr.(*ast.Identifier); ok {
-		// 从符号表查找变量类型
-		sym := eg.codegen.GetSymbol(ident.Name)
-		if sym != nil && eg.codegen.program != nil {
-			// 检查类型是否是已定义的枚举
-			if enumStmt := eg.codegen.program.FindEnum(sym.Type); enumStmt != nil {
+	if eg.codegen.program == nil {
+		return ""
+	}
+	t := eg.exprTypeName(expr)
+	if t != "" {
+		if enumStmt := eg.codegen.program.FindEnum(t); enumStmt != nil {
+			return enumStmt.Name
+		}
+		// 泛型枚举类型：Option<int> → 剥离泛型参数后查基定义
+		if lt := strings.Index(t, "<"); lt > 0 {
+			baseName := t[:lt]
+			if enumStmt := eg.codegen.program.FindEnum(baseName); enumStmt != nil {
 				return enumStmt.Name
 			}
-			// 泛型枚举类型：Option<int> → 剥离泛型参数后查基定义
-			if lt := strings.Index(sym.Type, "<"); lt > 0 {
-				baseName := sym.Type[:lt]
-				if enumStmt := eg.codegen.program.FindEnum(baseName); enumStmt != nil {
-					return enumStmt.Name
+		}
+	}
+	return ""
+}
+
+// exprTypeName 推断表达式的 Kaula 类型名，覆盖 match 目标最常见的形态：
+// 局部变量、self 字段（class 方法内 match self.dir）、结构体/类字段链、
+// 方法调用返回值。match 的 case 标签必须按枚举 C 名限定（Dir_Kind_Up），
+// 缺少类型推断时会退化成裸 Up → C 编译失败。
+func (eg *ExpressionGenerator) exprTypeName(expr ast.Expression) string {
+	switch e := expr.(type) {
+	case *ast.Identifier:
+		if e.Name == "self" && eg.codegen.currentClassName != "" {
+			return eg.codegen.currentClassName
+		}
+		if sym := eg.codegen.GetSymbol(e.Name); sym != nil {
+			return sym.Type
+		}
+	case *ast.ParenExpression:
+		return eg.exprTypeName(e.Inner)
+	case *ast.MemberAccessExpression:
+		objType := strings.TrimSuffix(eg.exprTypeName(e.Object), "*")
+		if objType == "" {
+			return ""
+		}
+		if cls := eg.codegen.findClassStmt(objType); cls != nil {
+			for _, f := range cls.Fields {
+				if f.Name == e.Member {
+					return f.Type
 				}
 			}
 		}
+		if st := eg.codegen.program.FindStruct(objType); st != nil {
+			for _, f := range st.Fields {
+				if f.Name == e.Member {
+					return f.Type
+				}
+			}
+		}
+	case *ast.CallExpression:
+		return eg.callResultTypeName(e)
 	}
 	return ""
 }

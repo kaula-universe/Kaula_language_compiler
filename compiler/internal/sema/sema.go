@@ -90,6 +90,11 @@ type SemanticAnalyzer struct {
 	// 使 ExpressionStatement 分支跳过 unused_value 警告——该表达式的结果
 	// 并非被丢弃，而是作为 @调用点的值参与外层表达式。
 	prefixValueStmt ast.Statement
+
+	// matchValueDepth > 0 表示正在分析 match 分支体：分支里的裸表达式是
+	// match 的值（`auto x = match(v) { 1 => "one", _ => "many" }`），不是
+	// 被丢弃的语句，跳过 unused_value 误报。
+	matchValueDepth int
 }
 
 // MacroScope 前缀展开期的一层绑定环境（语义分析侧）。
@@ -671,7 +676,7 @@ func (sa *SemanticAnalyzer) analyzeStatement(s ast.Statement) {
 		// 纯值表达式语句(无副作用): 结果未使用警告 (clang -Wunused-value)
 		// 表达式级宏（#[prefix] fn）的最后一条表达式语句是宏的返回值，
 		// 结果并未被丢弃，跳过该警告。
-		if !isBarePrefixParam && s != sa.prefixValueStmt && isPureValueExpression(s.Expression) {
+		if !isBarePrefixParam && s != sa.prefixValueStmt && sa.matchValueDepth == 0 && isPureValueExpression(s.Expression) {
 			sa.errorCollector.AddSemanticWarning(
 				"表达式结果未使用",
 				s.Pos.Line, s.Pos.Column, "unused_value",
@@ -4659,9 +4664,11 @@ func (sa *SemanticAnalyzer) analyzeMatchExpression(expr *ast.MatchExpression) {
 				sa.symbolTable.AddSymbol(binding, bindType, false, "local", arm.Pos.Line, arm.Pos.Column)
 			}
 		}
+		sa.matchValueDepth++
 		for _, bodyStmt := range arm.Body {
 			sa.analyzeStatement(bodyStmt)
 		}
+		sa.matchValueDepth--
 	}
 	// 枚举穷尽检查 (clang -Wswitch 语义)
 	if expr.Target == nil || sa.program == nil {
@@ -5666,6 +5673,12 @@ func typesAssignable(expected, actual string) bool {
 		}
 		return false
 	}
+	// 闭包类型按结构化比较：`closure<i64,i64,i64>` 与
+	// `closure<i64, i64, i64>` 是同一类型，空格不得影响赋值/传参判定。
+	if strings.HasPrefix(e, "closure<") && strings.HasPrefix(a, "closure<") {
+		e = normalizeClosureType(e)
+		a = normalizeClosureType(a)
+	}
 	// 去可空后缀做裸类型比较
 	e = strings.TrimSuffix(e, "?")
 	a = strings.TrimSuffix(a, "?")
@@ -5700,6 +5713,20 @@ func typesAssignable(expected, actual string) bool {
 	}
 	// 其余情况（string → i32、struct A → struct B 等）保守拒绝
 	return false
+}
+
+// normalizeClosureType 规范化闭包类型：拆分顶层逗号并去除各参数两端空格，
+// 使 `closure<i64, i64, i64>` 与 `closure<i64,i64,i64>` 相等。
+func normalizeClosureType(t string) string {
+	t = strings.TrimSpace(t)
+	if !strings.HasPrefix(t, "closure<") || !strings.HasSuffix(t, ">") {
+		return t
+	}
+	parts := splitTopLevelCommasSem(t[len("closure<") : len(t)-1])
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return "closure<" + strings.Join(parts, ",") + ">"
 }
 
 // isCScalarType 检查外部 C 类型名是否为已知标量整数类型

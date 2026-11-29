@@ -30,6 +30,30 @@ class Vec2 {
 
 方法通过 `self` 引用实例字段。构造参数名避免与字段同名（否则触发 shadowing 警告）。
 
+类字段可以是定长数组或枚举；方法内 `match self.<枚举字段>`、`self.<数组>[i]`
+都按正常语法工作：
+
+```kaula
+enum Phase { Idle, Run }
+
+class Grid {
+    cells: [16]i32
+    phase: Phase
+    constructor() {
+        self.phase = Phase.Idle
+        for i in range(16) {
+            self.cells[i] = 0
+        }
+    }
+    fn start() {
+        match self.phase {
+            Idle => { self.phase = Phase.Run },
+            Run => { }
+        }
+    }
+}
+```
+
 ### 使用类
 
 ```kaula
