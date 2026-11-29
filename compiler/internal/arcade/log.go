@@ -150,7 +150,9 @@ func (s *logSink) Close(footer string) error {
 		s.wg.Wait()
 		s.writeMu.Lock()
 		if footer != "" {
-			_, _ = io.WriteString(s.f, footer)
+			n, _ := io.WriteString(s.f, footer)
+			s.bytes.Add(int64(n))
+			s.lines.Add(int64(countNewlines([]byte(footer))))
 		}
 		if serr := s.f.Sync(); serr != nil {
 			err = serr

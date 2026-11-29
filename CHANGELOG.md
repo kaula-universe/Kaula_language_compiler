@@ -119,6 +119,11 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Fixed
+- **org-sync 把「GitHub 新建仓库」误判为 Gitee 已删除并删库**：单侧存在时旧逻辑按
+  `PRIMARY=gitee` 直接备份并删除 GitHub 侧，导致「先提交 GitHub、再走流水线同步」
+  的新仓库在首次同步时被删（本次三个官方游戏仓库即因此被删后重建）。修复：默认
+  **单侧一律在缺失侧补建镜像**，删除必须显式 `--allow-delete`；官方 `kaula-game-*`
+  加入 `PROTECT`。已用 dry-run 验证新仓库走 `ADD->GEE`，不再出现 DELETE。
 - **小写开头类型名的结构体字面量解析失败**：`struct m000_rec { ... }` 声明合法，但
   `m000_rec r = m000_rec { ... }` 被解析成裸 Identifier + 语句块，报出一串
   `unexpected token: COLON` 级联——parser 的结构体字面量分派硬性要求类型名首字母

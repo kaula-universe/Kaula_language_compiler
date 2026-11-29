@@ -3,6 +3,7 @@ package arcade
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,8 +171,8 @@ func TestLogSinkOrderingAndTerminalToggle(t *testing.T) {
 	if !strings.Contains(ttyBuf.String(), "three") {
 		t.Fatalf("terminal should resume after toggle: %q", ttyBuf.String())
 	}
-	if s.Lines() != 5 { // header + one + two + hidden + three
-		t.Fatalf("line count = %d, want 5", s.Lines())
+	if s.Lines() != 6 { // header + one + two + hidden + three + footer
+		t.Fatalf("line count = %d, want 6", s.Lines())
 	}
 }
 
@@ -531,5 +532,93 @@ func TestParseRequestFlagsAndConfig(t *testing.T) {
 	req, ok = parseRequest([]string{"main.kl"}, nil, nil, nil)
 	if !ok || req.Game != "breakout" || req.Threshold != 7*time.Second {
 		t.Fatalf("config not applied: %+v ok=%v", req, ok)
+	}
+}
+
+// chunkReader 按可变块大小返回数据，模拟管道分片。
+type chunkReader struct {
+	data  []byte
+	pos   int
+	sizes []int
+	idx   int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := r.sizes[r.idx%len(r.sizes)]
+	r.idx++
+	if n > len(p) {
+		n = len(p)
+	}
+	if r.pos+n > len(r.data) {
+		n = len(r.data) - r.pos
+	}
+	copy(p, r.data[r.pos:r.pos+n])
+	r.pos += n
+	return n, nil
+}
+
+func TestLogSinkByteConvergence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log.txt")
+	s, err := newLogSink(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WriteHeader("# header\n")
+	var body bytes.Buffer
+	for i := 0; i < 40000; i++ {
+		fmt.Fprintf(&body, "line-%d: 编译日志 convergence check 0123456789\n", i)
+	}
+	r := &chunkReader{data: body.Bytes(), sizes: []int{1, 7, 4096, 33, 65536, 511}}
+	s.Pump(r)
+	s.Sync()
+	if err := s.Close("# footer\n"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	text := string(data)
+	if !strings.HasPrefix(text, "# header\n") {
+		t.Fatal("missing header")
+	}
+	if !strings.HasSuffix(text, "# footer\n") {
+		t.Fatal("missing footer")
+	}
+	got := strings.TrimSuffix(strings.TrimPrefix(text, "# header\n"), "# footer\n")
+	if got != body.String() {
+		t.Fatalf("log body diverged: got %d bytes, want %d", len(got), body.Len())
+	}
+	if s.Bytes() != int64(len(text)) {
+		t.Fatalf("byte counter = %d, file = %d", s.Bytes(), len(text))
+	}
+}
+
+func TestPackKeyStableAndContentSensitive(t *testing.T) {
+	root := t.TempDir()
+	pack := writePack(t, root, "demo", MarkerKind, "demo.kl")
+	m, err := LoadManifest(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := packKey(m, "stamp", "clang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, _ := packKey(m, "stamp", "clang")
+	if k1 != k2 {
+		t.Fatal("packKey must be deterministic")
+	}
+	k3, _ := packKey(m, "stamp2", "clang")
+	if k3 == k1 {
+		t.Fatal("compiler stamp must affect key")
+	}
+	if err := os.WriteFile(filepath.Join(pack, "demo.kl"), []byte("import std.io\nfn main() { }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k4, _ := packKey(m, "stamp", "clang")
+	if k4 == k1 {
+		t.Fatal("source change must affect key")
 	}
 }
