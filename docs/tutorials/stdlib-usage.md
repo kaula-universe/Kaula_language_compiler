@@ -29,6 +29,31 @@ import string
 | `read_line()` | 读取一行输入 |
 | `read_int()` | 读取整数 |
 | `read_float()` | 读取浮点数 |
+| `read_key()` | 非阻塞读取单个按键字节（TUI/游戏循环；无输入返回 0） |
+
+`read_key()` 绕过 stdio 缓冲，直接 `read(2)` 单字节；POSIX 下临时置
+`O_NONBLOCK`，Windows 下走 `_kbhit/_getch`，因此**永远不会阻塞**。它不会与
+`read_line()` / `scanf` 混用（两者缓冲不共享）。终端 TUI 建议由启动器置于
+raw 模式（`kaulac arcade` 已内置该处理）：
+
+```kaula
+import std.io
+import std.time
+
+fn main() {
+    for frame in range(100) {
+        i32 k = std.io.read_key()
+        if (k == 113) {          # 'q'
+            std.io.println("bye")
+            return
+        }
+        if (k != 0) {
+            std.io.println("key=", k)
+        }
+        std.time.time_sleep(50)  # 20 FPS
+    }
+}
+```
 
 ### std.string — 字符串操作
 

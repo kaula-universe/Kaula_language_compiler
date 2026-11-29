@@ -37,6 +37,10 @@
       "args": [],
       "return": "char"
     },
+    "read_key": {
+      "args": [],
+      "return": "i32"
+    },
     "read_int": {
       "args": [],
       "return": "i64"

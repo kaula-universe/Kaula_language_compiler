@@ -16,6 +16,11 @@ extern void print_bool(bool value);
 
 // 标准输入函数
 extern char read_char();
+// 非阻塞读取单个按键字节（TUI / 游戏循环用）。
+// 返回 0 表示当前没有输入（含 EOF / 终端无按键）；否则返回 1..255 的字节值。
+// 不会阻塞：POSIX 下用 O_NONBLOCK 临时包装 read(2)，Windows 下用 _kbhit/_getch。
+// 注意：不要与 read_line/scanf 等 stdio 输入函数混用（read_key 绕过 stdio 缓冲）。
+extern i32 read_key();
 extern i64 read_int();
 extern f64 read_float();
 extern bool read_bool();

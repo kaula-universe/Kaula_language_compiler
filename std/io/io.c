@@ -8,6 +8,7 @@
 #if STD_PLATFORM_WINDOWS
     #include <direct.h>
     #include <io.h>
+    #include <conio.h>
     #include <windows.h>
     #include <sys/stat.h>
     #define ACCESS _access
@@ -24,6 +25,8 @@
     #endif
 #else
     #include <unistd.h>
+    #include <fcntl.h>
+    #include <errno.h>
     #include <sys/stat.h>
     #include <sys/types.h>
     #include <dirent.h>
@@ -116,6 +119,55 @@ void print_bool(bool value) {
 char read_char() {
     int c = getchar();
     return (char)c;
+}
+
+/*
+ * read_key —— 非阻塞单字节读取。
+ *
+ * 为什么不用 getchar：stdio 在 read(2) 返回 0（终端 VTIME 超时）时会把 EOF
+ * 标志永久置位，之后每次 getchar 都直接返回 EOF，按键永远读不到。TUI 循环
+ * 需要「这一帧没按键」与「输入结束」都返回 0，且下一帧还能继续读，所以必须
+ * 直接走 read(2) 并临时置 O_NONBLOCK。
+ *
+ * 语义：
+ *   返回 1..255 = 读到的字节；0 = 当前无按键（含 EOF）。
+ *   POSIX 终端建议由启动器置于 raw/cbreak（VMIN=0,VTIME=1）；即使没有，
+ *   O_NONBLOCK 也保证不会阻塞调用方。
+ */
+i32 read_key(void) {
+#if STD_PLATFORM_WINDOWS
+    if (!_kbhit()) {
+        return 0;
+    }
+    int c = _getch();
+    /* 方向键/功能键是 0 或 224 前缀的双字节序列：丢弃第二字节，返回 0，
+       避免调用方把扩展键误当成普通字符。 */
+    if (c == 0 || c == 224) {
+        if (_kbhit()) {
+            (void)_getch();
+        }
+        return 0;
+    }
+    return (i32)c;
+#else
+    unsigned char c = 0;
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags < 0) {
+        return 0;
+    }
+    if (fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return 0;
+    }
+    ssize_t n = read(STDIN_FILENO, &c, 1);
+    int saved_errno = errno;
+    /* 恢复原有标志：调用方可能还依赖阻塞式 stdin。 */
+    (void)fcntl(STDIN_FILENO, F_SETFL, flags);
+    errno = saved_errno;
+    if (n != 1) {
+        return 0;
+    }
+    return (i32)c;
+#endif
 }
 
 i64 read_int() {

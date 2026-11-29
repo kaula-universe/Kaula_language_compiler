@@ -9,6 +9,15 @@
 
 ## [Unreleased]
 
+### Added
+- **std.io.read_key：非阻塞单字节按键读取**：TUI / 游戏循环需要「这一帧没按键」
+  与「输入结束」都返回 0，且下一帧还能继续读；原有 `read_char()` 走 `getchar`，
+  在终端 `VTIME` 超时（`read(2)` 返回 0）后 stdio 会永久置 EOF 标志，之后按键
+  再也读不到。`read_key()` 直接 `read(2)` 并临时置 `O_NONBLOCK`（POSIX），
+  Windows 走 `_kbhit/_getch` 并丢弃扩展键第二字节，保证永不阻塞、无 EOF 粘滞。
+  登记进 `stdlib.json`，新增语料 `test/read_key.kl` 守护无输入路径契约，
+  `docs/tutorials/stdlib-usage.md` 补充用法与 raw 模式示例。
+
 ### Documentation
 - **新增贡献指南与 AI Skill 体系**：根目录新增 `CONTRIBUTING.md`（统一面向人类与
   AI 贡献者的贡献规范，置顶 AI Skill 索引）；`skills/` 新增 4 个 AI 定制 skill——
