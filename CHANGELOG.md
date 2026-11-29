@@ -32,8 +32,11 @@
     Console Mode + VT 输出；非 TTY 自动关闭，未启用时编译路径零变化。
   - 配置：`--arcade` / `--arcade-game` / `--arcade-threshold`，`kaula.json`
     `arcade`/`arcade_game`/`arcade_threshold_sec`，环境变量 `KAULA_ARCADE*`。
+  - 官方游戏（独立仓库、按需下载）：`kaula-game-snake`（贪吃蛇）、
+    `kaula-game-2048`（2048）、`kaula-game-breakout`（打砖块），均为纯 Kaula、
+    零警告（默认/`--sor` 双模式）。
   - 文档：`docs/tools/arcade.md`（原理、命令、包格式、游戏作者契约、排障）；
-    `docs/tools/kaulac.md` 与 README 增补入口。
+    `docs/tools/kaulac.md`、`docs/tools/package-management.md` 与 README 增补入口。
   - 测试：`internal/arcade` 覆盖清单发现/校验、日志并发零丢行与终端开关、请求解析、
     监督器提示/跳过/启动失败/快速编译不提示、超大日志回放截断；`-race` 通过。
   - 端到端：`scripts/arcade_smoke.py` 在伪终端里真实跑「安装游戏 → 5s 编译 →

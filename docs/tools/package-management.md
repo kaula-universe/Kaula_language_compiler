@@ -2,6 +2,9 @@
 
 Kaula 编译器内置包管理工具，支持从 Git 仓库、HTTP(S) 归档或本地路径添加第三方库，自动分析 C/C++ 头文件并构建静态库。下载通过**多线程并发**完成，大归档与多依赖场景下显著提速。
 
+> 长编译小游戏（`kaulac arcade`）也复用本包管理下载游戏包：游戏目录必须带
+> `kaula-game.json`（`kind = "kaula-game"`）专属标识，详见 [arcade.md](arcade.md)。
+
 ## 快速开始
 
 ```bash
