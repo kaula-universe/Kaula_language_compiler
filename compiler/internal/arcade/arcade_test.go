@@ -366,7 +366,7 @@ func TestSupervisorSkipAndLaunchFailure(t *testing.T) {
 	})
 }
 
-func TestLaunchGameEntersRawEvenIfBuildFails(t *testing.T) {
+func TestLaunchGameRawLifecycleOnBuildFailure(t *testing.T) {
 	dir := t.TempDir()
 	pack := writePack(t, filepath.Join(dir, "pkglib"), "demo", MarkerKind, "demo.kl")
 	m, err := LoadManifest(pack)
@@ -377,21 +377,32 @@ func TestLaunchGameEntersRawEvenIfBuildFails(t *testing.T) {
 	out, _ := os.CreateTemp(dir, "out")
 	defer in.Close()
 	defer out.Close()
-	term := &fakeTerm{filesOK: true, inFile: in, outFile: out}
-	sink, err := newLogSink(filepath.Join(dir, "log.txt"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sink.Close("")
 	req := Request{Exe: filepath.Join(dir, "missing-kaulac"), WorkDir: dir, Threshold: time.Second}
+
+	// 自动开始路径：构建失败时不应进入 raw（构建期间 Ctrl+C 仍可用）。
+	term := &fakeTerm{filesOK: true, inFile: in, outFile: out}
+	sink, _ := newLogSink(filepath.Join(dir, "log1.txt"), nil)
 	if _, err := launchGame(req, term, newTTYWriter(term), sink, m); err == nil {
 		t.Fatal("expected build failure with missing kaulac")
 	}
-	if term.rawCount == 0 {
-		t.Fatal("launchGame must enter raw mode before building (auto-start path)")
+	sink.Close("")
+	if term.rawCount != 0 {
+		t.Fatalf("auto-start path must not enter raw before spawn (rawCount=%d)", term.rawCount)
 	}
-	if term.restores == 0 {
-		t.Fatal("launchGame must restore terminal when launch fails")
+
+	// 提示路径：用户按 g 时已进入 raw；构建失败必须恢复，避免把用户留在
+	// raw 模式（Ctrl+C 失效）。
+	term2 := &fakeTerm{filesOK: true, inFile: in, outFile: out}
+	if err := term2.MakeRaw(); err != nil {
+		t.Fatal(err)
+	}
+	sink2, _ := newLogSink(filepath.Join(dir, "log2.txt"), nil)
+	if _, err := launchGame(req, term2, newTTYWriter(term2), sink2, m); err == nil {
+		t.Fatal("expected build failure with missing kaulac")
+	}
+	sink2.Close("")
+	if term2.restores == 0 {
+		t.Fatal("prompt path must restore terminal when launch fails")
 	}
 }
 

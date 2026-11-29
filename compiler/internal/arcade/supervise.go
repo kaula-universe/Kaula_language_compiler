@@ -233,12 +233,9 @@ func promptForGame(req Request, term Terminal, tty *ttyWriter, done <-chan int, 
 		tty.printf("[arcade] 无法进入 raw 模式，跳过小游戏: %v\n", err)
 		return promptResult{}
 	}
-	keepRaw := false
-	defer func() {
-		if !keepRaw {
-			_ = term.Restore()
-		}
-	}()
+	// 提示阶段结束就恢复终端：构建游戏期间保持 Ctrl+C 可用；真正 spawn
+	// 前由 launchGame 再进入 raw。
+	defer term.Restore()
 
 	deadline := time.Now().Add(req.PromptTimeout)
 	for time.Now().Before(deadline) {
@@ -255,7 +252,6 @@ func promptForGame(req Request, term Terminal, tty *ttyWriter, done <-chan int, 
 		}
 		switch k {
 		case 'g', 'G':
-			keepRaw = true
 			return promptResult{start: true}
 		case 3: // raw 模式下 Ctrl+C 是字节 0x03
 			return promptResult{interrupted: true, finished: true}

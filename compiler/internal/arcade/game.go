@@ -41,13 +41,9 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 	if !ok {
 		return nil, fmt.Errorf("当前终端不支持启动子进程")
 	}
-	// 自动开始（--arcade-game）路径没有经过提示阶段，必须在这里进入 raw；
-	// 提示路径已进入 raw 时该调用是幂等的。raw 下 Ctrl+C 作为字节交给游戏。
-	if err := term.MakeRaw(); err != nil {
-		return nil, fmt.Errorf("进入 raw 模式失败: %w", err)
-	}
-	// 从这里开始任何失败都必须恢复终端：raw 模式下 Ctrl+C 不再产生信号，
-	// 若把用户留在 raw 里，后续编译将无法用 Ctrl+C 中断。
+	// 构建期间保持终端可控（Ctrl+C 仍能中断编译）；只有真正要交棒给游戏时
+	// 才进入 raw。提示路径已进入 raw 时下面的 MakeRaw 是幂等的。
+	// 任何失败都必须恢复终端：raw 下 Ctrl+C 不再产生信号。
 	fail := func(err error) (*gameSession, error) {
 		_ = term.Restore()
 		return nil, err
@@ -97,6 +93,10 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 	cmd.Env = append(cmd.Env, EnvInner+"=0")
 
 	hiddenAt := sink.Sync()
+	if err := term.MakeRaw(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return fail(fmt.Errorf("进入 raw 模式失败: %w", err))
+	}
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return fail(fmt.Errorf("启动游戏: %w", err))

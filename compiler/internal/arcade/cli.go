@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -317,14 +316,4 @@ func playStandalone(m *Manifest, cc, pkglib string) int {
 		return 1
 	}
 	return 0
-}
-
-// sortedNames 便于测试与稳定输出。
-func sortedNames(games []*Manifest) []string {
-	names := make([]string, 0, len(games))
-	for _, g := range games {
-		names = append(names, g.Name)
-	}
-	sort.Strings(names)
-	return names
 }
