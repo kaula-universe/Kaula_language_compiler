@@ -115,3 +115,31 @@ SnakeGame g = SnakeGame(save)        // self.savePath 与 save 共享 P（修复
 借用视图豁免结构性回收、借用视图返回克隆）与
 `test/string_ownership_semantics.kl`（std.fs 端到端：create/borrow 内容一致、
 视图返回克隆）。
+
+## 8. Bug1：循环内纯字面量长字符串的零分配优化（静态常量别名）
+
+高频刷新（60 FPS）程序的渲染循环里，每轮 `String row =
+std.string.create("……")` 都是一次 KMM 分配 + 全量 memcpy + 出口释放。
+当循环体内声明的 String 局部变量满足以下全部条件时，编译器把载荷编译为
+`static const char __kaula_static_str_N[]` 并用 `string_wrap` 直接别名：
+
+1. 初始值是**纯字面量表达式**：字符串字面量、括号包装、字面量拼接链
+   （编译期折叠），或包在 `std.string.create(...)` / `std.string.borrow(...)`
+   里的上述形态；
+2. 折叠后总长 > SSO 容量（15 字节——以内本来零分配，走既有 SSO 路径）；
+3. **变异扫描通过**：对整个函数体（含嵌套块/lambda）做反射扫描，
+   无对该变量的重赋值（`=` 与全部复合赋值）、无
+   `set_char_at` / `string_set_char_at`（两种调用形态）、无取地址。
+   任一命中即保守回退 `string_create`——静态常量不可被改写。
+
+收益（30 万轮压测，同一字面量）：别名路径 ~2ms vs 旧路径 ~8ms，
+逐轮零堆分配、零拷贝，数据收敛一致。
+
+安全性：静态别名复用借用视图防护（`MarkBorrowedString`）——结构性回收
+跳过；即便逃逸，free 是安全 no-op；跨函数返回自动克隆；写入聚合字段走
+clone-on-write。唯一语义差异是「不可变异」，由扫描强制。
+
+已知边界：优化在默认模式的显式 String 声明路径生效；`--sor` 模式 String
+声明走 SOR 智能分配路由、auto 推导声明同此，均维持 `string_create` 路径
+（保守跳过）。回归：`internal/codegen/ownership_clone_test.go` 三项单测 +
+`test/loop_string_literal.kl`（内容/拼接折叠/SSO/变异回退/重赋值，双模式）。

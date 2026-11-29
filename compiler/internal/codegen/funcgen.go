@@ -678,7 +678,11 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 			fg.codegen.MarkUserFreed(name)
 		}
 		// 结构化所有权基础层：使用带 liveness 的语句生成，实现提前释放（能力③）
+		// Bug1：登记当前函数体 AST，供循环内字面量别名的变异/重赋值扫描使用
+		prevFuncBody := fg.codegen.currentFunctionBody
+		fg.codegen.currentFunctionBody = stmt.Body
 		bodyBuilder.WriteString(fg.codegen.statementGenerator.generateStmtsWithLiveness(stmt.Body, nil))
+		fg.codegen.currentFunctionBody = prevFuncBody
 		// 方案 A：per-object survivor 回收（在 KMM_V4_SCOPE_END 前发射）
 		// 若末尾是 return，return 中已通过 generateSurvivorFreeForReturn 释放，此处为死代码，跳过
 		if !lastStmtIsReturn(stmt.Body) {
@@ -757,7 +761,11 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 		// 注入静态分析警告
 		builder.WriteString(fg.codegen.ReportAnalysisWarnings(stmt.Name, analysisResult))
 		// 结构化所有权基础层：使用带 liveness 的语句生成
+		// Bug1：登记当前函数体 AST（嵌套函数生成时保存恢复）
+		prevFuncBody := fg.codegen.currentFunctionBody
+		fg.codegen.currentFunctionBody = stmt.Body
 		builder.WriteString(fg.codegen.statementGenerator.generateStmtsWithLiveness(stmt.Body, nil))
+		fg.codegen.currentFunctionBody = prevFuncBody
 		fg.codegen.inFunctionBody = prevInFuncBody
 	}
 
@@ -1132,6 +1140,10 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 	// allowed here" + 调用点隐式声明错误（历史上只在普通函数路径设置了该标志）
 	prevInFuncBody := fg.codegen.inFunctionBody
 	fg.codegen.inFunctionBody = true
+	// Bug1：登记当前函数体 AST（main 专用生成路径），供循环内字面量别名的
+	// 变异/重赋值扫描使用
+	prevFuncBody := fg.codegen.currentFunctionBody
+	fg.codegen.currentFunctionBody = stmt.Body
 	for _, bodyStmt := range stmt.Body {
 		if bodyStmt == nil {
 			continue
@@ -1139,6 +1151,7 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 		bodyBuilder.WriteString(fg.codegen.indentString())
 		bodyBuilder.WriteString(fg.codegen.generateStatement(bodyStmt))
 	}
+	fg.codegen.currentFunctionBody = prevFuncBody
 	fg.codegen.inFunctionBody = prevInFuncBody
 	// 方案 A：per-object survivor 回收（在 KMM_V4_SCOPE_END 前发射）
 	// 若末尾是 return，return 中已通过 generateSurvivorFreeForReturn 释放，此处为死代码，跳过

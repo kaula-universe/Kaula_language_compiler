@@ -124,6 +124,21 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Fixed
+- **循环内纯字面量长字符串零分配优化——静态常量别名（Bug1，循环外提）**：
+  高频刷新程序（60 FPS 渲染循环）每轮 `String row =
+  std.string.create("……")` 都是一次 KMM 分配 + 全量 memcpy + 出口释放。
+  循环体内声明的 String 局部变量、初始值为纯字面量（字面量/拼接链编译期
+  折叠，含 std.string.create/borrow 包装形态）且折叠长 >SSO 容量（15 字节）
+  时，生成 `static const char __kaula_static_str_N[]` + `string_wrap` 别名：
+  零堆分配、零拷贝、逐轮零工作。安全性：复用借用视图防护（回收跳过/逃逸
+  free 为 no-op/返回自动克隆/字段写 clone-on-write）；变异扫描（整个函数体
+  反射遍历：重赋值、set_char_at 两种调用形态、取地址）任一命中即保守回退
+  string_create——静态常量不可被改写。压测：30 万轮别名 ~2ms vs 旧路径
+  ~8ms，数据收敛一致。已知边界：--sor 模式与 auto 声明保守跳过。
+  回归：`internal/codegen/ownership_clone_test.go` 三项单测 +
+  `test/loop_string_literal.kl`（双模式）。实现：
+  `compiler/internal/codegen/loop_string_lit.go`；文档：
+  `docs/string-ownership.md` §8。
 - **string_create 的 Move/Copy 语义显式化 + 新增 std.string.borrow 借用视图（Bug2）**：
   `String text = std.string.create(data)` 中 `string_create` 是**复制**语义
   （载荷拷入 SSO 或新 KMM 缓冲区），随后对源缓冲区 `data` 的回收（KMM 来源

@@ -593,6 +593,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		// 线程逃逸修复（声明路径，值类型变量如 Thread t = thread_create(...)）：
 		// 实参对象被另一线程异步使用，提升到幸存段并抑制提前回收。
 		var promotePrefix string
+		// Bug1：循环内字面量别名的前置 static 声明行（命中时非空）
+		staticDecl := ""
 		if callExpr, ok := stmt.Value.(*ast.CallExpression); ok {
 			if prefix, okSpawn := sg.handleThreadSpawnEscape(callExpr); okSpawn {
 				promotePrefix = prefix
@@ -627,17 +629,21 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			builder.WriteString(" = \"" + escapeCString(strLit.Value) + "\"")
 		} else {
 			builder.WriteString(" = ")
-			// String 载荷所有权边界（clone-on-read）：初始化值为堆聚合的
-			// String 字段读取时改为 string_copy 克隆，避免浅拷贝共享载荷
-			// 被 deepfree 与本变量作用域出口双重释放。
 			// 泛型 enum 构造（Result.Ok(42)）：普通主路径（非 SOR/非指针）
 			// 同样需要声明类型上下文，否则构造点只从字面量推断类型参数
 			// （42→i32，E 缺失）→ 实例化名与声明类型不一致。
 			prevCtx := sg.codegen.pendingEnumCtxType
 			sg.codegen.pendingEnumCtxType = stmt.Type
 			var valueCode string
+			// String 载荷所有权边界（clone-on-read）：初始化值为堆聚合的
+			// String 字段读取时改为 string_copy 克隆，避免浅拷贝共享载荷
+			// 被 deepfree 与本变量作用域出口双重释放。
+			// Bug1：循环体内纯字面量长字符串 → 静态常量别名（零分配零拷贝）
 			if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
 				valueCode = cloned
+			} else if aliasInit, aliasDecl, ok := sg.tryStaticLiteralStringAlias(stmt.Name, stmt.Value); ok {
+				valueCode = aliasInit
+				staticDecl = aliasDecl
 			} else {
 				valueCode = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
 			}
@@ -646,7 +652,7 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			valueCode = sg.codegen.expressionGenerator.liftInterfaceValue(stmt.Type, valueCode, stmt.Value)
 			builder.WriteString(valueCode)
 		}
-		return promotePrefix + builder.String() + ";\n"
+		return promotePrefix + staticDecl + builder.String() + ";\n"
 	} else if stmt.Nullable {
 		builder.WriteString(" = NULL")
 	}
@@ -1798,7 +1804,9 @@ func (sg *StatementGenerator) generateWhileStatement(stmt *ast.WhileStatement) s
 	// 不能在循环体内提前释放（下次迭代还会使用）
 	loopAlwaysLive := make(map[string]bool)
 	sg.collectVarsInExpr(stmt.Condition, loopAlwaysLive)
+	sg.codegen.EnterLoopBody()
 	bodyCode.WriteString(sg.generateStmtsWithLiveness(stmt.Body, loopAlwaysLive))
+	sg.codegen.LeaveLoopBody()
 	// 方案 A：在作用域退出前发射 per-object survivor_free
 	// 若末尾是 return，return 中已通过 generateSurvivorFreeForReturn 释放，此处为死代码，跳过
 	if !lastStmtIsReturn(stmt.Body) {
@@ -2640,7 +2648,9 @@ func (sg *StatementGenerator) generateForInStatement(stmt *ast.ForInStatement) s
 	if iterName != "" {
 		loopAlwaysLive[iterName] = true
 	}
+	sg.codegen.EnterLoopBody()
 	code += sg.generateStmtsWithLiveness(stmt.Body, loopAlwaysLive)
+	sg.codegen.LeaveLoopBody()
 	// 循环体末尾释放循环内声明的变量
 	if !lastStmtIsReturn(stmt.Body) {
 		code += sg.generateSurvivorFreeForScope()
@@ -2816,7 +2826,9 @@ func (sg *StatementGenerator) generateForRangeStatement(stmt *ast.ForInStatement
 	loopAlwaysLive := make(map[string]bool)
 	loopAlwaysLive[stmt.Variable.Name] = true
 	var bodyCode strings.Builder
+	sg.codegen.EnterLoopBody()
 	bodyCode.WriteString(sg.generateStmtsWithLiveness(stmt.Body, loopAlwaysLive))
+	sg.codegen.LeaveLoopBody()
 	// 循环体末尾释放循环内声明的变量
 	if !lastStmtIsReturn(stmt.Body) {
 		bodyCode.WriteString(sg.generateSurvivorFreeForScope())

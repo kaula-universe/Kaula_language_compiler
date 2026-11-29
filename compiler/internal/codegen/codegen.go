@@ -261,6 +261,17 @@ type CodeGenerator struct {
 	// tcoTempSeq: 尾调用改写实参临时变量的序号（保证同一函数内多次改写不重名）
 	tcoTempSeq int
 
+	// loopBodyDepth: 当前正在生成的循环体嵌套深度（Bug1 循环外提判定用）。
+	// 由 while / for-in / for-range 的循环体生成路径 Enter/Leave。
+	loopBodyDepth int
+
+	// staticLitSeq: 循环内静态字面量别名的唯一序号（保证同一函数内不重名）
+	staticLitSeq int
+
+	// currentFunctionBody: 当前正在生成的函数体 AST（Bug1 变异/重赋值扫描用）。
+	// 嵌套函数/lambda 生成时保存恢复（见 funcgen 的生成路径）。
+	currentFunctionBody []ast.Statement
+
 	// 调用图与递归环节点集合（惰性构建一次，见 callgraph.go）：
 	// 判断"函数是否处于递归环"（含互递归），供 recursion_scope_depth 诊断用
 	callGraph      map[string][]string
@@ -1605,6 +1616,14 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	// （KBUG_KMM_FREE_NOOP_SURVIVOR_LEAK 的复发点）。
 	// 该标志的语义是「本条声明不需要缺省分配」，按声明一次性消费即可；
 	// 同名变量重新声明时由 concGuardedDecl 重新置位，无需在此复位。
+}
+
+// EnterLoopBody / LeaveLoopBody 循环体生成深度跟踪（Bug1 判定用）
+func (cg *CodeGenerator) EnterLoopBody() { cg.loopBodyDepth++ }
+func (cg *CodeGenerator) LeaveLoopBody() {
+	if cg.loopBodyDepth > 0 {
+		cg.loopBodyDepth--
+	}
 }
 
 // MarkOwnedObj 标记变量是本作用域新建的类实例（所有权在当前作用域）

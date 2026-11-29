@@ -270,3 +270,78 @@ func TestStringBorrow_ReturnClones(t *testing.T) {
 		t.Fatalf("借用视图跨函数返回必须克隆（string_copy），否则调用方回收释放源缓冲区:\n%s", cCode)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Bug1：循环内纯字面量长字符串 → 静态常量别名（零堆分配、零拷贝）
+// ---------------------------------------------------------------------------
+
+// 循环体内的纯字面量（含 std.string.create 包装与拼接链）生成
+// static const char 数组 + string_wrap 别名，不再逐轮 string_create。
+func TestLoopStringLiteral_StaticAlias(t *testing.T) {
+	src := "import std.io\n" +
+		"import std.string\n" +
+		"fn main() {\n" +
+		"    for i in range(4) {\n" +
+		"        String border = std.string.create(\"+----------------------------------------+\")\n" +
+		"        std.io.println(border, \" row \", i)\n" +
+		"    }\n" +
+		"    for i in range(2) {\n" +
+		"        String sep = std.string.create(\"[======\" + \"------\" + \"======]\")\n" +
+		"        std.io.println(sep)\n" +
+		"    }\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	if !strings.Contains(cCode, "static const char __kaula_static_str_") {
+		t.Fatalf("循环内纯字面量长字符串必须生成静态常量别名:\n%s", cCode)
+	}
+	if strings.Count(cCode, "string_wrap(__kaula_static_str_") != 2 {
+		t.Fatalf("两处循环字面量都应走 string_wrap 别名（拼接链折叠）:\n%s", cCode)
+	}
+	if strings.Contains(cCode, "string_create(\"+----") {
+		t.Fatalf("循环内字面量不得再走 string_create（每轮堆分配+拷贝）:\n%s", cCode)
+	}
+}
+
+// 变异场景（string_set_char_at）保守回退 string_create，防止污染共享静态常量。
+func TestLoopStringLiteral_MutationFallsBackToCreate(t *testing.T) {
+	src := "import std.io\n" +
+		"import std.string\n" +
+		"fn main() {\n" +
+		"    for i in range(2) {\n" +
+		"        String mutableLit = std.string.create(\"abcdefghijklmnopqrstuvwxyz\")\n" +
+		"        std.string.string_set_char_at(mutableLit, 0, 'Z')\n" +
+		"        std.io.println(mutableLit)\n" +
+		"    }\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	if strings.Contains(cCode, "string_wrap(__kaula_static_str_") {
+		t.Fatalf("被变异的循环字面量必须保守回退 string_create（静态常量不可变）:\n%s", cCode)
+	}
+	if !strings.Contains(cCode, "string_create(\"abcdefghijklmnopqrstuvwxyz\")") {
+		t.Fatalf("变异场景应保持既有 string_create 路径:\n%s", cCode)
+	}
+}
+
+// 循环内重赋值场景同样保守回退；短字面量（≤SSO）走既有 SSO 路径不别名。
+func TestLoopStringLiteral_ReassignAndShortLiteral(t *testing.T) {
+	src := "import std.io\n" +
+		"import std.string\n" +
+		"fn main() {\n" +
+		"    String kept = \"\"\n" +
+		"    for i in range(2) {\n" +
+		"        kept = std.string.create(\"outer_scope_visible_long_literal\")\n" +
+		"    }\n" +
+		"    std.io.println(kept)\n" +
+		"    for i in range(3) {\n" +
+		"        String dot = std.string.create(\".\")\n" +
+		"        std.io.println(dot)\n" +
+		"    }\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	if strings.Contains(cCode, "string_wrap(__kaula_static_str_") {
+		t.Fatalf("赋值目标（非循环内声明）不得别名:\n%s", cCode)
+	}
+	if !strings.Contains(cCode, "string_create(\"outer_scope_visible_long_literal\")") {
+		t.Fatalf("重赋值场景应保持既有路径:\n%s", cCode)
+	}
+}
