@@ -2450,6 +2450,7 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 		module string
 	}{
 		{"string_survivor_free(", "std.string"},
+		{"string_copy(", "std.string"},
 		{"string_length(", "std.string"},
 		{"string_substring(", "std.string"},
 		{"println(", "std.io"},

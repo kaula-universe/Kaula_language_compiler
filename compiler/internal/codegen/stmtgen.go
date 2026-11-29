@@ -142,6 +142,12 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 				}
 			}
 		}
+		// String 载荷所有权边界（clone-on-write / clone-on-read）：
+		// 聚合字段写入与字段读入局部变量的浅拷贝会让同一载荷被
+		// deepfree 与作用域出口各释放一次（double free），见 ownership_clone.go。
+		if cloneCode := sg.generateStringFieldCloneAssign(s); cloneCode != "" {
+			return cloneCode
+		}
 		// KMM 回卷悬垂修复：dst = src 标识符赋值的跨作用域逃逸检测。
 		// 块级 KMM 作用域退出时 scope_pop/offset_restore 回卷 bump 指针，回收块内
 		// 分配的对象；若块内通过普通赋值把对象引用传给外层局部变量或全局，
@@ -617,12 +623,20 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			builder.WriteString(" = \"" + escapeCString(strLit.Value) + "\"")
 		} else {
 			builder.WriteString(" = ")
+			// String 载荷所有权边界（clone-on-read）：初始化值为堆聚合的
+			// String 字段读取时改为 string_copy 克隆，避免浅拷贝共享载荷
+			// 被 deepfree 与本变量作用域出口双重释放。
 			// 泛型 enum 构造（Result.Ok(42)）：普通主路径（非 SOR/非指针）
 			// 同样需要声明类型上下文，否则构造点只从字面量推断类型参数
 			// （42→i32，E 缺失）→ 实例化名与声明类型不一致。
 			prevCtx := sg.codegen.pendingEnumCtxType
 			sg.codegen.pendingEnumCtxType = stmt.Type
-			valueCode := sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
+			var valueCode string
+			if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
+				valueCode = cloned
+			} else {
+				valueCode = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
+			}
 			sg.codegen.pendingEnumCtxType = prevCtx
 			// 声明类型是 interface 而初始值是具体类对象 → 装箱成接口句柄
 			valueCode = sg.codegen.expressionGenerator.liftInterfaceValue(stmt.Type, valueCode, stmt.Value)
@@ -960,6 +974,11 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 		}
 		builder.WriteString(" = ")
 		initCode := sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
+		// String 载荷所有权边界（clone-on-read）：auto 变量初始化值为堆聚合的
+		// String 字段读取时改为 string_copy 克隆（同显式声明路径）。
+		if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
+			initCode = cloned
+		}
 		// 修复 #25：登记编译期可知的堆分配常量大小（promote 回退用）
 		sg.codegen.recordAllocSizeHint(stmt.Name, initCode)
 		builder.WriteString(initCode)
@@ -3082,6 +3101,11 @@ func (sg *StatementGenerator) concKMMExitPopLines() string {
 func (sg *StatementGenerator) generateReturnStatementNormal(stmt *ast.ReturnStatement) string {
 	retType := sg.codegen.currentFunctionReturnType
 	isVoid := (retType == "" || retType == "void" || retType == "Void")
+
+	// String 载荷所有权边界（clone-on-return）：返回堆聚合的 String 字段或
+	// String 形参时，载荷仍归原所有者（deepfree / 调用方实参）所有，
+	// 浅返回会让调用方返回值共享载荷 → 双重释放。改写为 string_copy 克隆。
+	stmt = sg.rewriteReturnForStringOwnership(stmt)
 
 	// 链构造器 return 快路径：返回的节点归调用方 bump 区所有。
 	// 不做 promote、不做 per-object free、不回卷 survivor/bump、不弹 KMM 栈——

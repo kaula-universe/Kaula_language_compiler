@@ -124,6 +124,22 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Fixed
+- **聚合结构 String 字段双重释放（double free，静默内存损坏）**：class/struct 的
+  String 字段此前与外部 String 变量**浅拷贝共享载荷**。实例在作用域出口触发
+  `__kaula_deepfree_T`（P-B 深释放）释放字段载荷后，main 的结构性
+  `string_survivor_free(save)` 又对同一堆指针释放一次——survivor slab 路径
+  重复入垃圾箱（docs/security-review-2026-10.md：同一槽位可被二次发放，
+  静默内存损坏）。四条跨界路径全部中招：构造器参数写入字段、直接字段赋值
+  `g.path = s`、字段读入局部变量 `String v = g.path`、`return g.path` /
+  `return 形参`。修复（`compiler/internal/codegen/ownership_clone.go`）：
+  确立不变量「每个 String 堆载荷任意时刻恰好一个所有者」，所有权跨界一律
+  **clone-on-write / clone-on-read / clone-on-return**（`string_copy`，
+  SSO 感知 ≤15 字节零堆分配）；临时表达式右值与值语义 struct 字段保持浅赋值
+  （其载荷单次释放，克隆反而泄漏）；clone-on-write 先克隆后释放旧自有载荷，
+  循环内反复覆盖逐轮释放、数据收敛不增长。回归：
+  `test/string_field_ownership.kl`（四路径 + SSO + 循环收敛，双模式）与
+  `internal/codegen/ownership_clone_test.go` 六项定向单测；语料 138/138、
+  Go 全量测试通过，valgrind 零错误零泄漏。设计说明：`docs/string-ownership.md`。
 - **现代语法在 class/lambda 组合下的五处代码生成缺陷**（由三款官方游戏的现代语法重写暴露）：
   1. **lambda 体内错误回收外层变量**：lambda 的 return 清理沿作用域链越过了 lambda
      边界，把外层 `class` 变量生成 `__kaula_deepfree_T(outer)`，在 lambda 作用域内

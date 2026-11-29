@@ -1,0 +1,214 @@
+package codegen
+
+import (
+	"strings"
+
+	"kaula/internal/ast"
+)
+
+/*
+ * String 载荷所有权边界（Bug3 修复：聚合结构 String 字段双重释放）
+ *
+ * == 不变量 ==
+ *
+ * 每个 String 载荷（len>15 时的堆指针）在任何时刻**恰好一个所有者**：
+ * 要么是某个局部变量（作用域出口 string_survivor_free 回收），
+ * 要么是某个堆聚合实例的字段（__kaula_deepfree_T 回收），绝不同时属于两者。
+ *
+ * == 违反不变量的四条跨界路径（修复前全部为浅拷贝） ==
+ *
+ *  1. 写入：obj.field = s          —— s 的作用域出口回收 + deepfree(obj) 释放字段
+ *     → 同一载荷两次 string_survivor_free（survivor slab 路径重复入垃圾箱，
+ *       同一槽位可能被二次发放，见 docs/security-review-2026-10.md）；
+ *  2. 读出：String v = obj.field   —— deepfree(obj) 释放字段 + v 的作用域出口回收；
+ *  3. 赋值：v = obj.field          —— 同上；
+ *  4. 返回：return obj.field / return param —— 调用方持有的返回值与字段/实参
+ *     载荷共享，双重释放。
+ *
+ * == 修复口径：所有权跨界一律 clone（string_copy，SSO 感知零分配） ==
+ *
+ *   1. 写入 obj.field = s   → { String __tmp = string_copy(s);
+ *                               string_survivor_free(obj.field);  // 释放旧自有载荷
+ *                               obj.field = __tmp; }
+ *      （先克隆后释放：s 即字段自身的自赋值场景也安全）
+ *   2/3. 读出/赋值 v = obj.field → v = string_copy(obj.field)
+ *   4. return obj.field / return s(形参) → return string_copy(...)
+ *
+ * 明确**不**克隆的场景（保持浅赋值，避免性能退化与泄漏）：
+ *   - 右值是临时表达式（std.string.create/concat 等的返回值）：
+ *     其载荷目前仅由赋值目标持有，浅赋值恰好单次释放；
+ *   - 值语义 struct（栈上复合字面量）的字段：不参与 deepfree，字段与源共享
+ *     载荷恰为单次释放；
+ *   - String 局部变量之间的赋值/声明：由别名组（GetVarAliasGroup）去重回收。
+ *
+ * clone 采用 string_copy（SSO 感知：len<=15 零堆分配），因此对短字符串
+ * 该修复零开销；长字符串多一次拷贝，换来确定性的单次释放。
+ */
+
+// isStringFieldType 判断 Kaula 字段类型是否为 String。
+func isStringFieldType(t string) bool {
+	switch t {
+	case "string", "str", "String":
+		return true
+	}
+	return false
+}
+
+// fieldIsString 查询聚合类型（class/struct）className 是否存在名为 field 的
+// String 字段。非聚合、字段不存在或字段非 String 均返回 false。
+func (sg *StatementGenerator) fieldIsString(className, field string) bool {
+	if className == "" || field == "" || sg.codegen.typeGenerator == nil {
+		return false
+	}
+	for _, f := range sg.codegen.typeGenerator.getClassFields(className) {
+		if f != nil && f.Name == field {
+			return isStringFieldType(f.Type)
+		}
+	}
+	return false
+}
+
+// stringFieldAccessC 若 expr 是「堆聚合 String 字段读取」（obj.field 且 obj 为
+// 指针类型的聚合实例），返回其 C 访问式 "obj->field"。嵌套成员（a.b.c）与
+// 值语义 struct 字段（栈上、无 deepfree）均不命中，保持既有浅语义。
+func (sg *StatementGenerator) stringFieldAccessC(expr ast.Expression) (string, bool) {
+	ma, ok := expr.(*ast.MemberAccessExpression)
+	if !ok {
+		return "", false
+	}
+	objIdent, ok := ma.Object.(*ast.Identifier)
+	if !ok {
+		return "", false
+	}
+	if !sg.isPointerTyped(objIdent.Name) {
+		return "", false
+	}
+	className := sg.codegen.GetSymbolType(objIdent.Name)
+	if !sg.fieldIsString(className, ma.Member) {
+		return "", false
+	}
+	return objIdent.Name + "->" + ma.Member, true
+}
+
+// stringOwnedElsewhere 判断 String 表达式的载荷是否「另有其主」——即除了本次
+// 赋值目标之外，还有别处会对该载荷做结构性释放（作用域出口回收或聚合深释放）：
+//   - 标识符（局部变量/形参）：作用域出口 string_survivor_free；
+//   - 另一聚合的字段读取：该聚合的 __kaula_deepfree_*。
+func (sg *StatementGenerator) stringOwnedElsewhere(expr ast.Expression) bool {
+	if id, ok := unwrapAssignSource(expr); ok {
+		return sg.isStringTyped(id.Name)
+	}
+	_, ok := sg.stringFieldAccessC(expr)
+	return ok
+}
+
+// ownedStringSourceC 生成「另有其主」String 源的 C 读取式（标识符名或字段访问）。
+func (sg *StatementGenerator) ownedStringSourceC(expr ast.Expression) (string, bool) {
+	if id, ok := unwrapAssignSource(expr); ok && sg.isStringTyped(id.Name) {
+		return id.Name, true
+	}
+	return sg.stringFieldAccessC(expr)
+}
+
+// emitCloneOnWrite 生成聚合字段写入的 clone-on-write 语句块。
+// 顺序必须是「先克隆 → 再释放旧载荷 → 后写入」：src 即字段自身的自赋值
+// （g.title = g.title）场景下，克隆发生在释放之前才不会读到已释放内存。
+func (sg *StatementGenerator) emitCloneOnWrite(dst, src string) string {
+	indent := sg.codegen.indentString()
+	var b strings.Builder
+	b.WriteString(indent)
+	b.WriteString("{ /* clone-on-write: aggregate owns its String payload (double-free fix) */\n")
+	b.WriteString(indent)
+	b.WriteString("    String __kaula_field_clone = string_copy(" + src + ");\n")
+	b.WriteString(indent)
+	b.WriteString("    string_survivor_free(" + dst + "); /* release previous owned payload (owned solely by field) */\n")
+	b.WriteString(indent)
+	b.WriteString("    " + dst + " = __kaula_field_clone;\n")
+	b.WriteString(indent)
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// generateStringFieldCloneAssign 处理 String 载荷跨所有权边界的赋值语句：
+//   1. obj.field = <另有其主的 String>   → clone-on-write（含释放旧自有载荷）
+//   2. v = obj.field（String 局部变量）  → clone-on-read
+// 命中返回生成的 C 语句；未命中返回 ""（调用方回退既有路径）。
+func (sg *StatementGenerator) generateStringFieldCloneAssign(stmt *ast.ExpressionStatement) string {
+	bin, ok := stmt.Expression.(*ast.BinaryExpression)
+	if !ok || (bin.Operator != "=" && bin.Operator != "ASSIGN") {
+		return ""
+	}
+
+	// Case 1: 写入堆聚合的 String 字段
+	if ma, ok := bin.Left.(*ast.MemberAccessExpression); ok {
+		objIdent, ok := ma.Object.(*ast.Identifier)
+		if !ok || !sg.isPointerTyped(objIdent.Name) {
+			return ""
+		}
+		className := sg.codegen.GetSymbolType(objIdent.Name)
+		if !sg.fieldIsString(className, ma.Member) {
+			return ""
+		}
+		src, ok := sg.ownedStringSourceC(bin.Right)
+		if !ok {
+			return "" // 临时表达式右值：浅赋值即单次释放，保持既有行为
+		}
+		return sg.emitCloneOnWrite(objIdent.Name+"->"+ma.Member, src)
+	}
+
+	// Case 2: String 局部变量 ← 堆聚合字段读取
+	if id, ok := bin.Left.(*ast.Identifier); ok && sg.isStringTyped(id.Name) {
+		if access, ok := sg.stringFieldAccessC(bin.Right); ok {
+			return sg.codegen.indentString() + id.Name +
+				" = string_copy(" + access + "); /* clone-on-read: local owns its own payload (double-free fix) */\n"
+		}
+	}
+	return ""
+}
+
+// stringCloneCall 把表达式包装为 string_copy(<expr>) 调用（返回值所有权克隆）。
+func (sg *StatementGenerator) stringCloneCall(expr ast.Expression) ast.Expression {
+	return &ast.CallExpression{
+		Function: &ast.Identifier{Name: "string_copy"},
+		Args:     []ast.Expression{expr},
+		Pos:      expr.GetPosition(),
+	}
+}
+
+// rewriteReturnForStringOwnership 对 return 值做所有权边界改写：
+//   - return obj.field（堆聚合 String 字段）；
+//   - return s（String 形参——形参是借用，载荷归调用方实参所有）。
+//
+// 二者的载荷在函数返回后仍被原所有者（聚合 deepfree / 调用方实参作用域回收）
+// 持有并释放，浅返回会让调用方返回值与原所有者共享载荷 → 双重释放。
+// 改写为 return string_copy(...) 后返回值独占新克隆的载荷。
+// 局部变量 return 不改写：return 路径已排除其回收（returnVarName），
+// 载荷唯一所有者是调用方持有的返回值，本来就是单次释放。
+func (sg *StatementGenerator) rewriteReturnForStringOwnership(stmt *ast.ReturnStatement) *ast.ReturnStatement {
+	if stmt == nil || stmt.Value == nil {
+		return stmt
+	}
+	needClone := false
+	if _, ok := sg.stringFieldAccessC(stmt.Value); ok {
+		needClone = true
+	} else if id, ok := unwrapAssignSource(stmt.Value); ok && sg.isStringTyped(id.Name) {
+		if sym := sg.codegen.GetSymbol(id.Name); sym != nil &&
+			(sym.Scope == "parameter" || sym.Scope == "param") {
+			needClone = true
+		}
+	}
+	if !needClone {
+		return stmt
+	}
+	return &ast.ReturnStatement{Value: sg.stringCloneCall(stmt.Value), Pos: stmt.Pos}
+}
+
+// rewriteStringFieldReadInit 对「String 变量声明 = 堆聚合字段读取」的初始化式
+// 做克隆改写（clone-on-read），返回改写后的 C 初始化代码；未命中返回 ""。
+func (sg *StatementGenerator) rewriteStringFieldReadInit(value ast.Expression) string {
+	access, ok := sg.stringFieldAccessC(value)
+	if !ok {
+		return ""
+	}
+	return "string_copy(" + access + ")"
+}
