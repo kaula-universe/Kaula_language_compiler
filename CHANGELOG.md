@@ -124,6 +124,18 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Fixed
+- **string_create 的 Move/Copy 语义显式化 + 新增 std.string.borrow 借用视图（Bug2）**：
+  `String text = std.string.create(data)` 中 `string_create` 是**复制**语义
+  （载荷拷入 SSO 或新 KMM 缓冲区），随后对源缓冲区 `data` 的回收（KMM 来源
+  `kmm_v4_survivor_free(data)`；extern 来源按约定跳过）不会产生悬垂指针——
+  行为正确，本轮以定向单测与语料锁定。新增 `std.string.borrow(src)`
+  （C 符号 `string_borrow`，实现为 `string_wrap` 的语言级暴露）：
+  **借用**语义零拷贝视图，长串直接别名源缓冲区；编译器对借用视图变量跳过
+  结构性回收（源缓冲区在 survivor 段时提前释放别名指针 = double free），
+  借用视图跨函数返回自动 `string_copy` 克隆，赋给聚合字段走 clone-on-write。
+  回归：`test/string_ownership_semantics.kl`（std.fs 端到端，双模式）与
+  `internal/codegen/ownership_clone_test.go` 三项单测；文档：
+  `docs/string-ownership.md` §7、`docs/tutorials/stdlib-usage.md`。
 - **聚合结构 String 字段双重释放（double free，静默内存损坏）**：class/struct 的
   String 字段此前与外部 String 变量**浅拷贝共享载荷**。实例在作用域出口触发
   `__kaula_deepfree_T`（P-B 深释放）释放字段载荷后，main 的结构性

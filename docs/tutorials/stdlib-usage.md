@@ -104,6 +104,50 @@ fn main() {
 > 需要显式把长度作为参数传入。`extract` 同样不能用于字符串——它是 SOR 的
 > 容器元素所有权提取原语，对 `String` 会报语义错误。
 
+#### `create` 与 `borrow`：复制语义与借用语义（Move/Copy 显式化）
+
+从 C 缓冲区（`char*`）构造 `String` 有两个入口，语义不同：
+
+| 函数 | 语义 | 载荷 | 典型用途 |
+|---|---|---|---|
+| `std.string.create(src)` | **复制**（Copy） | 拷入 SSO（≤15 字节）或新 KMM 缓冲区，String 独占载荷 | 常规入口；之后释放 `src` 完全安全 |
+| `std.string.borrow(src)` | **借用**（零拷贝视图） | 长串直接别名 `src`，不分配、不复制；短串仍拷入 SSO | 「读完即弃」的只读场景，避免一次全量拷贝 |
+
+```kaula
+import std.io
+import std.string
+import std.fs
+
+fn main() {
+    String path = std.string.create("/tmp/data.txt")
+    u64 size = 0
+    char* data = std.fs.fs_read_file(path, &size)
+
+    # 复制语义：text 独占自己的载荷，data 之后被回收是安全的（无悬垂）
+    String text = std.string.create(data)
+
+    # 借用语义：view 直接别名 data（零拷贝）。
+    # 契约：view 的生命周期不得超过 data；编译器对借用视图变量
+    # 跳过结构性回收，载荷由 data 的所有者按原计划释放。
+    String view = std.string.borrow(data)
+
+    std.io.println(text, " ", view)
+}
+```
+
+借用规则（编译器强制）：
+
+- 借用视图变量**不参与**结构性回收（early-free / 作用域出口的
+  `string_survivor_free`）——源缓冲区落在 survivor 段时提前释放别名指针
+  等于 double free，编译器直接跳过；
+- 借用视图**跨函数返回**会被编译器自动克隆（`string_copy`），返回值独占
+  载荷，调用方的回收不会触碰源缓冲区；
+- 借用视图赋给聚合字段走 clone-on-write（见 `docs/string-ownership.md`），
+  字段独占克隆出的载荷。
+
+> `create` 是默认选择；只有热点路径上「确定视图不越过源缓冲区生命周期」时
+> 才用 `borrow`。两者内容一致，只是所有权与拷贝开销不同。
+
 ### std.math — 数学函数
 
 `sin`、`cos`、`sqrt`、`pow`、`abs` 等标准数学函数。

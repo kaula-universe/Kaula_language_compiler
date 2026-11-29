@@ -90,3 +90,28 @@ SnakeGame g = SnakeGame(save)        // self.savePath 与 save 共享 P（修复
   `go test ./...` 全部通过。
 - 内存验证：全部复现程序与语料在 valgrind 下
   `ERROR SUMMARY: 0 errors`、`in use at exit: 0 bytes`。
+
+## 7. Bug2：`string_create` 的 Move/Copy 语义与 `std.string.borrow` 借用视图
+
+外部缓冲区（如 `std.fs.fs_read_file` 返回的 `char*`）转 `String` 有两条路径，
+语义在运行时与编译器两侧均已显式化：
+
+| API | 语义 | 载荷所有权 | 编译器行为 |
+|-----|------|-----------|-----------|
+| `std.string.create(src)` | 复制（Copy） | String 独占（SSO 或新 KMM 缓冲区） | 创建后对源缓冲区按 origin 正常回收（KMM → `kmm_v4_survivor_free(data)`；extern → 按约定跳过）——copy 后 free 无悬垂，是正确行为 |
+| `std.string.borrow(src)`（本轮新增） | 借用（零拷贝视图） | 载荷归**源缓冲区**所有 | 借用视图变量跳过结构性回收（early-free / 作用域出口 `string_survivor_free`）；跨函数返回自动 `string_copy` 克隆；写入聚合字段走 clone-on-write |
+
+`borrow` 的实现是 `string_wrap`（`std/string/string.h`）的语言级暴露
+（C 符号 `string_borrow`，`stdlib.json` 登记）：≤15 字节拷入 SSO（与 create
+一致），长串 `ptr` 直接别名源缓冲区。契约：**视图生命周期不得超过源缓冲区**。
+
+设计取舍：没有引入 Rust 式 `From`/`Into` trait 机制——`String` 是值类型结构体，
+浅拷贝即隐式借用，本轮已用 clone-on-write 把「聚合字段」这一最大的共享源堵住；
+对剩余的显式跨界场景，`create`（复制、独占）与 `borrow`（零拷贝、豁免回收）
+两个入口即可把所有权表达清楚，且编译器对借用视图做的是**确定性豁免**
+（结构化回收跳过 + 返回克隆），不依赖用户自律。
+
+回归：`internal/codegen/ownership_clone_test.go`（复制语义 + 源回收安全、
+借用视图豁免结构性回收、借用视图返回克隆）与
+`test/string_ownership_semantics.kl`（std.fs 端到端：create/borrow 内容一致、
+视图返回克隆）。

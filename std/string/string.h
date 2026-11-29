@@ -57,6 +57,20 @@ extern String string_create_from_bool(bool value);
 extern String string_copy(String str);
 extern String string_substring(String str, size_t start, size_t length);
 
+// 借用视图（Bug2 修复：Move/Copy 语义的显式化）。
+//
+// Kaula 字符串所有权语义对照：
+//   - string_create(src)   ：**复制**（Copy）——载荷拷入 SSO 或新 KMM 缓冲区，
+//     返回的 String 独占自己的载荷；调用后释放 src 完全安全，无悬垂风险。
+//   - string_borrow(src)   ：**借用**（Borrow / 零拷贝视图）——len<=15 时拷入
+//     SSO（与 create 相同），否则 ptr 直接别名 src（不分配、不复制）。
+//     契约：**视图的生命周期不得超过源缓冲区**；视图变量不参与结构性回收
+//     （编译器对借用视图变量跳过 string_survivor_free，源缓冲区由其所有者
+//     按原计划释放）。适用于「读完即弃」的只读场景（如 fs_read_file 缓冲区
+//     转视图），避免一次全量拷贝。
+//   - string_copy(s)       ：显式深拷贝任意 String（clone-on-write 的实现基础）。
+extern String string_borrow(const char* str);
+
 // 长寿命字符串（Task #18）：载荷从 KMM 幸存段（kmm_v4_alloc_global）分配。
 // 不受 scope_pop 回卷影响；SOR 浅提升（仅复制 {len,ptr} 外壳）后载荷
 // 指针依然有效——适用于 webview 回调、事件队列等需跨作用域存活的场景。

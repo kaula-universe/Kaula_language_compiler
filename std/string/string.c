@@ -56,6 +56,13 @@ String string_create(const char* str) {
     return string_from_cstr(str, len);
 }
 
+// 借用视图（零拷贝）：长串直接别名源缓冲区，短串仍拷入 SSO。
+// 所有权契约见 string.h 的 string_borrow 注释——载荷归源缓冲区所有，
+// 视图不参与结构性回收（编译器对借用视图变量跳过 string_survivor_free）。
+String string_borrow(const char* str) {
+    return string_wrap(str);
+}
+
 String string_create_from_char(char c) {
     String result;
     result.len = 1;

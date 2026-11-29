@@ -139,6 +139,12 @@ func (sg *StatementGenerator) generateStringFieldCloneAssign(stmt *ast.Expressio
 		return ""
 	}
 
+	// 借用视图赋值（v = std.string.borrow(...)）：仅登记回收豁免标记，
+	// 生成走普通赋值路径（返回 "" 不拦截）。
+	if id, ok := bin.Left.(*ast.Identifier); ok && sg.isStringTyped(id.Name) {
+		sg.recordStringBorrowFromAST(id.Name, bin.Right)
+	}
+
 	// Case 1: 写入堆聚合的 String 字段
 	if ma, ok := bin.Left.(*ast.MemberAccessExpression); ok {
 		objIdent, ok := ma.Object.(*ast.Identifier)
@@ -196,6 +202,11 @@ func (sg *StatementGenerator) rewriteReturnForStringOwnership(stmt *ast.ReturnSt
 			(sym.Scope == "parameter" || sym.Scope == "param") {
 			needClone = true
 		}
+		// 借用视图返回：视图载荷归源缓冲区所有，跨函数返回必须克隆，
+		// 否则调用方对返回值的结构性回收会释放仍归源所有者所有的缓冲区。
+		if sg.codegen.IsBorrowedString(id.Name) {
+			needClone = true
+		}
 	}
 	if !needClone {
 		return stmt
@@ -211,4 +222,56 @@ func (sg *StatementGenerator) rewriteStringFieldReadInit(value ast.Expression) s
 		return ""
 	}
 	return "string_copy(" + access + ")"
+}
+
+// ---------------------------------------------------------------------------
+// std.string.borrow（借用视图 / Bug2 修复：Move 与 Copy 语义的显式化）
+//
+// string_create(src) 是**复制**语义（载荷拷入 SSO 或新 KMM 缓冲区），返回的
+// String 独占载荷——调用后释放 src 完全安全，这正是代码生成器在
+// `String text = std.string.create(data)` 之后对 data 发射回收没有悬垂风险的
+// 原因。string_borrow(src) 是**借用**语义（零拷贝视图）：长串直接别名源
+// 缓冲区。借用视图的载荷归源缓冲区所有，因此编译器对借用视图变量**跳过**
+// 结构性回收（early-free / 作用域出口的 string_survivor_free）——否则源缓冲区
+// 落在 survivor 段时会被视图提前释放、源所有者再释放 → double free。
+// ---------------------------------------------------------------------------
+
+// recordStringBorrowFromAST 若声明初始值是 std.string.borrow(...)（或 string_wrap）
+// 调用，把目标变量登记为借用视图；若初始值是另一借用视图标识符则传播标记
+// （String w = v 与 v 同为视图，载荷都归源缓冲区）。
+func (sg *StatementGenerator) recordStringBorrowFromAST(name string, expr ast.Expression) {
+	if name == "" || expr == nil {
+		return
+	}
+	// 穿透 as<T>() / 括号包装（不改变对象身份）
+	if cast, ok := expr.(*ast.TypeCastExpression); ok {
+		expr = cast.Expression
+	}
+	if paren, ok := expr.(*ast.ParenExpression); ok {
+		expr = paren.Inner
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpression:
+		if e.Function == nil {
+			return
+		}
+		member := ""
+		switch f := e.Function.(type) {
+		case *ast.Identifier:
+			member = f.Name
+		case *ast.MemberAccessExpression:
+			member = f.Member
+		default:
+			return
+		}
+		if member == "borrow" || member == "string_borrow" ||
+			member == "wrap" || member == "string_wrap" {
+			sg.codegen.MarkBorrowedString(name)
+		}
+	case *ast.Identifier:
+		// 借用视图的局部别名传播：w 与 v 同为视图，谁都不拥有载荷
+		if sg.codegen.IsBorrowedString(e.Name) {
+			sg.codegen.MarkBorrowedString(name)
+		}
+	}
 }

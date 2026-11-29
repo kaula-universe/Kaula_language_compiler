@@ -340,6 +340,13 @@ type CodeGenerator struct {
 	//     使新持有者悬垂（声明还在、内容丢失）。
 	assignEscapedVars map[string]bool
 
+	// borrowedStringVars: 借用视图 String 变量集合（std.string.borrow 的返回值）。
+	// 借用视图的 ptr 是源缓冲区的**别名**（零拷贝），载荷归源缓冲区所有；
+	// 若对其发射 string_survivor_free，当源缓冲区落在 survivor 段时会提前
+	// 释放源缓冲区（源所有者随后再释放 → double free）。因此结构性回收
+	// （early-free / 作用域出口）必须跳过借用视图变量。
+	borrowedStringVars map[string]bool
+
 	// promoteHolders: **持有** promote 出来的幸存副本的变量名集合（赋值/提取的目标）。
 	// 与 assignEscapedVars（标记**源**变量、用于抑制源自身的 free）互补：
 	// 这里标记的是目标变量，用于 return 判定——若返回值正是某个幸存副本的持有者，
@@ -1590,6 +1597,7 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	delete(cg.assignEscapedVars, name)
 	delete(cg.earlyFreedVars, name)
 	delete(cg.ownedObjVars, name)
+	delete(cg.borrowedStringVars, name)
 	// 注意：**不**清除 initializerSuppliedVars。
 	// 该标志由 concGuardedDecl 在调用 generateVariableDeclaration 之前精确
 	// 置位，而后者内部会先 AddSymbol → ResetLifetimeFlags。若在此清除，
@@ -1604,6 +1612,19 @@ func (cg *CodeGenerator) MarkOwnedObj(name string) {
 	if name != "" {
 		cg.ownedObjVars[name] = true
 	}
+}
+
+// MarkBorrowedString 标记变量是借用视图 String（std.string.borrow 的返回值，
+// ptr 是源缓冲区别名，载荷归源缓冲区所有）。结构性回收必须跳过。
+func (cg *CodeGenerator) MarkBorrowedString(name string) {
+	if name != "" {
+		cg.borrowedStringVars[name] = true
+	}
+}
+
+// IsBorrowedString 查询变量是否为借用视图 String
+func (cg *CodeGenerator) IsBorrowedString(name string) bool {
+	return cg.borrowedStringVars[name]
 }
 
 // IsOwnedObj 查询变量是否是本作用域新建的类实例
@@ -1945,6 +1966,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		sorInitSizes:             make(map[string]int),
 		declScopeDepth:           make(map[string]int),
 		assignEscapedVars:        make(map[string]bool),
+		borrowedStringVars:       make(map[string]bool),
 		promoteHolders:           make(map[string]bool),
 		paramNames:               make(map[string]bool),
 		safeLocalContainers:      make(map[string]bool),

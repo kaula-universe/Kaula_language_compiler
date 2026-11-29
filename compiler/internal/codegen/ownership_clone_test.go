@@ -193,3 +193,80 @@ func TestStringFieldOwnership_LoopCloneReleasesPrevious(t *testing.T) {
 		t.Fatalf("循环内反复写入必须释放旧自有载荷（否则 survivor 段随迭代线性增长）:\n%s", cCode)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Bug2：string_create 的 Move/Copy 语义 + std.string.borrow 借用视图
+// ---------------------------------------------------------------------------
+
+// string_create 是**复制**语义：`String text = std.string.create(data)` 生成
+// string_create(data)（载荷拷入 SSO/新缓冲区），随后对源缓冲区 data 的回收
+// （kmm 来源 → kmm_v4_survivor_free）不会造成悬垂——这是有意为之的正确行为。
+func TestStringCreateCopySemantics_SourceReclaimSafe(t *testing.T) {
+	// 单测环境无法解析 std.fs 模块目录，源缓冲区用 extern fn 声明；
+	// std.fs.fs_read_file（KMM 来源）场景由 test/string_ownership_semantics.kl
+	// 端到端覆盖：生成的 C 为 string_create(data) + kmm_v4_survivor_free(data)。
+	src := "extern fn ext_data() -> char*\n" +
+		"import std.io\n" +
+		"import std.string\n" +
+		"fn main() {\n" +
+		"    char* data = ext_data()\n" +
+		"    String text = std.string.create(data)\n" +
+		"    std.io.println(text)\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	if !strings.Contains(cCode, "String text = string_create(data);") {
+		t.Fatalf("string_create 必须是复制语义（string_create(data) 拷贝载荷）:\n%s", cCode)
+	}
+	// extern 来源按其所有权约定跳过回收；KMM 来源（std.fs.fs_read_file 的
+	// kmm_v4_malloc 缓冲区）在端到端语料中生成 kmm_v4_survivor_free(data)。
+	if !strings.Contains(cCode, "skip survivor_free for data (extern-origin") {
+		t.Fatalf("extern 来源源缓冲区按约定跳过回收:\n%s", cCode)
+	}
+}
+
+// std.string.borrow 是**借用**语义（零拷贝视图）：长串直接别名源缓冲区。
+// 编译器对借用视图变量必须跳过结构性回收（string_survivor_free），否则
+// 源缓冲区在 survivor 段时会被视图提前释放 → 源所有者再释放 → double free。
+func TestStringBorrow_SkipsStructuralFree(t *testing.T) {
+	src := "extern fn ext_data() -> char*\n" +
+		"import std.io\n" +
+		"import std.string\n" +
+		"fn main() {\n" +
+		"    char* data = ext_data()\n" +
+		"    String view = std.string.borrow(data)\n" +
+		"    std.io.println(view)\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	if !strings.Contains(cCode, "String view = string_borrow(data);") {
+		t.Fatalf("std.string.borrow 必须生成零拷贝 string_borrow:\n%s", cCode)
+	}
+	if strings.Contains(cCode, "string_survivor_free(view)") {
+		t.Fatalf("借用视图变量不得被结构性回收（载荷归源缓冲区所有）:\n%s", cCode)
+	}
+	if !strings.Contains(cCode, "borrowed view, payload owned by source buffer") {
+		t.Fatalf("借用视图跳过必须带可审计注释:\n%s", cCode)
+	}
+}
+
+// 借用视图跨函数返回：返回值独占克隆（string_copy），调用方的结构性回收
+// 不会释放仍归源缓冲区所有者所有的内存。
+func TestStringBorrow_ReturnClones(t *testing.T) {
+	src := "extern fn ext_data() -> char*\n" +
+		"import std.io\n" +
+		"import std.string\n" +
+		"fn view() String {\n" +
+		"    char* data = ext_data()\n" +
+		"    String v = std.string.borrow(data)\n" +
+		"    return v\n" +
+		"}\n" +
+		"fn main() {\n" +
+		"    String out = view()\n" +
+		"    std.io.println(out)\n" +
+		"}\n"
+	cCode := generateWithEscape(t, src, nil)
+	// F17 求值提升会把克隆挂到 __typeof__ 临时变量上，两种形态都接受
+	if !strings.Contains(cCode, "return string_copy(v);") &&
+		!strings.Contains(cCode, "= string_copy(v);") {
+		t.Fatalf("借用视图跨函数返回必须克隆（string_copy），否则调用方回收释放源缓冲区:\n%s", cCode)
+	}
+}

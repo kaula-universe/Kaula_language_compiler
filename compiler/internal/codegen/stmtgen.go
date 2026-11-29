@@ -325,6 +325,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		sg.codegen.RecordAllocSizeFromAST(stmt.Name, stmt.Value)
 		// 多分配器 origin 追踪：识别变量初始化的分配函数（kmm/libc/extern/unknown）
 		sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
+		// 借用视图标记：初始值为 std.string.borrow(...) 时登记回收豁免
+		sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
 	}
 
 	// 数组尺寸引用 const（[capacity]Student）时先解析为字面值，
@@ -489,6 +491,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			// `u8* r = std.memory.kmm_v4_alloc(64)` 的 origin 恒为 unknown，
 			// 进而使「用户显式 free」抑制分支误跳过 survivor 回收 → 槽位泄漏。
 			sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
+			// 借用视图标记（SOR 路由同样登记，避免该分支提前 return 跳过）
+			sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
 			// 初始值已是指针（分配调用/别名/取址/成员下标）→ 声明处不再重复分配
 			return adapter.GenerateSmartVarAlloc(cType, stmt.Name, "", initValue,
 				sg.initProvidesPointer(stmt.Value))
@@ -947,6 +951,8 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 	sg.codegen.AddSymbol(stmt.Name, stmt.Type, false, "local", stmt.Pos.Line, stmt.Pos.Column)
 	sg.codegen.RecordDeclScopeDepth(stmt.Name)
 	sg.codegen.RecordAllocSizeFromAST(stmt.Name, stmt.Value)
+	// 借用视图标记：auto 变量初始值为 std.string.borrow(...) 时登记回收豁免
+	sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
 
 	// 记录数组字面量长度，供 spend 强制消费流使用
 	if arrLit, ok := stmt.Value.(*ast.ArrayLiteral); ok {
@@ -3782,6 +3788,13 @@ func (sg *StatementGenerator) generateEarlyFreeForStmtIndex(lastUse map[string]i
 		}
 		// String 类型：SSO 感知释放（只有 len>15 才释放堆指针）
 		if sg.isStringTyped(name) {
+			// 借用视图跳过：ptr 是源缓冲区别名，载荷归源缓冲区所有，
+			// 提前释放会在源所有者回收前释放别名指针（源在 survivor 段时
+			// 为真实 double free）。
+			if sg.codegen.IsBorrowedString(name) {
+				freed[name] = true
+				continue
+			}
 			// Phase 3：SSO-only String 跳过（载荷内联，释放是纯 no-op 噪音）
 			if sg.codegen.IsSSOOnlyStringVar(name) {
 				freed[name] = true
@@ -5002,6 +5015,14 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 		}
 		// String 类型：SSO 感知释放（只有 len>15 才释放堆指针）
 		if sg.isStringTyped(name) {
+			// 借用视图跳过：ptr 是源缓冲区别名，载荷归源缓冲区所有。
+			if sg.codegen.IsBorrowedString(name) {
+				b.WriteString(indent)
+				b.WriteString("/* structural: skip string_survivor_free for ")
+				b.WriteString(name)
+				b.WriteString(" (borrowed view, payload owned by source buffer) */\n")
+				continue
+			}
 			b.WriteString(indent)
 			b.WriteString("string_survivor_free(")
 			b.WriteString(name)

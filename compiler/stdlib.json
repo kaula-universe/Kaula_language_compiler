@@ -261,6 +261,12 @@
       ],
       "return": "String"
     },
+    "string_borrow": {
+      "args": [
+        "const char*"
+      ],
+      "return": "String"
+    },
     "string_substring": {
       "args": [
         "String",
