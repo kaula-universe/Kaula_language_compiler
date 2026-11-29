@@ -100,6 +100,20 @@ kaulac --version
 # 输出: kaulac v1.1.1 (26.10.5-master-xxxxxxx)
 ```
 
+### 长编译小游戏
+
+编译超过 10 秒时，可以在等待期间玩一局纯 Kaula 编写的终端小游戏：
+编译在后台继续，日志异步保存，编译结束时自动存档并回放日志。
+
+```bash
+kaulac arcade install snake     # 按需下载游戏（复用 pkglib）
+kaulac --arcade main.kl         # 超过 10s 后按 g 开玩
+kaulac --arcade-game snake main.kl   # 到阈值直接开始
+```
+
+游戏包独立建仓、带 `kaula-game.json` 专属标识；非交互式终端下自动关闭。
+详见 [docs/tools/arcade.md](docs/tools/arcade.md)。
+
 ---
 
 ## 版本号

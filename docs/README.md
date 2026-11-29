@@ -56,6 +56,7 @@
 
 - [构建与部署指南](deployment.md) - 工具链构建、安装布局、程序分发、交叉编译与裸机部署
 - [编译器 kaulac](tools/kaulac.md) - 全参数编译、缓存管理、pkglib 管理、裸机模式
+- [长编译小游戏 (arcade)](tools/arcade.md) - 编译超过阈值时玩纯 Kaula TUI 小游戏，日志异步保存、进度自动存档
 - [构建脚本 toolkit_build.py](tools/toolkit-build.md) - 一键全量/分目标构建
 - [代码格式化 (kaulac fmt)](tools/formatter.md) - 格式化规则、使用方法
 - [AST 转储 (dumpast)](tools/dumpast.md) - 调试解析器的 AST 树输出

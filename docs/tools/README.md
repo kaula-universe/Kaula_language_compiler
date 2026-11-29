@@ -9,6 +9,7 @@
 | 工具 | 文档 | 说明 |
 |------|------|------|
 | `kaulac` | [kaulac.md](kaulac.md) | 主编译器 CLI：编译、缓存管理、pkglib 管理、裸机与引导 |
+| `kaulac arcade` | [arcade.md](arcade.md) | 长编译小游戏：编译等待期玩纯 Kaula TUI 游戏，日志异步保存 |
 | `toolkit_build.py` | [toolkit-build.md](toolkit-build.md) | 一键构建脚本：编译器、标准库、freestanding 库、运行时 |
 
 ### 代码质量
@@ -27,6 +28,7 @@
 ## 快速导航
 
 - 日常编译程序 → [kaulac.md](kaulac.md)
+- 长编译时玩小游戏 / 编写游戏包 → [arcade.md](arcade.md)
 - 一键构建整个工具链 → [toolkit-build.md](toolkit-build.md)
 - 统一代码风格 → [formatter.md](formatter.md)
 - 调试解析器/AST → [dumpast.md](dumpast.md)

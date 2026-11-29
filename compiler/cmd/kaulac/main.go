@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"kaula/internal/arcade"
 	"kaula/internal/ast"
 	"kaula/internal/cache"
 	"kaula/internal/codegen"
@@ -1046,9 +1047,22 @@ var compilerValueFlags = map[string]bool{
 	"-debug-level": true, "--debug-level": true,
 	"-analyze-pkg": true, "--analyze-pkg": true,
 	"-build-pkglib": true, "--build-pkglib": true,
+	"-arcade-game": true, "--arcade-game": true,
+	"-arcade-threshold": true, "--arcade-threshold": true,
 }
 
 func main() {
+	// kaulac arcade：长编译小游戏（list/install/play/...）。
+	// 必须在所有子命令与 flag 预扫描之前拦截。
+	if len(os.Args) > 1 && os.Args[1] == "arcade" {
+		os.Exit(arcade.RunCLI(os.Args[2:]))
+	}
+	// 长编译小游戏监督器：启用且满足条件时，把真正的编译放到子进程执行，
+	// 本进程负责异步日志、阈值提示与游戏生命周期。未启用时 handled=false，
+	// 主流程零变化。
+	if code, handled := arcade.Supervise(os.Args); handled {
+		os.Exit(code)
+	}
 	// Test subcommands own their flags and must bypass compiler flag pre-scanning.
 	if len(os.Args) > 1 && os.Args[1] == "test" {
 		os.Exit(runTestsCLI(os.Args[2:], false))
@@ -5946,6 +5960,10 @@ func printUsage(exe string) {
 	fmt.Printf("  kaulac pkg fetch                   强制联网拉取所有项目依赖\n")
 	fmt.Printf("  kaulac pkg update [name]           更新依赖到最新版本（全部或指定包）\n")
 	fmt.Printf("  kaulac pkg lock                    显示 kaula.lock 锁状态\n")
+	fmt.Printf("\n长编译小游戏 (arcade):\n")
+	fmt.Printf("  kaulac arcade list                 列出已安装游戏与官方目录\n")
+	fmt.Printf("  kaulac arcade install <name|URL>   下载游戏包（复用 pkglib）\n")
+	fmt.Printf("  kaulac arcade play [name]          立即开玩\n")
 
 	// F2 修复：补充语言语法文档，特别是 pub/export 的区别
 	fmt.Printf("\n语言语法 (Language Syntax):\n")

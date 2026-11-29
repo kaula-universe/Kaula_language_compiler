@@ -102,6 +102,13 @@ type Config struct {
 	// verbose: 详细输出（ninja 风格默认安静：成功只显示状态与产物，出错才打详情）。
 	Verbose bool `json:"verbose,omitempty"`
 
+	// ====== 长编译小游戏（arcade） ======
+	// 编译超过 ArcadeThresholdSec 秒后，可在等待期间玩一局 TUI 小游戏；
+	// 编译在后台继续，日志异步保存，游戏退出时自动存档。
+	Arcade             bool   `json:"arcade,omitempty"`
+	ArcadeGame         string `json:"arcade_game,omitempty"`          // 指定游戏；空=提示选择
+	ArcadeThresholdSec int    `json:"arcade_threshold_sec,omitempty"` // 触发阈值（秒），0=默认 10
+
 	// ====== 静态分析 ======
 	AnalyzePkg    string `json:"analyze_pkg,omitempty"`
 	AnalyzePkgAll bool   `json:"analyze_pkg_all,omitempty"`
@@ -449,6 +456,11 @@ func loadFlags(config *Config) {
 
 	// 输出模式
 	flag.BoolVar(&config.Verbose, "verbose", config.Verbose, "详细输出 (ninja 风格默认安静)")
+
+	// 长编译小游戏
+	flag.BoolVar(&config.Arcade, "arcade", config.Arcade, "长编译小游戏：超过阈值后可在等待时玩 TUI 游戏（编译继续、日志异步保存）")
+	flag.StringVar(&config.ArcadeGame, "arcade-game", config.ArcadeGame, "指定小游戏（snake/2048/breakout），到阈值直接开始")
+	flag.IntVar(&config.ArcadeThresholdSec, "arcade-threshold", config.ArcadeThresholdSec, "小游戏触发阈值（秒，默认 10）")
 
 	// pkglib 分析
 	flag.StringVar(&config.AnalyzePkg, "analyze-pkg", config.AnalyzePkg, "分析指定包并生成配置文件")

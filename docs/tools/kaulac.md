@@ -340,3 +340,27 @@ echo 'code' | kaulac fmt stdin
 # 检查文件是否已格式化
 kaulac fmt check main.kl
 ```
+## 十七、长编译小游戏 (arcade)
+
+编译超过阈值（默认 10s）时，可在等待期间玩一局纯 Kaula TUI 小游戏：
+编译在后台继续，日志异步保存，编译结束时游戏自动存档并回放被遮挡的日志。
+完整说明（游戏包格式、运行时契约、存档位置）见 [arcade.md](arcade.md)。
+
+```bash
+kaulac arcade list                      # 已安装/可安装游戏
+kaulac arcade install snake             # 下载游戏（复用 pkglib）
+kaulac arcade play snake                # 立即开玩
+kaulac arcade remove snake              # 删除游戏
+
+kaulac --arcade main.kl                 # 超过 10s 提示按 g
+kaulac --arcade-game snake main.kl      # 到阈值直接开始
+kaulac --arcade-threshold 5 main.kl     # 自定义阈值
+```
+
+| 旗标 | 说明 |
+|------|------|
+| `--arcade` | 启用长编译小游戏（也可 `kaula.json` 写 `"arcade": true`） |
+| `--arcade-game <name>` | 指定游戏，到阈值直接开始 |
+| `--arcade-threshold <sec>` | 触发阈值（秒，默认 10） |
+
+非交互式终端（CI/管道）下自动关闭，编译行为不变。

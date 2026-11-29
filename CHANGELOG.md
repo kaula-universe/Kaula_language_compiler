@@ -17,6 +17,25 @@
   Windows 走 `_kbhit/_getch` 并丢弃扩展键第二字节，保证永不阻塞、无 EOF 粘滞。
   登记进 `stdlib.json`，新增语料 `test/read_key.kl` 守护无输入路径契约，
   `docs/tutorials/stdlib-usage.md` 补充用法与 raw 模式示例。
+- **长编译小游戏（kaulac arcade）**：编译超过阈值（默认 10s）时可在等待期间玩一局
+  **纯 Kaula** 编写的 TUI 小游戏；编译在后台继续，日志异步落盘，编译结束时游戏
+  自动存档、终端恢复并回放被遮挡的编译日志。
+  - 监督器架构：编译在子进程执行（`KAULA_ARCADE_INNER=1`），本进程负责异步日志、
+    阈值提示、游戏生命周期与终端恢复；编译器的 `os.Exit`/`panic`/测试退出码均无需改造。
+  - 日志先落盘再回显：单写者 + FIFO 屏障（`Sync`）保证零丢行，并精确记录游戏遮挡
+    的字节区间用于回放；channel 满时对读端背压，不丢日志。
+  - 游戏包复用 `pkglib`：`kaulac arcade install/remove/list/info/play`；包目录必须带
+    `kaula-game.json`（`kind = "kaula-game"`）专属标识，入口/名称做穿越与合法性校验。
+  - 游戏运行时契约：`KAULA_ARCADE_STOP`（停止文件）、`KAULA_ARCADE_SAVE`（存档）、
+    `KAULA_ARCADE_STATS`（score/best 等键值）、宽高与随机种子；游戏自行决定存档格式。
+  - 终端：Linux/macOS termios raw（`VMIN=0/VTIME=1`）+ `TIOCGWINSZ`，Windows
+    Console Mode + VT 输出；非 TTY 自动关闭，未启用时编译路径零变化。
+  - 配置：`--arcade` / `--arcade-game` / `--arcade-threshold`，`kaula.json`
+    `arcade`/`arcade_game`/`arcade_threshold_sec`，环境变量 `KAULA_ARCADE*`。
+  - 文档：`docs/tools/arcade.md`（原理、命令、包格式、游戏作者契约、排障）；
+    `docs/tools/kaulac.md` 与 README 增补入口。
+  - 测试：`internal/arcade` 覆盖清单发现/校验、日志并发零丢行与终端开关、请求解析、
+    监督器提示/跳过/启动失败/快速编译不提示、超大日志回放截断；`-race` 通过。
 
 ### Documentation
 - **新增贡献指南与 AI Skill 体系**：根目录新增 `CONTRIBUTING.md`（统一面向人类与

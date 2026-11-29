@@ -125,3 +125,5 @@ test/bench/service3/__pycache__/
 # 因此 results.json 明确入库（不 ignore）；report_tables.md 是生成物，入库便于 diff。
 scratch/
 core.*
+# kaulac arcade：编译日志与游戏存档（本机运行产物）
+.kaula/
