@@ -222,6 +222,8 @@ type fakeTerm struct {
 	rawCount int
 	restores int
 	filesOK  bool
+	inFile   *os.File
+	outFile  *os.File
 }
 
 func (f *fakeTerm) Write(p []byte) (int, error) {
@@ -261,7 +263,9 @@ func (f *fakeTerm) ReadKey(timeout time.Duration, cancel <-chan struct{}) (byte,
 
 func (f *fakeTerm) Size() (int, int) { return 80, 24 }
 
-func (f *fakeTerm) Files() (*os.File, *os.File, bool) { return nil, nil, f.filesOK }
+func (f *fakeTerm) Files() (*os.File, *os.File, bool) {
+	return f.inFile, f.outFile, f.filesOK
+}
 
 func (f *fakeTerm) Close() error { return nil }
 
@@ -359,6 +363,35 @@ func TestSupervisorSkipAndLaunchFailure(t *testing.T) {
 			t.Fatalf("missing launch failure message: %q", term.output())
 		}
 	})
+}
+
+func TestLaunchGameEntersRawEvenIfBuildFails(t *testing.T) {
+	dir := t.TempDir()
+	pack := writePack(t, filepath.Join(dir, "pkglib"), "demo", MarkerKind, "demo.kl")
+	m, err := LoadManifest(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, _ := os.CreateTemp(dir, "in")
+	out, _ := os.CreateTemp(dir, "out")
+	defer in.Close()
+	defer out.Close()
+	term := &fakeTerm{filesOK: true, inFile: in, outFile: out}
+	sink, err := newLogSink(filepath.Join(dir, "log.txt"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close("")
+	req := Request{Exe: filepath.Join(dir, "missing-kaulac"), WorkDir: dir, Threshold: time.Second}
+	if _, err := launchGame(req, term, newTTYWriter(term), sink, m); err == nil {
+		t.Fatal("expected build failure with missing kaulac")
+	}
+	if term.rawCount == 0 {
+		t.Fatal("launchGame must enter raw mode before building (auto-start path)")
+	}
+	if term.restores == 0 {
+		t.Fatal("launchGame must restore terminal when launch fails")
+	}
 }
 
 func TestSupervisorFastCompileNoPrompt(t *testing.T) {

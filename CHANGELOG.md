@@ -36,6 +36,9 @@
     `docs/tools/kaulac.md` 与 README 增补入口。
   - 测试：`internal/arcade` 覆盖清单发现/校验、日志并发零丢行与终端开关、请求解析、
     监督器提示/跳过/启动失败/快速编译不提示、超大日志回放截断；`-race` 通过。
+  - 端到端：`scripts/arcade_smoke.py` 在伪终端里真实跑「安装游戏 → 5s 编译 →
+    喂按键 → 自动存档 → 日志回放」，CI Linux job 执行；修复了 `--arcade-game`
+    自动开始路径未进入 raw 模式导致按键读不到的问题（失败路径同步恢复终端）。
 
 ### Documentation
 - **新增贡献指南与 AI Skill 体系**：根目录新增 `CONTRIBUTING.md`（统一面向人类与

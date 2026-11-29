@@ -67,7 +67,10 @@ GH_API = "https://api.github.com"
 GITEE_API = "https://gitee.com/api/v5"
 
 # 受保护仓库：永不参与组织级自动删除
-PROTECT = {"Kaula_language_compiler", "kaula", "termus", "kaulaweb"}
+PROTECT = {
+    "Kaula_language_compiler", "kaula", "termus", "kaulaweb",
+    "kaula-game-snake", "kaula-game-2048", "kaula-game-breakout",
+}
 
 WORKDIR = os.environ.get("ORG_SYNC_WORKDIR", "/tmp/org-sync")
 ARTIFACT_DIR = os.environ.get("ORG_SYNC_ARTIFACT_DIR", "/tmp/org-sync-artifacts")
@@ -452,8 +455,11 @@ def main():
     ap = argparse.ArgumentParser(description="kaula-universe 组织仓库双向同步")
     ap.add_argument("--apply", action="store_true", help="真正执行变更（默认 dry-run）")
     ap.add_argument("--exclude", default="", help="逗号分隔的仓库名（同步时跳过）")
+    ap.add_argument("--allow-delete", action="store_true",
+                    help="允许按 PRIMARY 权威侧删除单侧仓库（默认关闭：单侧一律补建镜像）")
     args = ap.parse_args()
     apply = args.apply
+    allow_delete = args.allow_delete
     exclude = {e.strip().lower() for e in args.exclude.split(",") if e.strip()}
 
     log(f"===== kaula-universe 组织同步 {'(APPLY)' if apply else '(DRY-RUN)'} =====")
@@ -508,8 +514,32 @@ def main():
             else:
                 log(f"[FAIL] 克隆 {primary_side} {disp} 失败: {err}")
 
-        # 单侧(次要侧)存在、权威侧缺失 -> 视为在权威侧已删除，备份后从次要侧删除
+        # 单侧(次要侧)存在、权威侧缺失：
+        #   默认 -> 在权威侧补建镜像（GitHub 先建仓再同步的必经路径）；
+        #   --allow-delete -> 才按旧语义视为「权威侧已删除」，备份后删除次要侧。
         elif on_secondary and not on_primary:
+            if not allow_delete:
+                if not apply:
+                    log(f"[DRY-RUN ADD->{primary_side.upper()}] {disp} 权威侧缺失，将创建并镜像（默认不删除单侧仓库）")
+                    continue
+                ok = create_gitee_repo(disp, on_secondary.get("private", False)) if primary_side == "gee" \
+                    else create_github_repo(disp, on_secondary.get("private", False))
+                ok = ok[0]
+                if not ok:
+                    log(f"[FAIL] 创建 {primary_side} 仓库 {disp} 失败")
+                    continue
+                src_url = gitee_auth_url(on_secondary.get("url"), disp) if secondary_side == "gee" \
+                    else gh_auth_url(on_secondary.get("url"), disp)
+                dest_url = gitee_auth_url(None, disp) if primary_side == "gee" else gh_auth_url(None, disp)
+                tmp = os.path.join(WORKDIR, f"add-{disp}.git")
+                force_rmtree(tmp)
+                rc, err = clone_mirror(src_url, tmp)
+                if rc == 0:
+                    run_git(["push", "--mirror", dest_url], cwd=tmp)
+                    log(f"[ADD->{primary_side.upper()}] {disp} 已创建并镜像（默认不删除单侧仓库）")
+                else:
+                    log(f"[FAIL] 克隆 {secondary_side} {disp} 失败: {err}")
+                continue
             meta = {"name": disp, primary_side: None, secondary_side: on_secondary}
             backup_and_delete(meta, secondary_side, exclude, apply)
 

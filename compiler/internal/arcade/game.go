@@ -41,6 +41,17 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 	if !ok {
 		return nil, fmt.Errorf("当前终端不支持启动子进程")
 	}
+	// 自动开始（--arcade-game）路径没有经过提示阶段，必须在这里进入 raw；
+	// 提示路径已进入 raw 时该调用是幂等的。raw 下 Ctrl+C 作为字节交给游戏。
+	if err := term.MakeRaw(); err != nil {
+		return nil, fmt.Errorf("进入 raw 模式失败: %w", err)
+	}
+	// 从这里开始任何失败都必须恢复终端：raw 模式下 Ctrl+C 不再产生信号，
+	// 若把用户留在 raw 里，后续编译将无法用 Ctrl+C 中断。
+	fail := func(err error) (*gameSession, error) {
+		_ = term.Restore()
+		return nil, err
+	}
 	tty.printf("\n[arcade] 正在准备《%s》...\n", m.Title)
 	br, err := BuildGame(m, BuildOptions{
 		Exe:   req.Exe,
@@ -49,7 +60,7 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 		Extra: pkglibArgs(req.Pkglib),
 	})
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if br.Cached {
 		tty.printf("[arcade] 使用缓存产物: %s\n", br.Bin)
@@ -57,14 +68,14 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 
 	tmpDir, err := os.MkdirTemp("", "kaula-arcade-"+m.Name+"-")
 	if err != nil {
-		return nil, fmt.Errorf("创建会话目录: %w", err)
+		return fail(fmt.Errorf("创建会话目录: %w", err))
 	}
 	stopPath := filepath.Join(tmpDir, "stop")
 	statsPath := filepath.Join(tmpDir, "stats.txt")
 	savePath := SavePath(m.Name)
 	if err := os.MkdirAll(filepath.Dir(savePath), 0o755); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("创建进度目录: %w", err)
+		return fail(fmt.Errorf("创建进度目录: %w", err))
 	}
 
 	w, h := term.Size()
@@ -88,7 +99,7 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 	hiddenAt := sink.Sync()
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("启动游戏: %w", err)
+		return fail(fmt.Errorf("启动游戏: %w", err))
 	}
 	sink.SetTerminal(false)
 

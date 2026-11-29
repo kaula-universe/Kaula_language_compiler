@@ -251,6 +251,16 @@ fn main() {
 | Windows | ✅ 支持（Console Mode + VT 输出；按键走 `_kbhit/_getch`） |
 | 其他 | 自动关闭小游戏，编译不受影响 |
 
+自动化验证：
+
+```bash
+# 伪终端端到端：安装 test/arcade/demo → 生成 ~5s 编译 → 喂按键 →
+# 断言游戏启动、得分、自动存档、日志落盘与回放（约 12s）
+python scripts/arcade_smoke.py
+```
+
+CI 的 Linux job 会在 Go 单测之后执行该冒烟测试；无 `script`（伪终端）的环境自动 SKIP。
+
 常见问题：
 
 - **提示「还没有安装小游戏」**：先 `kaulac arcade install snake`；

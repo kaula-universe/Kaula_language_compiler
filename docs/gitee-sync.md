@@ -106,12 +106,14 @@
 |------|------|
 | **新增**：一端有、另一端无 | 另一端自动创建同名仓库，并 `clone --mirror` + `push --mirror` 完整镜像 |
 | **修改**：两端都有 | 拉取两端最新，分支/tag 双向收敛；分叉分支用 worktree + `--allow-unrelated-histories` 自动合并；**真实内容冲突则安全跳过、绝不覆盖** |
-| **删除**：GitHub 有、Gitee 无（Gitee 为权威侧） | 先 `clone --mirror` 备份到 artifacts，再从 GitHub 删除 |
-| **受保护** | `PROTECT` 列表（`Kaula_language_compiler` / `kaula` / `termus` / `kaulaweb`）**永不自动删除** |
+| **单侧存在（默认）** | **一律在缺失侧补建镜像**（GitHub 先建仓、Gitee 后补；或反之），绝不自动删除 |
+| **删除**（仅 `--allow-delete`） | 按 `PRIMARY` 权威侧判定：先 `clone --mirror` 备份到 artifacts，再从次要侧删除 |
+| **受保护** | `PROTECT` 列表（主仓、`termus`、`kaulaweb`、官方 `kaula-game-*`）**永不自动删除** |
 
 ### 安全设计
 
 - **默认 dry-run**：不加 `--apply` 时只读对比、打印将执行的变更，不动远端
+- **默认不删除**：单侧仓库一律补建镜像；删除必须显式 `--allow-delete`（防止新仓库被误判为「另一端已删除」）
 - **删除前强制备份**：任何删除先把仓库镜像到 `artifacts/<name>-<timestamp>.git`
 - **权威侧（PRIMARY）**：默认 `gitee`，可通过环境变量 `ORG_SYNC_PRIMARY` 切换
 - **主仓保护**：主仓与关键卫星仓列入 `PROTECT`，永不参与自动删除

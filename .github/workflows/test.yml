@@ -97,6 +97,13 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
 
+      # 长编译小游戏端到端：伪终端里真实跑一遍「编译 > 阈值 → 开游戏 →
+      # 喂按键 → 编译结束自动存档 → 日志回放」。约 12s。
+      - name: Arcade end-to-end smoke
+        run: python3 scripts/arcade_smoke.py
+        env:
+          PYTHONIOENCODING: utf-8
+
       # 打包层的版本自述检查：介质必须带 version.json，kaulac --version 不得
       # 降级成 dev-local（v1.1.377 及之前所有安装包都中招）。
       - name: Installer packaging tests
