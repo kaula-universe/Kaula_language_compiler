@@ -80,7 +80,7 @@ func launchGame(req Request, term Terminal, tty *ttyWriter, sink *logSink, m *Ma
 	cmd.Stdin = in
 	cmd.Stdout = out
 	cmd.Stderr = out
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(cleanArcadeEnv(os.Environ()),
 		EnvStop+"="+stopPath,
 		EnvSave+"="+savePath,
 		EnvStats+"="+statsPath,
@@ -180,6 +180,19 @@ func controlsOf(m *Manifest) string {
 		return m.Controls
 	}
 	return "WASD/hjkl 操作，Q 退出"
+}
+
+// cleanArcadeEnv 去掉父进程已有的 KAULA_ARCADE_* 变量，避免重复键在
+// getenv 中「先到先得」导致子进程读到上一次会话的停止/存档路径。
+func cleanArcadeEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if strings.HasPrefix(e, "KAULA_ARCADE") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func pkglibArgs(pkglib string) []string {

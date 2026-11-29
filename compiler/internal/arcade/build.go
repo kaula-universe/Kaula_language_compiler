@@ -93,7 +93,7 @@ func BuildGame(m *Manifest, opt BuildOptions) (*BuildResult, error) {
 
 	cmd := exec.Command(opt.Exe, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(cleanArcadeEnv(os.Environ()),
 		EnvInner+"=1", // 防止递归监督
 		"NO_COLOR=1",  // 构建日志不落 ANSI
 		"KAULA_ARCADE_BUILD=1",

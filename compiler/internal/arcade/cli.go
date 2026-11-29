@@ -263,7 +263,7 @@ func playStandalone(m *Manifest, cc, pkglib string) int {
 	cmd.Stdin = in
 	cmd.Stdout = out
 	cmd.Stderr = out
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(cleanArcadeEnv(os.Environ()),
 		EnvStop+"="+filepath.Join(tmpDir, "stop"),
 		EnvSave+"="+savePath,
 		EnvStats+"="+filepath.Join(tmpDir, "stats.txt"),

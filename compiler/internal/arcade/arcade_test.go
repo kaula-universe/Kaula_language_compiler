@@ -633,3 +633,17 @@ func TestPackKeyStableAndContentSensitive(t *testing.T) {
 		t.Fatal("source change must affect key")
 	}
 }
+
+func TestCleanArcadeEnvDropsStaleSessionKeys(t *testing.T) {
+	in := []string{"PATH=/bin", EnvStop + "=/old/stop", EnvSave + "=/old/save", "KAULA_ARCADE=1", "TERM=xterm"}
+	out := cleanArcadeEnv(in)
+	joined := strings.Join(out, "\n")
+	for _, bad := range []string{"/old/stop", "/old/save", "KAULA_ARCADE="} {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("stale key survived: %s", joined)
+		}
+	}
+	if !strings.Contains(joined, "PATH=/bin") || !strings.Contains(joined, "TERM=xterm") {
+		t.Fatalf("unrelated env lost: %v", out)
+	}
+}
