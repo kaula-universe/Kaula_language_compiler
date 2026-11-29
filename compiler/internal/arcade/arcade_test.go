@@ -509,6 +509,13 @@ func TestParseRequestFlagsAndConfig(t *testing.T) {
 	if !ok || req.Game != "snake" || req.Threshold != 5*time.Second || req.CC != "gcc" {
 		t.Fatalf("unexpected request: %+v ok=%v", req, ok)
 	}
+	// --arcade=false 覆盖配置文件
+	os.WriteFile(filepath.Join(dir, "kaula.json"), []byte(`{"arcade":true}`), 0o644)
+	if _, ok := parseRequest([]string{"--arcade=false", "main.kl"}, nil, nil, nil); ok {
+		t.Fatal("--arcade=false must disable arcade")
+	}
+	os.Remove(filepath.Join(dir, "kaula.json"))
+
 	// 子命令 / 非编译命令不包装
 	for _, args := range [][]string{
 		{"--arcade", "pkg", "add", "x"},

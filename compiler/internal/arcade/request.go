@@ -146,6 +146,11 @@ func parseRequest(args []string, stdin, stdout, stderr *os.File) (Request, bool)
 		case a == "--arcade" || a == "-arcade":
 			enabled = true
 			req.Explicit = true
+		case strings.HasPrefix(a, "--arcade=") || strings.HasPrefix(a, "-arcade="):
+			// Go bool flag 允许 --arcade=true/false；false 必须能覆盖配置文件。
+			v := a[strings.IndexByte(a, '=')+1:]
+			enabled = truthy(v)
+			req.Explicit = enabled
 		case a == "--arcade-game" || a == "-arcade-game":
 			req.Explicit = true
 			enabled = true
