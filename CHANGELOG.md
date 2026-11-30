@@ -124,6 +124,31 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Added / Fixed（标准库登记与实现缺口清理）
+- **有界指针扩展三连：运行期容量影子 / 别名传播 / 成员容器（接续 397e903）**：
+  1. 运行期大小分配（`kmm_v4_alloc(n*8)`）声明处发射
+     `size_t __kaula_extent_p = ((size_t)(size)/sizeof(elem))` 影子变量，
+     护栏查影子——此前运行期大小分配完全无检查；
+  2. 别名容量传播：赋值别名/声明即别名/成员读出把源容量**值**复制到目标
+     （与指针值拷贝语义一致，源重新分配不影响别名；实测两跳别名越界
+     `idx=4 extent=4` FATAL）；
+  3. 成员容器指针：class 标量指针字段实例声明处发射成员影子，成员赋值
+     登记、`b.data[i]` 访问发射护栏（实测 `idx=7 extent=4` FATAL）。
+  配套：影子声明状态按函数复位（funcgen/构造器/方法钩子）、容量登记
+  全局根保留局部清理、parseDecimalPrefix 语义修正。
+- **UAF 存活探针（item4）**：幸存段指针（kmm_v4_global_alloc/promote/
+  别名传播）访问时**总是**发射 kaula_bounds_ptr_idx 探针（不受字面量
+  豁免——内存是否释放与索引无关）；分配器新增
+  kmm_v4_survivor_debug_is_live（slab 位图 + TLS 垃圾箱**双查**——free
+  后位图仍置位、槽位延迟归还，单查会漏检刚释放槽位）；已释放即 FATAL
+  `use after free: pointer to freed survivor slot`。识别修正：
+  kmm_v4_global_alloc 补入 malloc-like 名单（三处）。TLAB 指针（无
+  per-object 元数据）依赖逃逸分析结构性预防，页式对象探针放行。
+- **窄类型截断检查（item5，补齐 security-review 在案缺口）**：赋给
+  i8/i16/i32/u8/u16/u32 变量或指针元素的 64 位值经 kaula_trunc_chk_*
+  验证值域，越界 FATAL `integer truncation: value 300 out of range for u8`；
+  单次求值；显式 as<T>() 强转豁免（刻意回绕通道保留，实测 wrap 序列
+  正常）；f32 精度损失与 i64/u64 不检查；--release 零发射。
+  以上三项 Go 全量测试通过；语料 150/150 双模式零回归。
 - **有界指针（Extent-Tracked Raw Pointers）：裸指针安全的根源性解决**：
   裸指针不安全的根源是「分配点的信息在使用点丢失」——kmm_v4_alloc(size)
   的 size 是分配器契约的必要参数，编译器本已知字节数却从未在使用点验证。
