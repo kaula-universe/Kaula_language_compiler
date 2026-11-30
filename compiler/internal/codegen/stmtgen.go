@@ -154,7 +154,16 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 		// 会产生「声明还在、内容丢失」的悬垂。在赋值前把源对象提升到幸存段，
 		// 并抑制源变量的块尾 per-object free。
 		if assignCode := sg.generateAssignEscapeStatement(s); assignCode != "" {
+			// 有界指针：assign-escape 改写后的赋值同样跟踪容量
+			// （promote 拷贝保持元素容量不变；前缀行发射在赋值之前）
+			if prefix := sg.pointerExtentAssignPrefix(s); prefix != "" {
+				return prefix + assignCode
+			}
 			return assignCode
+		}
+		// 有界指针：普通赋值路径的容量跟踪前缀（别名传播/运行期影子）
+		if prefix := sg.pointerExtentAssignPrefix(s); prefix != "" {
+			return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
 		}
 		// 其他表达式语句
 		return sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
@@ -493,10 +502,11 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
 			// 借用视图标记（SOR 路由同样登记，避免该分支提前 return 跳过）
 			sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
-			// 有界指针：SOR 智能分配路由同样登记元素容量
-			sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initValue)
+			// 有界指针：SOR 智能分配路由同样登记元素容量（影子声明 + 常量/运行期）
+			extentPrefix := sg.codegen.registerPointerExtentFromDeclFull(
+				stmt.Name, stmt.Type, initValue, stmt.Value, sg.codegen.indentString())
 			// 初始值已是指针（分配调用/别名/取址/成员下标）→ 声明处不再重复分配
-			return adapter.GenerateSmartVarAlloc(cType, stmt.Name, "", initValue,
+			return extentPrefix + adapter.GenerateSmartVarAlloc(cType, stmt.Name, "", initValue,
 				sg.initProvidesPointer(stmt.Value))
 		}
 	}
@@ -546,9 +556,10 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		if initValue != "" {
 			// 有初始值：直接用初始值初始化，不调用 alloc_auto
 			sg.codegen.recordAllocSizeHint(stmt.Name, initValue)
-			// 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extents.go）
-			sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initValue)
-			return promotePrefix + fmt.Sprintf("%s = %s;\n", formatCVarDecl(cType, stmt.Name), initValue)
+			// 有界指针：影子声明 + 容量登记（常量/运行期，pointer_extents.go）
+			extentPrefix := sg.codegen.registerPointerExtentFromDeclFull(
+				stmt.Name, stmt.Type, initValue, stmt.Value, sg.codegen.indentString())
+			return promotePrefix + extentPrefix + fmt.Sprintf("%s = %s;\n", formatCVarDecl(cType, stmt.Name), initValue)
 		}
 		// 无初始值：按逃逸分析结果选择分配路径
 		//  - 逃逸级别 None（只在本作用域内使用）→ kmm_v4_alloc_auto 的 TLAB 快速路径，
@@ -563,8 +574,12 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			allocFn = "kmm_v4_alloc_global"
 			allocTag = "structural: BumpPool alloc (survivor, escaping scope)"
 		}
-		return fmt.Sprintf("%s = (%s)%s(sizeof(%s)); /* %s */\n",
+		// 有界指针：无初始值 = 单元素分配；影子声明 + 容量登记（=1 元素）
+		declText := fmt.Sprintf("%s = (%s)%s(sizeof(%s)); /* %s */\n",
 			formatCVarDecl(cType, stmt.Name), cType, allocFn, baseType, allocTag)
+		extentPrefix := sg.codegen.registerPointerExtentFromDeclFull(
+			stmt.Name, stmt.Type, "", nil, sg.codegen.indentString())
+		return extentPrefix + declText
 	}
 
 	// 生成属性前缀（#[volatile], #[section("...")], #[aligned(N)] 等）
@@ -978,6 +993,9 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 
 	builder.WriteString(sg.generateVarDeclString(cType, stmt.Name))
 
+	// 有界指针：影子声明前缀（值路径填充，函数出口统一前置）
+	autoDeclExtentPrefix := ""
+
 	if stmt.Value != nil {
 		// match 表达式作为 auto 变量初始化值：C 的 switch 不能作为表达式值，
 		// 改为声明后接 switch 赋值
@@ -995,14 +1013,16 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 		if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
 			initCode = cloned
 		}
-		// 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extents.go）
-		sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initCode)
+		// 有界指针：影子声明 + 容量登记（常量/运行期，pointer_extents.go）；
+		// 前缀在函数出口统一前置（autoDeclExtentPrefix）
+		autoDeclExtentPrefix = sg.codegen.registerPointerExtentFromDeclFull(
+			stmt.Name, stmt.Type, initCode, stmt.Value, sg.codegen.indentString())
 		// 修复 #25：登记编译期可知的堆分配常量大小（promote 回退用）
 		sg.codegen.recordAllocSizeHint(stmt.Name, initCode)
 		builder.WriteString(initCode)
 	}
 	builder.WriteString(";\n")
-	return builder.String()
+	return autoDeclExtentPrefix + builder.String()
 }
 
 // generateTryAssignDeclaration 生成 := 错误传播赋值

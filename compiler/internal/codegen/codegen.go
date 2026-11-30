@@ -300,6 +300,14 @@ type CodeGenerator struct {
 	pointerExtentExprs   map[string]string
 	pointerExtentCounts  map[string]int
 
+	// extentShadowDeclared: 已发射影子变量声明的名字集（函数体生成期有效，
+	// funcgen 钩子复位）。赋值路径据此决定是否发射影子赋值。
+	extentShadowDeclared map[string]bool
+
+	// pointerExtentSurvivor: 容量登记来源是否为幸存段（alloc_global/
+	// promote 改写）——UAF 存活探针（item4）只对幸存段指针发射。
+	pointerExtentSurvivor map[string]bool
+
 	kmmScopeDepth    int
 	offsetScopeDepth int // 跟踪 offset_save/restore scope 嵌套深度，用于相邻 scope 合并优化
 	tryAssignCounter int // := 错误传播赋值的临时变量计数器
@@ -1620,6 +1628,7 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	// （声明路径随后重新登记；赋值路径按实际分配更新）
 	delete(cg.pointerExtentExprs, name)
 	delete(cg.pointerExtentCounts, name)
+	delete(cg.pointerExtentSurvivor, name)
 	// 注意：**不**清除 initializerSuppliedVars。
 	// 该标志由 concGuardedDecl 在调用 generateVariableDeclaration 之前精确
 	// 置位，而后者内部会先 AddSymbol → ResetLifetimeFlags。若在此清除，
@@ -1996,6 +2005,8 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		sorInitSizes:             make(map[string]int),
 		pointerExtentExprs:       make(map[string]string),
 		pointerExtentCounts:      make(map[string]int),
+		extentShadowDeclared:     make(map[string]bool),
+		pointerExtentSurvivor:    make(map[string]bool),
 		declScopeDepth:           make(map[string]int),
 		assignEscapedVars:        make(map[string]bool),
 		borrowedStringVars:       make(map[string]bool),

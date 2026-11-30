@@ -681,6 +681,8 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 		// Bug1：登记当前函数体 AST，供循环内字面量别名的变异/重赋值扫描使用
 		prevFuncBody := fg.codegen.currentFunctionBody
 		fg.codegen.currentFunctionBody = stmt.Body
+		// 有界指针：清理局部容量登记（跨函数同名防污染；全局键保留）
+		fg.codegen.clearExtentsForFunctionScope()
 		bodyBuilder.WriteString(fg.codegen.statementGenerator.generateStmtsWithLiveness(stmt.Body, nil))
 		fg.codegen.currentFunctionBody = prevFuncBody
 		// 方案 A：per-object survivor 回收（在 KMM_V4_SCOPE_END 前发射）
@@ -764,6 +766,7 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 		// Bug1：登记当前函数体 AST（嵌套函数生成时保存恢复）
 		prevFuncBody := fg.codegen.currentFunctionBody
 		fg.codegen.currentFunctionBody = stmt.Body
+		fg.codegen.clearExtentsForFunctionScope()
 		builder.WriteString(fg.codegen.statementGenerator.generateStmtsWithLiveness(stmt.Body, nil))
 		fg.codegen.currentFunctionBody = prevFuncBody
 		fg.codegen.inFunctionBody = prevInFuncBody
@@ -1144,6 +1147,7 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 	// 变异/重赋值扫描使用
 	prevFuncBody := fg.codegen.currentFunctionBody
 	fg.codegen.currentFunctionBody = stmt.Body
+	fg.codegen.clearExtentsForFunctionScope()
 	for _, bodyStmt := range stmt.Body {
 		if bodyStmt == nil {
 			continue

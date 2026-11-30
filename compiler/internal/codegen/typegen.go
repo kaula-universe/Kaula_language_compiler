@@ -589,7 +589,11 @@ func (tg *TypeGenerator) GenerateConstructorStatementWithInterfaceInit(className
 			tg.codegen.AddSymbol(param.Name, param.Type, param.Nullable, "parameter", 0, 0)
 		}
 	}
-	for _, bodyStmt := range constructor.Body {
+	for idx, bodyStmt := range constructor.Body {
+		// 有界指针：构造器体生成前清理局部容量登记（首个 bodyStmt 前执行一次）
+		if idx == 0 {
+			tg.codegen.clearExtentsForFunctionScope()
+		}
 		code.WriteString(tg.codegen.indentString() + tg.codegen.generateStatement(bodyStmt))
 	}
 	tg.codegen.ExitScope()
@@ -937,7 +941,11 @@ func (tg *TypeGenerator) GenerateMethodStatement(className string, method *ast.M
 	}
 	code.WriteString(") {\n")
 
-	bodyCode := tg.codegen.generateStatementFromStmts(method.Body)
+	bodyCode := func() string {
+		// 有界指针：方法体生成前清理局部容量登记（跨函数同名防污染）
+		tg.codegen.clearExtentsForFunctionScope()
+		return tg.codegen.generateStatementFromStmts(method.Body)
+	}()
 	code.WriteString(bodyCode)
 
 	if returnType != "void" && !methodHasReturn(method.Body) {
