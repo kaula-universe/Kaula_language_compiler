@@ -48,7 +48,7 @@ var kaulaPrimitiveElemSize = map[string]int{
 // semaMallocLikeSet 单参 malloc 类分配函数（与 codegen IsMallocLikeCall 同口径）
 var semaMallocLikeSet = map[string]bool{
 	"std_malloc": true, "kmm_v4_malloc": true, "kmm_v4_alloc": true,
-	"kmm_v4_alloc_auto": true, "kmm_v4_bump": true,
+	"kmm_v4_alloc_auto": true, "kmm_v4_bump": true, "kmm_v4_global_alloc": true,
 }
 
 // rawPointerElemBase 若 t 是裸指针类型标注（T* 或 *T），返回基类型名。

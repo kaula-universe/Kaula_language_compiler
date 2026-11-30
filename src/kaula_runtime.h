@@ -117,6 +117,32 @@ static inline size_t kaula_bounds_idx(uint64_t idx, uint64_t extent) {
     return (size_t)idx;
 }
 
+// kaula_bounds_ptr_idx 有界指针 + UAF 存活探针（item4，debug）。
+// probe_alive=1 时先验证 base 所在幸存段槽位仍然活跃，已释放即 FATAL
+// （use-after-free 检测）；随后同 kaula_bounds_idx 做边界验证。
+// 探针的存活判定由分配器的 kmm_v4_survivor_debug_is_live 提供（位图 +
+// 垃圾箱双查）；非幸存段指针（TLAB/libc/extern）返回 -1，视同存活放行。
+// 读写同构：下标表达式仍是合法左值。
+static inline size_t kaula_bounds_ptr_idx(const void* base, uint64_t idx, uint64_t extent, int probe_alive) {
+    if (probe_alive) {
+        extern int kmm_v4_survivor_debug_is_live(void* ptr);
+        if (kmm_v4_survivor_debug_is_live((void*)base) == 0) {
+#if defined(KAULA_FREESTANDING) || defined(KAULA_NO_LIBC)
+            if (kaula_fatal) kaula_fatal("use after free");
+            __builtin_trap();
+#else
+            fprintf(stderr, "KAULA FATAL: use after free: pointer to freed survivor slot (idx=%llu extent=%llu)\n",
+                    (unsigned long long)idx, (unsigned long long)extent);
+            abort();
+#endif
+        }
+    }
+    if (idx >= extent) {
+        kaula_bounds_fail(idx, extent);
+    }
+    return (size_t)idx;
+}
+
 // ===== 窄类型截断检查（debug 模式默认启用；与溢出检查同一开关） =====
 //
 // security-review-2026-10.md 在案缺口：u8 x=200; x=x+x 先算 i64 再截断存回，

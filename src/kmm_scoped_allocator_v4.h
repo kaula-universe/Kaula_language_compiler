@@ -1437,6 +1437,35 @@ static inline void* kmm_v4_alloc_global(size_t size) {
 }
 #endif
 
+// ---- 有界指针 item4：UAF 存活探针（debug 专用）----
+// 返回：1 = 活跃幸存段槽位；0 = 已释放槽位（含待 flush 的垃圾箱槽位）；
+//       -1 = 非幸存段指针（TLAB/libc/extern，视同存活）。
+// 线程安全：bitmap/garbage 原子或 TLS 读；O(桶数+垃圾箱)，仅 debug 探针使用。
+// 注意：垃圾箱是延迟批量归还——free 后位图仍为 1，因此必须双查（位图 + 垃圾箱）
+// 才能即时检测已释放槽位。
+static inline int kmm_v4_survivor_debug_is_live(void* ptr) {
+    if (ptr == NULL) return -1;
+    for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        size_t slot = kmm_v4_slab_bucket_slot_of(b, ptr);
+        if (slot != SIZE_MAX) {
+            size_t word = slot / 64;
+            uint64_t bit = (uint64_t)1 << (slot % 64);
+            if ((__atomic_load_n(&b->bitmap[word], __ATOMIC_RELAXED) & bit) == 0) {
+                return 0; // 位图已清：flush 后确认释放
+            }
+            // 位图仍置位：查垃圾箱（延迟归还队列）
+            for (size_t g = 0; g < g_kmm_garbage_count; g++) {
+                if (g_kmm_garbage[g].bucket == i && g_kmm_garbage[g].slot == slot) {
+                    return 0; // 已 free、待 flush
+                }
+            }
+            return 1;
+        }
+    }
+    return -1; // 页式对象/非幸存段：探针无法判定，视同存活
+}
+
 // ---- Survivor per-object free ----
 // 释放 survivor 段分配的对象。ptr 必须是 kmm_v4_alloc_global/promote 返回的指针。
 // 返回 true 表示成功释放，false 表示 ptr 不在 survivor 段或已释放。

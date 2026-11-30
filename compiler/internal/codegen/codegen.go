@@ -1773,12 +1773,12 @@ func (cg *CodeGenerator) IsMallocLikeCall(call *ast.CallExpression) bool {
 	switch fn := call.Function.(type) {
 	case *ast.Identifier:
 		switch fn.Name {
-		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump":
+		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc":
 			return true
 		}
 	case *ast.MemberAccessExpression:
 		switch fn.Member {
-		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump":
+		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc":
 			return true
 		}
 	}

@@ -44,7 +44,7 @@ var codegenPrimitiveElemSize = map[string]int{
 
 // codegenMallocLikeNames malloc-like 分配函数的 C 名（含 std.memory 胶水最终形态）
 var codegenMallocLikeNames = []string{
-	"kmm_v4_alloc_global(", "kmm_v4_alloc_auto(", "kmm_v4_alloc(",
+	"kmm_v4_alloc_global(", "kmm_v4_global_alloc(", "kmm_v4_alloc_auto(", "kmm_v4_alloc(",
 	"kmm_v4_malloc(", "kmm_v4_bump(", "std_malloc(",
 }
 
@@ -242,7 +242,7 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 		return "" // --release：与溢出检查同一开关，不发射任何护栏
 	}
 	// 登记键：标识符对象 → 变量名；成员对象（s.samples）→ "s.samples"
-	var extentKey, objBase string
+	var extentKey string
 	switch o := e.Object.(type) {
 	case *ast.Identifier:
 		extentKey = o.Name
@@ -259,13 +259,25 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 			return "" // 嵌套成员（a.b.c）保守不参与
 		}
 		extentKey = memberExtentKey(objIdent.Name, o.Member)
-		objBase = ""
 	default:
 		return "" // 嵌套索引（p[i][j]）保守不参与
 	}
 	count, hasExtent := eg.codegen.pointerExtentCounts[extentKey]
 	if !hasExtent {
 		return ""
+	}
+	// item4 UAF 存活探针：幸存段来源的指针（kmm_v4_global_alloc/promote）
+	// 在访问前验证槽位仍活跃。注意：探针**不受字面量豁免**——内存是否已
+	// 释放与索引是否在界内无关，p[0] 照样可能是 use-after-free。
+	if eg.codegen.pointerExtentSurvivor[extentKey] {
+		extentExpr := eg.codegen.pointerExtentExprs[extentKey]
+		if extentExpr == "" {
+			return ""
+		}
+		idxText := eg.GenerateExpression(e.Index)
+		objText := eg.GenerateExpression(e.Object)
+		return fmt.Sprintf("%s[kaula_bounds_ptr_idx((const void*)(%s), (uint64_t)(%s), (uint64_t)(%s), 1)]",
+			objText, objText, idxText, extentExpr)
 	}
 	// 字面量索引：可证明安全（仅常量容量可判定）→ 零检查
 	if lit, isLit := e.Index.(*ast.IntegerLiteral); isLit && count > 0 {
@@ -279,7 +291,6 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 	}
 	idxText := eg.GenerateExpression(e.Index)
 	objText := eg.GenerateExpression(e.Object)
-	_ = objBase
 	return fmt.Sprintf("%s[kaula_bounds_idx((uint64_t)(%s), (uint64_t)(%s))]",
 		objText, idxText, extentExpr)
 }
@@ -409,10 +420,12 @@ func allocSizeArgTextOf(initValue string) (string, bool) {
 	return extractAllocSizeArgText(initValue)
 }
 
-// hasSurvivorOrigin 判断初始化文本是否来自幸存段分配（alloc_global，
-// 含 return-escape 提升的改写产物）——供 UAF 存活探针（item4）使用。
+// hasSurvivorOrigin 判断初始化文本是否来自幸存段分配（alloc_global /
+// kmm_v4_global_alloc，含 return-escape 提升的改写产物）——供 UAF 存活
+// 探针（item4）使用。
 func hasSurvivorOrigin(initValue string) bool {
-	return strings.Contains(initValue, "kmm_v4_alloc_global(")
+	return strings.Contains(initValue, "kmm_v4_alloc_global(") ||
+		strings.Contains(initValue, "kmm_v4_global_alloc(")
 }
 
 
@@ -735,7 +748,7 @@ func hasSurvivorOriginExpr(expr ast.Expression, cg *CodeGenerator) bool {
 		case *ast.MemberAccessExpression:
 			fnName = f.Member
 		}
-		return fnName == "kmm_v4_alloc_global"
+		return fnName == "kmm_v4_alloc_global" || fnName == "kmm_v4_global_alloc"
 	}
 	return false
 }
