@@ -7,7 +7,9 @@ import (
 // TestCScalarTypeBoolT 回归：freestanding/base/types.h 与 std/base/types.h 把
 // bool_t / char_t 定义成标量 typedef（typedef bool bool_t; typedef char char_t;）。
 // isCScalarType 白名单原先漏了它们，导致 std/ctypes.kl 里
-//   #[transparent] type BoolT = adopt bool_t
+//
+//	#[transparent] type BoolT = adopt bool_t
+//
 // 被判成 non-scalar，整个 `import std.ctypes` 直接报
 // adopt_transparent_non_scalar，编译无法开始。
 func TestCScalarTypeBoolT(t *testing.T) {

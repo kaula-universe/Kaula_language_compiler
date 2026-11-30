@@ -3,7 +3,10 @@ package sema
 import "testing"
 
 func TestNullAssignable(t *testing.T) {
-	cases := []struct{ e, a string; want bool }{
+	cases := []struct {
+		e, a string
+		want bool
+	}{
 		{"void*", "null", true},
 		{"i64*", "null", true},
 		{"string?", "null", true},

@@ -271,6 +271,12 @@ func (eg *ExpressionGenerator) GenerateExpression(expr ast.Expression) string {
 			eg.codegen.needsObjRuntime = true
 			return "dynobj_get(" + eg.GenerateExpression(e.Object) + ", " + eg.objectKeyCode(e.Index) + ")"
 		}
+		// 有界指针（Extent-Tracked Raw Pointers）：标量基类型指针且容量
+		// 已登记时，debug 下发射 kaula_bounds_idx 护栏（读/写同构——下标
+		// 表达式仍是合法左值），见 pointer_extents.go。
+		if boundsCode := eg.emitPointerBoundsCheck(e); boundsCode != "" {
+			return boundsCode
+		}
 		return eg.GenerateExpression(e.Object) + "[" + eg.GenerateExpression(e.Index) + "]"
 	case *ast.PrefixCallExpression:
 		return eg.generatePrefixCallExpression(e)
@@ -506,6 +512,9 @@ func (eg *ExpressionGenerator) generateBinaryExpression(e *ast.BinaryExpression)
 	if e.Operator == "ASSIGN" || e.Operator == "=" {
 		if ident, ok := e.Left.(*ast.Identifier); ok {
 			eg.codegen.RecordAllocSizeFromAST(ident.Name, e.Right)
+			// 有界指针：赋值更新元素容量登记（按实际分配跟踪，防误报）
+			eg.codegen.registerPointerExtentFromAST(ident.Name,
+				eg.codegen.GetSymbolType(ident.Name), e.Right)
 		}
 	}
 

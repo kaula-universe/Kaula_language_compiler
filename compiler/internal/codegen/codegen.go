@@ -293,6 +293,13 @@ type CodeGenerator struct {
 	// 供跨作用域 promote 在决策无 SizeBytes、且类型为 void* 时回退使用
 	sorInitSizes map[string]int
 
+	// 有界指针（Extent-Tracked Raw Pointers）：varName → 元素容量的
+	// C 表达式与数值（仅标量基类型指针、常量分配时登记，见 pointer_extents.go）。
+	// debug（enableOverflowCheck）下在 p[i] 处发射 kaula_bounds_idx 护栏；
+	// 字面量可证明安全时不发射；--release 不发射任何检查。
+	pointerExtentExprs   map[string]string
+	pointerExtentCounts  map[string]int
+
 	kmmScopeDepth    int
 	offsetScopeDepth int // 跟踪 offset_save/restore scope 嵌套深度，用于相邻 scope 合并优化
 	tryAssignCounter int // := 错误传播赋值的临时变量计数器
@@ -1609,6 +1616,10 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	delete(cg.earlyFreedVars, name)
 	delete(cg.ownedObjVars, name)
 	delete(cg.borrowedStringVars, name)
+	// 有界指针：同名变量重新声明 = 新实例，容量登记随实例复位
+	// （声明路径随后重新登记；赋值路径按实际分配更新）
+	delete(cg.pointerExtentExprs, name)
+	delete(cg.pointerExtentCounts, name)
 	// 注意：**不**清除 initializerSuppliedVars。
 	// 该标志由 concGuardedDecl 在调用 generateVariableDeclaration 之前精确
 	// 置位，而后者内部会先 AddSymbol → ResetLifetimeFlags。若在此清除，
@@ -1983,6 +1994,8 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		arrayLens:                make(map[string]int),
 		prefixLetKinds:           make(map[string]string),
 		sorInitSizes:             make(map[string]int),
+		pointerExtentExprs:       make(map[string]string),
+		pointerExtentCounts:      make(map[string]int),
 		declScopeDepth:           make(map[string]int),
 		assignEscapedVars:        make(map[string]bool),
 		borrowedStringVars:       make(map[string]bool),

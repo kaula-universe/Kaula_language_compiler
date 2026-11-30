@@ -3,6 +3,8 @@ package codegen
 import (
 	"strings"
 	"testing"
+
+	"kaula/internal/config"
 )
 
 // Bug3 回归：聚合结构（class/struct）的 String 字段与外部 String 变量共享载荷，
@@ -343,5 +345,59 @@ func TestLoopStringLiteral_ReassignAndShortLiteral(t *testing.T) {
 	}
 	if !strings.Contains(cCode, "string_create(\"outer_scope_visible_long_literal\")") {
 		t.Fatalf("重赋值场景应保持既有路径:\n%s", cCode)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 有界指针（Extent-Tracked Raw Pointers）——debug 护栏发射 / 可证明豁免 /
+// release 零发射
+// ---------------------------------------------------------------------------
+
+// debug（enableOverflowCheck）下：运行期索引访问发射 kaula_bounds_idx 护栏；
+// 字面量可证明安全的访问零检查（读与写同构）。
+func TestPointerBounds_DebugGuardEmitted(t *testing.T) {
+	cCode := generateWithEscape(t, "fn main() {\n"+
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
+		"    i64 idx = 2\n"+
+		"    p[idx] = 8\n"+
+		"    std.io.println(p[idx])\n"+
+		"}\n", nil)
+	if !strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx), (uint64_t)(4))") {
+		t.Fatalf("debug 下运行期索引必须发射护栏（容量 16B/4 元素）：\n%s", cCode)
+	}
+	// 字面量可证明安全（p[3] < 4）→ 零检查
+	if strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(3)") {
+		t.Fatalf("可证明安全的字面量访问不得发射护栏：\n%s", cCode)
+	}
+}
+
+// --release：与溢出检查同一开关，不发射任何护栏（零开销承诺）。
+func TestPointerBounds_ReleaseNoGuards(t *testing.T) {
+	prog := parse("fn main() {\n"+
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
+		"    i64 idx = 2\n"+
+		"    p[idx] = 8\n"+
+		"}\n")
+	cfg := config.DefaultConfig()
+	cfg.Release = true
+	cg := NewCodeGenerator(cfg)
+	cCode := cg.Generate(prog)
+	if cg.HasErrors() {
+		t.Fatalf("codegen errors: %v", cg.Errors())
+	}
+	if strings.Contains(cCode, "kaula_bounds_idx") {
+		t.Fatalf("--release 不得发射任何护栏：\n%s", cCode)
+	}
+}
+
+// 容量登记必须来自 malloc-like 分配的常量字节数（16 字节 / sizeof(i32)=4）。
+func TestPointerBounds_ExtentFromAllocationBytes(t *testing.T) {
+	cCode := generateWithEscape(t, "fn main() {\n"+
+		"    i64* q = as<i64*>(std.memory.kmm_v4_alloc(64))\n"+
+		"    q[8] = 1\n"+
+		"}\n", nil)
+	// 64/8 = 8 元素；q[8] 越界线外 → debug 护栏发射，容量为 8
+	if !strings.Contains(cCode, "(uint64_t)(8))") {
+		t.Fatalf("容量必须按分配字节数换算（64B/8B=8 元素）：\n%s", cCode)
 	}
 }

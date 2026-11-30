@@ -75,6 +75,13 @@ type SemanticAnalyzer struct {
 	// 顶层 class 声明索引：与 classFieldType 配合，集中避免重复扫 AST。
 	classDecls map[string]*ast.ClassStatement
 
+	// 有界指针（Extent-Tracked Raw Pointers）：分配点常量字节数换算的
+	// 元素容量（extent），见 pointer_extent.go。
+	// local 在每个函数体分析开始时清空（防跨函数同类名污染）；global
+	// 在第一遍顶层声明处登记、全程有效。
+	pointerExtentsLocal  map[string]int
+	pointerExtentsGlobal map[string]int
+
 	// 前端严格化（redeclaration / missing_return）：块路径跟踪。
 	// Kaula 的 if/while/for 体不创建新符号表作用域（变量函数内全程可见），
 	// 仅靠符号表无法区分「同一可见作用域重复声明」（必须报错）和「兄弟控制流块
@@ -279,26 +286,28 @@ func NewSemanticAnalyzerWithConfig(configPath string, errorCollector *errors.Err
 	globalSymbolTable.AddSymbol("assert", "function", false, "global", 0, 0)
 
 	return &SemanticAnalyzer{
-		symbolTable:        globalSymbolTable,
-		scope:              1,
-		errorCollector:     errorCollector,
-		currentFunction:    nil,
-		stdlibConfig:       stdlibConfig,
-		genericStack:       make([]*ast.FunctionStatement, 0),
-		typeConstraints:    make(map[string][]string),
-		exportedSymbols:    make(map[string]bool),
-		treeManager:        core.NewTreeManager(),
-		prefixManager:      core.NewPrefixManager(),
-		rootTreeFound:      false,
-		prefixSymbolTables: make(map[string]*symbol.SymbolTable),
-		analyzingPrefixes:  make(map[*ast.PrefixStatement]bool),
-		comptime:           nil,
-		importedModules:    make(map[string]bool),
-		arrayLens:          make(map[string]int),
-		adoptTypes:         make(map[string]bool),
-		transparentAdopt:   make(map[string]bool),
-		adoptUnderlying:    make(map[string]string),
-		declBlocks:         make(map[string][]int),
+		symbolTable:          globalSymbolTable,
+		scope:                1,
+		errorCollector:       errorCollector,
+		currentFunction:      nil,
+		stdlibConfig:         stdlibConfig,
+		genericStack:         make([]*ast.FunctionStatement, 0),
+		typeConstraints:      make(map[string][]string),
+		exportedSymbols:      make(map[string]bool),
+		treeManager:          core.NewTreeManager(),
+		prefixManager:        core.NewPrefixManager(),
+		rootTreeFound:        false,
+		prefixSymbolTables:   make(map[string]*symbol.SymbolTable),
+		analyzingPrefixes:    make(map[*ast.PrefixStatement]bool),
+		comptime:             nil,
+		importedModules:      make(map[string]bool),
+		arrayLens:            make(map[string]int),
+		adoptTypes:           make(map[string]bool),
+		transparentAdopt:     make(map[string]bool),
+		adoptUnderlying:      make(map[string]string),
+		declBlocks:           make(map[string][]int),
+		pointerExtentsLocal:  make(map[string]int),
+		pointerExtentsGlobal: make(map[string]int),
 	}
 }
 
@@ -454,6 +463,9 @@ func (sa *SemanticAnalyzer) analyzeFunctionBody(stmt *ast.FunctionStatement) {
 	oldSymbolTable := sa.symbolTable
 	sa.symbolTable = symbol.NewSymbolTable(sa.symbolTable, "function_"+stmt.Name)
 	sa.scope++
+	// 有界指针：清空局部容量表（防上一函数/类的同名局部污染；
+	// 全局表不受影响）
+	sa.pointerExtentsLocal = make(map[string]int)
 
 	oldFunction := sa.currentFunction
 	sa.currentFunction = stmt
@@ -1975,6 +1987,9 @@ func (sa *SemanticAnalyzer) analyzeVariableDeclaration(stmt *ast.VariableDeclara
 			"检查类型名称是否正确，或者是否已定义该类型（类、结构体等）",
 		)
 	}
+
+	// 1.5 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extent.go）
+	sa.registerPointerExtentFromDecl(stmt)
 
 	// 2. 添加变量到符号表
 	// 前端严格化：同作用域重复声明（redeclaration），规则见 checkRedeclaration。
@@ -4747,6 +4762,10 @@ func (sa *SemanticAnalyzer) analyzeIndexExpression(expr *ast.IndexExpression) {
 			}
 		}
 	}
+
+	// 有界指针（Extent-Tracked Raw Pointers）：常量分配 × 常量索引的
+	// 编译期边界验证（--release 也生效，见 pointer_extent.go）。
+	sa.checkPointerIndexBounds(expr)
 }
 
 // analyzeMemberExpression 分析成员访问表达式

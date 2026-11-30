@@ -493,6 +493,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
 			// 借用视图标记（SOR 路由同样登记，避免该分支提前 return 跳过）
 			sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
+			// 有界指针：SOR 智能分配路由同样登记元素容量
+			sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initValue)
 			// 初始值已是指针（分配调用/别名/取址/成员下标）→ 声明处不再重复分配
 			return adapter.GenerateSmartVarAlloc(cType, stmt.Name, "", initValue,
 				sg.initProvidesPointer(stmt.Value))
@@ -544,6 +546,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		if initValue != "" {
 			// 有初始值：直接用初始值初始化，不调用 alloc_auto
 			sg.codegen.recordAllocSizeHint(stmt.Name, initValue)
+			// 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extents.go）
+			sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initValue)
 			return promotePrefix + fmt.Sprintf("%s = %s;\n", formatCVarDecl(cType, stmt.Name), initValue)
 		}
 		// 无初始值：按逃逸分析结果选择分配路径
@@ -991,6 +995,8 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 		if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
 			initCode = cloned
 		}
+		// 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extents.go）
+		sg.codegen.registerPointerExtentFromText(stmt.Name, stmt.Type, initCode)
 		// 修复 #25：登记编译期可知的堆分配常量大小（promote 回退用）
 		sg.codegen.recordAllocSizeHint(stmt.Name, initCode)
 		builder.WriteString(initCode)

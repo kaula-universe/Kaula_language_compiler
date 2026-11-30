@@ -124,6 +124,28 @@
   解析需跨 TU/泛型/循环引用，风险高于收益；元素为结构体的定长数组同此。
 
 ### Added / Fixed（标准库登记与实现缺口清理）
+- **有界指针（Extent-Tracked Raw Pointers）：裸指针安全的根源性解决**：
+  裸指针不安全的根源是「分配点的信息在使用点丢失」——kmm_v4_alloc(size)
+  的 size 是分配器契约的必要参数，编译器本已知字节数却从未在使用点验证。
+  本特性把这条信息穿透到 p[i]：指针保持裸形态（**零胖指针、零 ABI 变化、
+  零新语法、零内存布局变化**），编译期将常量字节数 ÷ 标量元素大小换算为
+  容量（extent），常量字面量索引直接验证——越界报
+  `pointer_index_out_of_bounds` 编译错误（**--release 也生效**，编译期
+  保证）；debug（enableOverflowCheck）下不可证明的访问发射
+  `kaula_bounds_idx` 运行期护栏（读写同构、负索引捕获、越界 FATAL 打印
+  idx/extent；可证明安全的访问连 debug 都零检查）；--release 不发射任何
+  护栏，产物与改造前逐字节一致。
+  消除误报的保守口径：仅标量基类型指针参与（class 句柄是 SOR 托管引用，
+  不参与）；仅 malloc-like 常量分配登记；extern 来源/别名赋值/
+  as<T*>(变量) 具化不登记；函数内存在 malloc-like 重新赋值的变量整体跳过
+  编译期检查（运行期护栏按赋值顺序动态跟踪最新容量）。
+  实现：`internal/sema/pointer_extent.go`、
+  `internal/codegen/pointer_extents.go`、`src/kaula_runtime.h`
+  （kaula_bounds_idx/kaula_bounds_fail，裸机走弱钩子）。
+  回归：sema/codegen 7 项单测、`test/pointer_bounds_safety.kl`（双模式）、
+  `test/errors/p10_pointer_oob.kl`（负向 expect-fail）；全量语料
+  150/150 通过——现有语料零破坏，证明无误报。设计说明：
+  `docs/pointer-bounds.md`。
 - **std.logging 从空桩到可用实现**：`std/logging/logging.c` 此前是 0 字节
   空文件，stdlib.json 只登记 `LogLevel`/`LogEntry`/`Logger` 类型，import
   成功但无可调用函数。补齐头文件重写（**定长签名**，无 varargs——Kaula

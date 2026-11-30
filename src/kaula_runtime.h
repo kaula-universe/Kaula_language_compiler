@@ -78,6 +78,45 @@ static inline int64_t kaula_mul_i64(int64_t a, int64_t b) {
     return result;
 }
 
+// ===== 有界指针（Extent-Tracked Raw Pointers）运行期护栏 =====
+//
+// 设计：指针保持裸形态（零 ABI 变化、零内存开销），边界信息来自
+// **分配器契约本身**——kmm_v4_alloc(size) 的 size 是调用的必要参数，
+// 编译器在分配点捕获字节数、换算为元素容量（extent），在使用点
+// p[i] 处发射 kaula_bounds_idx 护栏。
+//
+// 分层：
+//   - 编译期：常量索引 × 常量容量 → 直接编译错误（sema，--release 也生效）；
+//     编译期可证明安全的访问不发射任何运行期检查；
+//   - debug 运行期：不可证明的访问走本护栏，越界即 FATAL；
+//   - --release：不发射运行期护栏（与溢出检查同一开关），编译期保证仍在。
+//
+// 负索引：Kaula 下标为 i64，(size_t) 转换后负值变巨大，被同一比较捕获。
+#if defined(KAULA_FREESTANDING) || defined(KAULA_NO_LIBC)
+__attribute__((noreturn))
+static inline void kaula_bounds_fail(uint64_t idx, uint64_t extent) {
+    (void)idx; (void)extent;
+    if (kaula_fatal) kaula_fatal("pointer index out of bounds");
+    __builtin_trap();
+}
+#else
+__attribute__((noreturn))
+static inline void kaula_bounds_fail(uint64_t idx, uint64_t extent) {
+    fprintf(stderr, "KAULA FATAL: pointer index out of bounds: idx=%llu extent=%llu\n",
+            (unsigned long long)idx, (unsigned long long)extent);
+    abort();
+}
+#endif
+
+// kaula_bounds_idx 返回已验证的下标。用法（读/写同形，保持左值合法性）：
+//     p[kaula_bounds_idx((size_t)(i), (size_t)(EXTENT))]
+static inline size_t kaula_bounds_idx(uint64_t idx, uint64_t extent) {
+    if (idx >= extent) {
+        kaula_bounds_fail(idx, extent);
+    }
+    return (size_t)idx;
+}
+
 static inline uint64_t kaula_add_u64(uint64_t a, uint64_t b) {
     uint64_t result;
     if (__builtin_add_overflow(a, b, &result)) {
