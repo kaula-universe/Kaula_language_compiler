@@ -666,6 +666,11 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			} else {
 				valueCode = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
 			}
+			// 窄类型截断检查（item5，debug）：显式 as<T> 强转豁免
+			if h := narrowTruncHelper(stmt.Type); h != "" {
+				valueCode = sg.codegen.expressionGenerator.wrapNarrowTruncCheck(
+					stmt.Type, valueCode, stmt.Value)
+			}
 			sg.codegen.pendingEnumCtxType = prevCtx
 			// 声明类型是 interface 而初始值是具体类对象 → 装箱成接口句柄
 			valueCode = sg.codegen.expressionGenerator.liftInterfaceValue(stmt.Type, valueCode, stmt.Value)
@@ -1012,6 +1017,11 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 		// String 字段读取时改为 string_copy 克隆（同显式声明路径）。
 		if cloned := sg.rewriteStringFieldReadInit(stmt.Value); cloned != "" {
 			initCode = cloned
+		}
+		// 窄类型截断检查（item5，debug）
+		if h := narrowTruncHelper(stmt.Type); h != "" {
+			initCode = sg.codegen.expressionGenerator.wrapNarrowTruncCheck(
+				stmt.Type, initCode, stmt.Value)
 		}
 		// 有界指针：影子声明 + 容量登记（常量/运行期，pointer_extents.go）；
 		// 前缀在函数出口统一前置（autoDeclExtentPrefix）

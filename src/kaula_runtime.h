@@ -117,6 +117,54 @@ static inline size_t kaula_bounds_idx(uint64_t idx, uint64_t extent) {
     return (size_t)idx;
 }
 
+// ===== 窄类型截断检查（debug 模式默认启用；与溢出检查同一开关） =====
+//
+// security-review-2026-10.md 在案缺口：u8 x=200; x=x+x 先算 i64 再截断存回，
+// 截断处无检查（静默数据损坏）。本组助手在**赋值落窄类型变量**处验证
+// 64 位值是否落在目标类型值域内，越界即 FATAL。调用点由代码生成器在
+// debug 模式下发射；显式 as<T>() 强转（用户自担截断意图）不发射。
+//
+// 语义注意：检查的是「本次赋值是否发生截断」，不改变 C 的既有截断行为——
+// --release 下完全不发射，依赖截断的合法代码零影响。
+
+__attribute__((noreturn))
+static inline void kaula_trunc_fail(int64_t v, const char* tgt) {
+#if defined(KAULA_FREESTANDING) || defined(KAULA_NO_LIBC)
+    (void)v; (void)tgt;
+    if (kaula_fatal) kaula_fatal("integer truncation");
+    __builtin_trap();
+#else
+    fprintf(stderr, "KAULA FATAL: integer truncation: value %lld out of range for %s\n",
+            (long long)v, tgt);
+    abort();
+#endif
+}
+
+static inline int64_t kaula_trunc_chk_i8(int64_t v) {
+    if (v < -128 || v > 127) kaula_trunc_fail(v, "i8");
+    return v;
+}
+static inline int64_t kaula_trunc_chk_i16(int64_t v) {
+    if (v < -32768 || v > 32767) kaula_trunc_fail(v, "i16");
+    return v;
+}
+static inline int64_t kaula_trunc_chk_i32(int64_t v) {
+    if (v < -2147483648LL || v > 2147483647LL) kaula_trunc_fail(v, "i32");
+    return v;
+}
+static inline int64_t kaula_trunc_chk_u8(uint64_t v) {
+    if (v > 255) kaula_trunc_fail((int64_t)v, "u8");
+    return (int64_t)v;
+}
+static inline int64_t kaula_trunc_chk_u16(uint64_t v) {
+    if (v > 65535) kaula_trunc_fail((int64_t)v, "u16");
+    return (int64_t)v;
+}
+static inline int64_t kaula_trunc_chk_u32(uint64_t v) {
+    if (v > 4294967295ULL) kaula_trunc_fail((int64_t)v, "u32");
+    return (int64_t)v;
+}
+
 static inline uint64_t kaula_add_u64(uint64_t a, uint64_t b) {
     uint64_t result;
     if (__builtin_add_overflow(a, b, &result)) {

@@ -766,3 +766,58 @@ func declAliasSource(value ast.Expression) string {
 	}
 	return ""
 }
+
+
+// ---------------------------------------------------------------------------
+// 窄类型截断检查（item5，debug 模式；与溢出检查同一开关）
+// ---------------------------------------------------------------------------
+
+// narrowTruncHelper 目标窄类型 → 截断检查助手名（"" = 不检查）。
+// f32 的精度损失是有意行为、i64/u64 无截断问题，均不检查。
+func narrowTruncHelper(target string) string {
+	switch target {
+	case "i8":
+		return "kaula_trunc_chk_i8"
+	case "i16":
+		return "kaula_trunc_chk_i16"
+	case "i32":
+		return "kaula_trunc_chk_i32"
+	case "u8":
+		return "kaula_trunc_chk_u8"
+	case "u16":
+		return "kaula_trunc_chk_u16"
+	case "u32":
+		return "kaula_trunc_chk_u32"
+	}
+	return ""
+}
+
+// isExplicitNarrowCast 判断 value 是否为显式 as<T>() 强转且目标与 target
+// 一致——用户自担截断意图，不发射检查（否则 as<u8> 通道失去意义）。
+func isExplicitNarrowCast(value ast.Expression, target string) bool {
+	cast, ok := value.(*ast.TypeCastExpression)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cast.TargetType), target)
+}
+
+// wrapNarrowTruncCheck 对赋给窄类型变量的值表达式发射截断检查。
+// 返回包装后的值表达式（单次求值——检查在助手内，不重复求值）。
+func (eg *ExpressionGenerator) wrapNarrowTruncCheck(target, valueCode string, value ast.Expression) string {
+	if !eg.codegen.enableOverflowCheck {
+		return valueCode
+	}
+	helper := narrowTruncHelper(target)
+	if helper == "" {
+		return valueCode
+	}
+	if isExplicitNarrowCast(value, target) {
+		return valueCode
+	}
+	unsigned := strings.HasPrefix(helper, "kaula_trunc_chk_u")
+	if unsigned {
+		return fmt.Sprintf("%s((uint64_t)(%s))", helper, valueCode)
+	}
+	return fmt.Sprintf("%s((int64_t)(%s))", helper, valueCode)
+}

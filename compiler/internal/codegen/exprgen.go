@@ -670,6 +670,19 @@ skip_constant_fold:
 	// 生成正常的二元表达式（直接字符串拼接，避免 fmt.Sprintf 开销）
 	switch e.Operator {
 	case "ASSIGN", "=":
+		// 窄类型截断检查（item5，debug）：赋给 i8..u32 变量/元素时验证
+		// 64 位值在目标值域内（显式 as<T> 强转豁免），见 pointer_extents.go
+		if ident, ok := e.Left.(*ast.Identifier); ok {
+			tgt := eg.codegen.GetSymbolType(ident.Name)
+			if h := narrowTruncHelper(tgt); h != "" {
+				right = eg.wrapNarrowTruncCheck(tgt, right, e.Right)
+			}
+		} else if idx, ok := e.Left.(*ast.IndexExpression); ok {
+			elem := eg.indexElementKaulaType(idx)
+			if h := narrowTruncHelper(elem); h != "" {
+				right = eg.wrapNarrowTruncCheck(elem, right, e.Right)
+			}
+		}
 		return left + " = " + right
 	case "PLUS", "+":
 		return eg.generatePlusOperation(e.Left, e.Right, left, right)
