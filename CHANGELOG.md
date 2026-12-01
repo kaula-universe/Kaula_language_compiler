@@ -44,6 +44,11 @@
   - 端到端：`scripts/arcade_smoke.py` 在伪终端里真实跑「安装游戏 → 5s 编译 →
     喂按键 → 自动存档 → 日志回放」，CI Linux job 执行；修复了 `--arcade-game`
     自动开始路径未进入 raw 模式导致按键读不到的问题（失败路径同步恢复终端）。
+- **reduction 归约混合负载基准（单线程，Kaula vs C）**：`test/bench/reduction/`
+  四个模式（compute / memory / mixed / alloc）同事务、同 N、同轮次，C 侧
+  `gcc -O2`，Kaula 保留默认检查；输出中位/CV、跨语言 checksum 与两趟 A/A 偏差，
+  checksum 不一致直接失败。首次完整运行：compute 1.00×、memory 0.98×、
+  mixed 0.99×、alloc 0.03×（分配路径页式开销，登记为后续优化项）。
 - **reduction 归约混合负载压测**：新增 `test/concurrency/test_reduction_load.kl`，
   8 任务并发窗口内混跑纯计算局部归约、`time_sleep` 挂起后归约、逐元素原子合并
   （高竞争归约路径）与空分片边界；判据为 await 返回值逐位等于分片串行参考和、
@@ -51,6 +56,12 @@
   （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
 
 ### Fixed
+- **借用指针被误回收（形参 `as<T>()` 别名）**：`i64* arr = as<i64*>(data)`
+  只是形参的强转别名，编译器却在函数返回时发射 `kmm_v4_survivor_free(arr)`；
+  ≤1MB 的 slab 对象延迟回收掩盖了缺陷，>1MB 页式对象立即释放，调用方第二次
+  读取拿到被复用内存（reduction bench 的 checksum 漂移）。新增借用指针登记，
+  作用域出口 / return / 提前释放三条路径全部跳过；回归
+  `pointer_borrow_free_test.go` 与 `test/pointer_borrow_alias.kl`。
 - **运行时诊断插桩默认静默**：`DBG zero result`、await 失败现场与 await_into
   三路径计数此前无条件写 stdout，会污染压测与生产输出；现改为仅
   `KAULA_CONC_DEBUG=1` 时输出，诊断能力保留。`docs/core-runtime.md` §1.12 同步说明。

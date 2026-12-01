@@ -336,6 +336,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
 		// 借用视图标记：初始值为 std.string.borrow(...) 时登记回收豁免
 		sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
+		// 借用指针标记：形参的 as<T>()/别名不得在本作用域回收
+		sg.recordPointerBorrowFromAST(stmt.Name, stmt.Value)
 	}
 
 	// 数组尺寸引用 const（[capacity]Student）时先解析为字面值，
@@ -483,14 +485,14 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 				sg.codegen.pendingEnumCtxType = stmt.Type
 				initValue = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
 				sg.codegen.pendingEnumCtxType = prevCtx
-			// 声明类型是 interface 而初始值是具体类对象 → 装箱成接口句柄。
-			// SOR 路径绕过了基础层的 liftInterfaceValue 调用点（见下方 else 分支），
-			// 不在这里装箱会生成 K_Shape sh = Square_new(...) → C 类型不匹配。
-			initValue = sg.codegen.expressionGenerator.liftInterfaceValue(stmt.Type, initValue, stmt.Value)
-			// P-A 修复：return 逃逸局部变量的分配点提升（bump → survivor 段），
-			// 必须在 recordAllocSizeHint/GenerateSmartVarAlloc 之前完成——
-			// 后续登记看到的 initValue 需与最终生成码一致。
-			initValue = sg.upgradeAllocSiteForReturnEscape(stmt.Name, initValue)
+				// 声明类型是 interface 而初始值是具体类对象 → 装箱成接口句柄。
+				// SOR 路径绕过了基础层的 liftInterfaceValue 调用点（见下方 else 分支），
+				// 不在这里装箱会生成 K_Shape sh = Square_new(...) → C 类型不匹配。
+				initValue = sg.codegen.expressionGenerator.liftInterfaceValue(stmt.Type, initValue, stmt.Value)
+				// P-A 修复：return 逃逸局部变量的分配点提升（bump → survivor 段），
+				// 必须在 recordAllocSizeHint/GenerateSmartVarAlloc 之前完成——
+				// 后续登记看到的 initValue 需与最终生成码一致。
+				initValue = sg.upgradeAllocSiteForReturnEscape(stmt.Name, initValue)
 			}
 			// 修复 #25：登记编译期可知的堆分配常量大小（promote 回退用）
 			sg.codegen.recordAllocSizeHint(stmt.Name, initValue)
@@ -502,6 +504,7 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			sg.codegen.RecordVarOriginFromAST(stmt.Name, stmt.Value)
 			// 借用视图标记（SOR 路由同样登记，避免该分支提前 return 跳过）
 			sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
+			sg.recordPointerBorrowFromAST(stmt.Name, stmt.Value)
 			// 有界指针：SOR 智能分配路由同样登记元素容量（影子声明 + 常量/运行期）
 			extentPrefix := sg.codegen.registerPointerExtentFromDeclFull(
 				stmt.Name, stmt.Type, initValue, stmt.Value, sg.codegen.indentString())
@@ -544,14 +547,14 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 				sg.codegen.pendingArrayElemType = strings.TrimSpace(baseType)
 			}
 
-		initValue = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
+			initValue = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
 
-		sg.codegen.pendingEnumCtxType = prevCtx
-		sg.codegen.pendingArrayElemType = prevElem
-		// P-A 修复：return 逃逸局部变量的分配点提升（bump → survivor 段）。
-		// 在 recordAllocSizeHint 之前——后者从 initValue 文本提取常量大小，
-		// 替换只改函数名不改参数，两者皆可，但保持一致更可审计。
-		initValue = sg.upgradeAllocSiteForReturnEscape(stmt.Name, initValue)
+			sg.codegen.pendingEnumCtxType = prevCtx
+			sg.codegen.pendingArrayElemType = prevElem
+			// P-A 修复：return 逃逸局部变量的分配点提升（bump → survivor 段）。
+			// 在 recordAllocSizeHint 之前——后者从 initValue 文本提取常量大小，
+			// 替换只改函数名不改参数，两者皆可，但保持一致更可审计。
+			initValue = sg.upgradeAllocSiteForReturnEscape(stmt.Name, initValue)
 		}
 		if initValue != "" {
 			// 有初始值：直接用初始值初始化，不调用 alloc_auto
@@ -983,6 +986,7 @@ func (sg *StatementGenerator) generateAutoDeclaration(stmt *ast.VariableDeclarat
 	sg.codegen.RecordAllocSizeFromAST(stmt.Name, stmt.Value)
 	// 借用视图标记：auto 变量初始值为 std.string.borrow(...) 时登记回收豁免
 	sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
+	sg.recordPointerBorrowFromAST(stmt.Name, stmt.Value)
 
 	// 记录数组字面量长度，供 spend 强制消费流使用
 	if arrLit, ok := stmt.Value.(*ast.ArrayLiteral); ok {
@@ -2489,11 +2493,12 @@ func (sg *StatementGenerator) needsKMMScopeNonSOR(bodyCode string) bool {
 // 堆切片不会被混为一谈。
 //
 // 例：
-//   "[16]i64"    -> ("i64", true)
-//   "[2][3]f64"  -> ("f64", true)
-//   "[N]Point"   -> ("Point", true)   // const 尺寸 / 自定义类型原样交给递归判定
-//   "[]i64"      -> ("", false)       // 切片，不是定长数组
-//   "i64"        -> ("", false)
+//
+//	"[16]i64"    -> ("i64", true)
+//	"[2][3]f64"  -> ("f64", true)
+//	"[N]Point"   -> ("Point", true)   // const 尺寸 / 自定义类型原样交给递归判定
+//	"[]i64"      -> ("", false)       // 切片，不是定长数组
+//	"i64"        -> ("", false)
 //
 // 畸形输入（缺 ']'）同样返回 ok=false，调用方走保守路径。
 func fixedArrayElementType(typeName string) (string, bool) {
@@ -2517,13 +2522,13 @@ func fixedArrayElementType(typeName string) (string, bool) {
 }
 
 // needsKMMForType 判断类型是否需要 KMM 内存管理
-// - 指针类型 (*T) 需要 KMM
-// - 字符串类型 (string, str) 需要 KMM
-// - 复合类型 ([]T, map[K]V) 需要 KMM
-// - 定长数组 ([N]T) 本体是 C 栈对象，是否托管取决于元素类型 T：
-//   纯值元素（[16]i64 / [2][3]f64）不产生任何 KMM 分配，无需 KMM；
-//   含指针/字符串/未知元素（[N]i64* / [N]string / [N]Point）保守保留 KMM。
-// - 值类型 (int, bool, float, double, etc.) 不需要 KMM
+//   - 指针类型 (*T) 需要 KMM
+//   - 字符串类型 (string, str) 需要 KMM
+//   - 复合类型 ([]T, map[K]V) 需要 KMM
+//   - 定长数组 ([N]T) 本体是 C 栈对象，是否托管取决于元素类型 T：
+//     纯值元素（[16]i64 / [2][3]f64）不产生任何 KMM 分配，无需 KMM；
+//     含指针/字符串/未知元素（[N]i64* / [N]string / [N]Point）保守保留 KMM。
+//   - 值类型 (int, bool, float, double, etc.) 不需要 KMM
 func needsKMMForType(typeName string) bool {
 	if typeName == "" {
 		return false
@@ -3062,7 +3067,7 @@ func (sg *StatementGenerator) generateConcReturn(stmt *ast.ReturnStatement, isVo
 	 * KBUG_CONC_RETURN_SURVIVOR_LEAK 修复②：per-object survivor 回收。
 	 *
 	 * 旧实现只发射 popCode（KMM 作用域回卷），**漏掉了 per-object 回收**。
-	 * 普通 fn 的 return 路径（generateReturnStatementNormal → 
+	 * 普通 fn 的 return 路径（generateReturnStatementNormal →
 	 * generateSurvivorFreeForReturn）会对每个 KMM 来源的指针变量发射
 	 * kmm_v4_survivor_free。而 conc fn 的 return 走了这条降级路径，
 	 * 于是「跨挂起点存活、被提升到 survivor 段」的缓冲区永远不会归还。
@@ -3825,6 +3830,11 @@ func (sg *StatementGenerator) generateEarlyFreeForStmtIndex(lastUse map[string]i
 		// liveness 若按游标处的最后使用点判定就会把它当垃圾回收，
 		// 而它其实还在链上被读 → use-after-free。豁免之。
 		if sg.codegen.IsChainLinked(name) {
+			freed[name] = true
+			continue
+		}
+		// 借用指针不是本函数所有，提前释放同样会释放外部对象。
+		if sg.codegen.IsBorrowedPointer(name) {
 			freed[name] = true
 			continue
 		}
@@ -4965,6 +4975,14 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 			b.WriteString(" (global, module-owned) */\n")
 			continue
 		}
+		// 借用指针（形参的 as<T>() 别名等）所有权在调用方，回收会释放外部对象。
+		if sg.codegen.IsBorrowedPointer(name) {
+			b.WriteString(indent)
+			b.WriteString("/* structural: skip survivor_free for ")
+			b.WriteString(name)
+			b.WriteString(" (borrowed alias) */\n")
+			continue
+		}
 		// 基础层：必须是 C 指针类型或 String 类型（kmm_v4_alloc_auto 返回指针，String 含 ptr 字段）
 		if !sg.isPointerTyped(name) && !sg.isStringTyped(name) {
 			continue
@@ -5167,6 +5185,14 @@ func (sg *StatementGenerator) generateSurvivorFreeForReturn(excludeName string) 
 				b.WriteString(" (global, module-owned) */\n")
 				continue
 			}
+			// 借用指针（形参的 as<T>() 别名）所有权在调用方，return 不得回收。
+			if sg.codegen.IsBorrowedPointer(name) {
+				b.WriteString(indent)
+				b.WriteString("/* structural: skip survivor_free on return for ")
+				b.WriteString(name)
+				b.WriteString(" (borrowed alias) */\n")
+				continue
+			}
 			// 已被 early free 的变量跳过（防止重复释放）
 			if sg.codegen.IsEarlyFreed(name) {
 				continue
@@ -5221,25 +5247,25 @@ func (sg *StatementGenerator) generateSurvivorFreeForReturn(excludeName string) 
 				b.WriteString(" (escaped / aliased with an outgoing object) */\n")
 				continue
 			}
-		// 已提升到幸存段的变量：所有权已移交给被调方/全局，出口不得回收
-		if sg.codegen.IsPromoted(name) {
-			b.WriteString(indent)
-			b.WriteString("/* structural: skip survivor_free on return for ")
-			b.WriteString(name)
-			b.WriteString(" (promoted, ownership moved to survivor) */\n")
-			continue
-		}
-		// 方案 A'：被写穿进宿主字段/元素的对象跳过（字段引用随宿主存活，
-		// return 处回收 = 释放宿主仍引用的对象 → 悬垂）。
-		// 与 generateEarlyFreeForStmtIndex 的 ChainLinked 豁免对称：字段存储
-		// 产生随宿主存活的引用，局部变量不再被引用 ≠ 对象死亡。
-		if sg.codegen.IsChainLinked(name) {
-			b.WriteString(indent)
-			b.WriteString("/* structural: skip survivor_free on return for ")
-			b.WriteString(name)
-			b.WriteString(" (field-referenced by host, reclaim deferred to host) */\n")
-			continue
-		}
+			// 已提升到幸存段的变量：所有权已移交给被调方/全局，出口不得回收
+			if sg.codegen.IsPromoted(name) {
+				b.WriteString(indent)
+				b.WriteString("/* structural: skip survivor_free on return for ")
+				b.WriteString(name)
+				b.WriteString(" (promoted, ownership moved to survivor) */\n")
+				continue
+			}
+			// 方案 A'：被写穿进宿主字段/元素的对象跳过（字段引用随宿主存活，
+			// return 处回收 = 释放宿主仍引用的对象 → 悬垂）。
+			// 与 generateEarlyFreeForStmtIndex 的 ChainLinked 豁免对称：字段存储
+			// 产生随宿主存活的引用，局部变量不再被引用 ≠ 对象死亡。
+			if sg.codegen.IsChainLinked(name) {
+				b.WriteString(indent)
+				b.WriteString("/* structural: skip survivor_free on return for ")
+				b.WriteString(name)
+				b.WriteString(" (field-referenced by host, reclaim deferred to host) */\n")
+				continue
+			}
 			// SOR 优化层：ShouldSkipSurvivorFree 网关
 			if sorActive {
 				if d := adapter.GetVarDecision(name); d != nil {
@@ -5257,15 +5283,15 @@ func (sg *StatementGenerator) generateSurvivorFreeForReturn(excludeName string) 
 				}
 			}
 			// 多分配器 origin 追踪：按来源选择释放函数。
-		// P-B 修复：满足深释放条件时先归还整棵聚合树（子树），
-		// 再按来源收尾根节点（见 emitSurvivorFreeWithDeep）。
-		origin := sg.codegen.GetVarOrigin(name)
-		deep, reclaimed := sg.emitSurvivorFreeWithDeep(name, origin)
-		b.WriteString(deep)
-		if reclaimed {
-			freed = append(freed, name)
+			// P-B 修复：满足深释放条件时先归还整棵聚合树（子树），
+			// 再按来源收尾根节点（见 emitSurvivorFreeWithDeep）。
+			origin := sg.codegen.GetVarOrigin(name)
+			deep, reclaimed := sg.emitSurvivorFreeWithDeep(name, origin)
+			b.WriteString(deep)
+			if reclaimed {
+				freed = append(freed, name)
+			}
 		}
-	}
 	}
 	return b.String(), freed
 }

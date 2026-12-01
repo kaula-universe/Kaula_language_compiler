@@ -555,6 +555,18 @@ kaulac test/concurrency/test_loop_suspend.kl && ./test/concurrency/test_loop_sus
 运行时诊断插桩（`DBG zero result`、await 失败现场、await_into 三路径计数）
 默认静默，设置 `KAULA_CONC_DEBUG=1` 才输出——压测与生产输出不会被调试行污染。
 
+单线程 reduction 基准（Kaula vs C）：`test/bench/reduction/`
+
+同一单线程归约内核跑四种负载：纯计算、纯内存顺序扫描、计算+内存混合
+（每元素读数组 + `STEPS` 轮 LCG）、分配抖动（alloc/fill/reduce/free）。
+两边同事务、同 N、同轮次；C 侧 `gcc -O2`，Kaula 侧保留默认溢出/边界检查。
+判据是跨语言 checksum 逐位一致 + 两趟交错中位偏差 ≤ 10%。
+
+```bash
+python test/bench/reduction/run_reduction_bench.py --smoke   # 冒烟
+python test/bench/reduction/run_reduction_bench.py           # 完整矩阵
+```
+
 编译器侧对应的单元测试在 `compiler/internal/codegen/conc/`（分析、Frame、
 resume 分段）与 `compiler/internal/codegen/`（守卫槽位、Handle pin 归还、
 conc fn 签名表隔离），以及 `compiler/internal/parser/`、`compiler/internal/sema/`

@@ -297,8 +297,8 @@ type CodeGenerator struct {
 	// C 表达式与数值（仅标量基类型指针、常量分配时登记，见 pointer_extents.go）。
 	// debug（enableOverflowCheck）下在 p[i] 处发射 kaula_bounds_idx 护栏；
 	// 字面量可证明安全时不发射；--release 不发射任何检查。
-	pointerExtentExprs   map[string]string
-	pointerExtentCounts  map[string]int
+	pointerExtentExprs  map[string]string
+	pointerExtentCounts map[string]int
 
 	// extentShadowDeclared: 已发射影子变量声明的名字集（函数体生成期有效，
 	// funcgen 钩子复位）。赋值路径据此决定是否发射影子赋值。
@@ -372,6 +372,10 @@ type CodeGenerator struct {
 	// 释放源缓冲区（源所有者随后再释放 → double free）。因此结构性回收
 	// （early-free / 作用域出口）必须跳过借用视图变量。
 	borrowedStringVars map[string]bool
+
+	// borrowedPointerVars: 借用指针集合。形参（含 self）或已登记借用指针的
+	// as<T>() 强转/别名，所有权属于调用方，作用域出口与 return 都不得回收。
+	borrowedPointerVars map[string]bool
 
 	// promoteHolders: **持有** promote 出来的幸存副本的变量名集合（赋值/提取的目标）。
 	// 与 assignEscapedVars（标记**源**变量、用于抑制源自身的 free）互补：
@@ -1624,6 +1628,7 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	delete(cg.earlyFreedVars, name)
 	delete(cg.ownedObjVars, name)
 	delete(cg.borrowedStringVars, name)
+	delete(cg.borrowedPointerVars, name)
 	// 有界指针：同名变量重新声明 = 新实例，容量登记随实例复位
 	// （声明路径随后重新登记；赋值路径按实际分配更新）
 	delete(cg.pointerExtentExprs, name)
@@ -1664,6 +1669,18 @@ func (cg *CodeGenerator) MarkBorrowedString(name string) {
 // IsBorrowedString 查询变量是否为借用视图 String
 func (cg *CodeGenerator) IsBorrowedString(name string) bool {
 	return cg.borrowedStringVars[name]
+}
+
+// MarkBorrowedPointer 标记变量是借用指针（形参强转/别名，所有权在调用方）。
+func (cg *CodeGenerator) MarkBorrowedPointer(name string) {
+	if name != "" {
+		cg.borrowedPointerVars[name] = true
+	}
+}
+
+// IsBorrowedPointer 查询变量是否为借用指针。
+func (cg *CodeGenerator) IsBorrowedPointer(name string) bool {
+	return cg.borrowedPointerVars[name]
 }
 
 // IsOwnedObj 查询变量是否是本作用域新建的类实例
@@ -2010,6 +2027,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		declScopeDepth:           make(map[string]int),
 		assignEscapedVars:        make(map[string]bool),
 		borrowedStringVars:       make(map[string]bool),
+		borrowedPointerVars:      make(map[string]bool),
 		promoteHolders:           make(map[string]bool),
 		paramNames:               make(map[string]bool),
 		safeLocalContainers:      make(map[string]bool),

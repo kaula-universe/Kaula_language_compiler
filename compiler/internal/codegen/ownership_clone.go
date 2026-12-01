@@ -130,8 +130,9 @@ func (sg *StatementGenerator) emitCloneOnWrite(dst, src string) string {
 }
 
 // generateStringFieldCloneAssign 处理 String 载荷跨所有权边界的赋值语句：
-//   1. obj.field = <另有其主的 String>   → clone-on-write（含释放旧自有载荷）
-//   2. v = obj.field（String 局部变量）  → clone-on-read
+//  1. obj.field = <另有其主的 String>   → clone-on-write（含释放旧自有载荷）
+//  2. v = obj.field（String 局部变量）  → clone-on-read
+//
 // 命中返回生成的 C 语句；未命中返回 ""（调用方回退既有路径）。
 func (sg *StatementGenerator) generateStringFieldCloneAssign(stmt *ast.ExpressionStatement) string {
 	bin, ok := stmt.Expression.(*ast.BinaryExpression)
@@ -273,5 +274,40 @@ func (sg *StatementGenerator) recordStringBorrowFromAST(name string, expr ast.Ex
 		if sg.codegen.IsBorrowedString(e.Name) {
 			sg.codegen.MarkBorrowedString(name)
 		}
+	}
+}
+
+// recordPointerBorrowFromAST 若指针声明的初始值是借用来源——形参（含 self）、
+// 已登记的借用指针，或它们的 as<T>() / 括号包装——把目标变量标记为借用。
+//
+// 背景（reduction bench 暴露）：`i64* arr = as<i64*>(data)` 中 arr 只是形参
+// data 的强转别名，却被作用域出口当成自有 survivor 对象
+// kmm_v4_survivor_free(arr)。≤1MB 的 slab 对象是延迟回收，缺陷被掩盖；
+// >1MB 的页式对象立即释放，第二次归约就读到被复用的内存。
+func (sg *StatementGenerator) recordPointerBorrowFromAST(name string, expr ast.Expression) {
+	if name == "" || expr == nil {
+		return
+	}
+	for {
+		if cast, ok := expr.(*ast.TypeCastExpression); ok {
+			expr = cast.Expression
+			continue
+		}
+		if paren, ok := expr.(*ast.ParenExpression); ok {
+			expr = paren.Inner
+			continue
+		}
+		break
+	}
+	id, ok := expr.(*ast.Identifier)
+	if !ok {
+		return
+	}
+	if id.Name == "self" || sg.codegen.IsBorrowedPointer(id.Name) {
+		sg.codegen.MarkBorrowedPointer(name)
+		return
+	}
+	if sym := sg.codegen.GetSymbol(id.Name); sym != nil && sym.Scope == "parameter" {
+		sg.codegen.MarkBorrowedPointer(name)
 	}
 }
