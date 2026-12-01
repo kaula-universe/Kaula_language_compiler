@@ -44,6 +44,16 @@
   - 端到端：`scripts/arcade_smoke.py` 在伪终端里真实跑「安装游戏 → 5s 编译 →
     喂按键 → 自动存档 → 日志回放」，CI Linux job 执行；修复了 `--arcade-game`
     自动开始路径未进入 raw 模式导致按键读不到的问题（失败路径同步恢复终端）。
+- **reduction 归约混合负载压测**：新增 `test/concurrency/test_reduction_load.kl`，
+  8 任务并发窗口内混跑纯计算局部归约、`time_sleep` 挂起后归约、逐元素原子合并
+  （高竞争归约路径）与空分片边界；判据为 await 返回值逐位等于分片串行参考和、
+  全局累加值等于全部参考和、完成计数精确、同参数复跑总量收敛。默认 34424 个任务
+  （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
+
+### Fixed
+- **运行时诊断插桩默认静默**：`DBG zero result`、await 失败现场与 await_into
+  三路径计数此前无条件写 stdout，会污染压测与生产输出；现改为仅
+  `KAULA_CONC_DEBUG=1` 时输出，诊断能力保留。`docs/core-runtime.md` §1.12 同步说明。
 
 ### Documentation
 - **新增贡献指南与 AI Skill 体系**：根目录新增 `CONTRIBUTING.md`（统一面向人类与

@@ -539,6 +539,22 @@ kaulac test/concurrency/test_loop_suspend.kl && ./test/concurrency/test_loop_sus
 `test_loop_suspend` 的每一项都断言**精确值**，而不是「没崩」。恢复位置错了
 不会崩，只会安静地把副作用做两遍或者少做几轮——那种 bug 只有断言值才抓得住。
 
+归约（reduction）混合负载：`test/concurrency/test_reduction_load.kl`
+
+同一个 8 任务并发窗口里混四类工作：纯计算局部归约、`time_sleep` 挂起后归约、
+逐元素原子合并（高竞争归约路径）、空分片边界。判据不是「没崩」而是逐位精确：
+
+- 每个任务的 `await` 返回值 == 该分片的串行参考和；
+- 全局累加值 == 全部分片参考和之和（丢更新 / 重复归约立刻暴露）；
+- 完成计数 == 实际任务数（任务丢失 / 重复完成立刻暴露）；
+- 同参数复跑两遍，总量逐位一致（数据收敛）。
+
+默认 34424 个任务，其中含 3000 批 × 8 任务的长稳场景；任何不一致都会打印
+`ERR`/`FAIL` 并以非 0 退出。`run_tests.py` 按 `test_*.kl` 自动收录，无需登记。
+
+运行时诊断插桩（`DBG zero result`、await 失败现场、await_into 三路径计数）
+默认静默，设置 `KAULA_CONC_DEBUG=1` 才输出——压测与生产输出不会被调试行污染。
+
 编译器侧对应的单元测试在 `compiler/internal/codegen/conc/`（分析、Frame、
 resume 分段）与 `compiler/internal/codegen/`（守卫槽位、Handle pin 归还、
 conc fn 签名表隔离），以及 `compiler/internal/parser/`、`compiler/internal/sema/`

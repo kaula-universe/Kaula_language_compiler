@@ -814,6 +814,17 @@ _Atomic(uint64_t) g_dbg_ai_ok = 0;
  *
  * out_latency_ns 可为 NULL（不关心延迟）。
  */
+/* 诊断输出开关：只读一次环境变量并缓存，避免在 await 热路径上反复 getenv。 */
+static int conc_debug_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        v = (getenv("KAULA_CONC_DEBUG") != NULL) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 void kaula_handle_await_into_timed(KaulaHandle h, void* dst, size_t dst_size,
                                    uint64_t* out_latency_ns) {
     /*
@@ -832,8 +843,9 @@ void kaula_handle_await_into_timed(KaulaHandle h, void* dst, size_t dst_size,
 
     if (!await_copy_out(h, dst, dst_size, KAULA_P_WAIT_FOREVER)) {
         atomic_fetch_add_explicit(&g_dbg_ai_awaitfail, 1, memory_order_relaxed);
-        /* 诊断插桩（临时）：失败时打印 Task 现场 */
-        if ((atomic_load_explicit(&g_dbg_ai_awaitfail, memory_order_relaxed) & 0x3F) == 0) {
+        /* 诊断插桩（临时）：失败时打印 Task 现场；默认静默，KAULA_CONC_DEBUG=1 打开 */
+        if ((atomic_load_explicit(&g_dbg_ai_awaitfail, memory_order_relaxed) & 0x3F) == 0 &&
+            conc_debug_enabled()) {
             fprintf(stdout, "DBG awaitfail task=%p state=%d result=%p pin=%d waiters=%d id=%llu\n",
                     (void*)h.task,
                     atomic_load_explicit(&h.task->state, memory_order_acquire),
@@ -850,7 +862,9 @@ void kaula_handle_await_into_timed(KaulaHandle h, void* dst, size_t dst_size,
     /* 诊断插桩（临时）：ok 路径但 result 值为 0（r=0 根源），打印现场 */
     {
         const int64_t* rp = (const int64_t*)atomic_load_explicit(&h.task->result, memory_order_acquire);
-        if (rp != NULL && *rp == 0) {
+        /* 诊断插桩：默认静默（load 测试/生产输出不能被调试行污染），
+           需要时用 KAULA_CONC_DEBUG=1 打开。 */
+        if (rp != NULL && *rp == 0 && conc_debug_enabled()) {
             static _Atomic(uint64_t) g_dbg_zero_print = 0;
             uint64_t z = atomic_fetch_add_explicit(&g_dbg_zero_print, 1, memory_order_relaxed);
             if (z < 12) {
