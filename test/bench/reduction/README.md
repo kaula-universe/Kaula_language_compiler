@@ -104,7 +104,7 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | mixed | 104.71 | 102.22 | 1.02× | 内存带宽主导 |
 | alloc | 358.45 | 10.72 | 33.4× | 每次 `buf[k]` 的 UAF 存活探针（扫 50 个 slab 桶）被去掉 |
 | churn | 124.37 | 3.09 | 40.2× | 变尺寸分配抖动；release 仍比 C 慢 1.47×（页式分配路径） |
-| nodes | 80.58 | 79.17 | 1.02× | 逐对象分配/释放；release 仍比 C 慢 27×（每轮 mark 记账 + 逐对象回收） |
+| nodes | 80.58 | 79.17 | 1.02× | 逐对象分配/释放；release 仍比 C 慢 27×（存活对象超 slab 容量，溢出页式路径） |
 
 ## 结论与已知发现
 
@@ -113,9 +113,13 @@ python test/bench/reduction/run_reduction_bench.py --strict
 - **debug 口径**：compute 的 2.33× 差距来自逐运算溢出检查；memory/mixed 因
   数组经 `void*` 形参访问、本就不发射指针护栏，差距可以忽略。
 - **动态对象（nodes，逐节点 16B 分配/链接/释放）**：debug 80.58 ms、
-  release 79.17 ms，C 为 3.11/2.90 ms。release 的 27× 不在分配器裸开销
-  （16B alloc/free 实测 12 ns/op，与 C 持平），而在每个循环的
-  `mark_save/mark_restore` 记账与逐对象回收；这是后续动态分配优化项。
+  release 79.17 ms，C 为 3.11/2.90 ms。release 的 27× 不在归约、也不在护栏
+  （debug/release 几乎相同），而在**对象生命周期画像**：20 万个节点同时存活，
+  超出 KMM survivor slab 每档 256 槽的容量，分配逐级 fallback 到页式
+  malloc，释放走页式 magic/活跃链表锁/Treiber 池；C 的 glibc arena/tcache
+  正是为大量存活小对象设计的。裸分配器（alloc→free 立即回收）实测
+  12 ns/op，与 C 持平；节点数扫描显示 n≤1024 时 build 9–75 ns/node、
+  free 2 ns/node，n≥4096 后跳升到数百 ns～µs 级。
 - **动态分配（churn，2–8KB 变尺寸）**：debug 124.37 ms、release 3.09 ms，
   C 为 2.10/2.16 ms。debug 的 35× 同样主要是护栏；release 剩 1.67×，
   来自页式分配路径（header + 活跃链表自旋锁 + Treiber 池）对 glibc tcache 的差距。

@@ -46,7 +46,8 @@
     自动开始路径未进入 raw 模式导致按键读不到的问题（失败路径同步恢复终端）。
 - **reduction 基准新增动态负载（churn / nodes）**：churn 为 2–8KB 变尺寸
   alloc/free（release 3.09 ms vs C 2.10 ms）；nodes 为 200k 逐节点分配/链接/释放
-  （release 79.17 ms vs C 2.90 ms，差距在每轮 mark 记账与逐对象回收，非分配器裸开销）。
+  （release 79.17 ms vs C 2.90 ms。20 万节点同时存活超出 survivor slab 每档
+  256 槽，溢出到页式分配/释放；裸 alloc→free 实测 12 ns/op，与 C 持平）。
   nodes 同时暴露并修复了三处所有权回收缺陷：建链释放旧链头、循环内深释放借用节点、
   幸存段对象重复 promote。
 - **reduction 归约混合负载基准（单线程，Kaula vs C）**：`test/bench/reduction/`
