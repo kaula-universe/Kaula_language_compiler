@@ -394,6 +394,80 @@ static void test_concurrent_stress(void) {
     TEST_PASS();
 }
 
+/* ========== 8.5 重复释放检测（security-review §2.5 / P3） ========== */
+
+static void test_double_free_rejected(void) {
+    TEST_CASE("重复释放：第二次 free 被拒绝，槽位不被重复归还");
+    /* 调试期默认对重复释放 abort（fail-fast），本用例要断言"被拒绝"这条
+     * 语义本身 → 临时关掉 abort，结束后恢复。 */
+    int saved_abort = kmm_v4_double_free_abort;
+    kmm_v4_double_free_abort = 0;
+    size_t count_before = (size_t)g_kmm_v4_double_free_count;
+
+    void* p = kmm_v4_alloc_global(64);
+    ASSERT_TRUE(p != NULL, "分配应成功");
+    if (p == NULL) { kmm_v4_double_free_abort = saved_abort; return; }
+    memset(p, 0x5A, 64);
+
+    ASSERT_TRUE(kmm_v4_survivor_free(p), "首次 free 应成功");
+    ASSERT_FALSE(kmm_v4_survivor_free(p), "重复 free 必须被拒绝");
+    ASSERT_EQ((size_t)g_kmm_v4_double_free_count, count_before + 1,
+              "重复 free 应被计数一次");
+
+    /* 被拒绝的重复 free 不得影响槽位状态：flush 后该槽位只归还一次，
+     * 重新分配拿到的是干净的槽位（不是被"清零两次"的坏槽位）。 */
+    kmm_v4_survivor_flush();
+    void* q = kmm_v4_alloc_global(64);
+    ASSERT_TRUE(q != NULL, "释放后应能重新分配");
+    if (q) {
+        memset(q, 0x33, 64);
+        unsigned char* bytes = (unsigned char*)q;
+        int clean = 1;
+        for (int i = 0; i < 64; i++) {
+            if (bytes[i] != 0x33) { clean = 0; break; }
+        }
+        ASSERT_TRUE(clean, "重新分配到的槽位内容应完全可控（未被旧对象残留污染）");
+        ASSERT_TRUE(kmm_v4_survivor_free(q), "回收应成功");
+    }
+    kmm_v4_survivor_flush();
+
+    /* 释放已归还槽位（陈旧指针）同样必须被拒绝 */
+    void* r = kmm_v4_alloc_global(64);
+    ASSERT_TRUE(r != NULL, "分配应成功");
+    if (r) {
+        ASSERT_TRUE(kmm_v4_survivor_free(r), "首次 free 应成功");
+        kmm_v4_survivor_flush();               /* 槽位已归还 */
+        ASSERT_FALSE(kmm_v4_survivor_free(r), "对已归还槽位的再次 free 必须被拒绝");
+        ASSERT_EQ((size_t)g_kmm_v4_double_free_count, count_before + 2,
+                  "陈旧 free 应再被计数一次");
+    }
+    kmm_v4_double_free_abort = saved_abort;
+    TEST_PASS();
+}
+
+#if KMM_V4_DEBUG_MODE
+/* ========== 8.6 kmm_v4_free（no-op）的重复释放检测（调试期） ========== */
+
+static void test_kmm_v4_free_double(void) {
+    TEST_CASE("kmm_v4_free（no-op）：调试期重复 free 被检出");
+    /* no-op free 的检测只在调试期编译（发布期零成本）；断言"被检出"而不是
+     * 被 abort → 临时关掉 abort。 */
+    int saved_abort = kmm_v4_double_free_abort;
+    kmm_v4_double_free_abort = 0;
+    size_t count_before = (size_t)g_kmm_v4_double_free_count;
+    void* p = kmm_v4_malloc(64);
+    ASSERT_TRUE(p != NULL, "分配应成功");
+    if (p) {
+        kmm_v4_free(p);
+        kmm_v4_free(p);                       /* 重复 free */
+        ASSERT_EQ((size_t)g_kmm_v4_double_free_count, count_before + 1,
+                  "重复 kmm_v4_free 应被检出并计数");
+    }
+    kmm_v4_double_free_abort = saved_abort;
+    TEST_PASS();
+}
+#endif
+
 /* ========== 9. 页式边界（>1MB） ========== */
 
 static void test_paged_threshold(void) {
@@ -424,6 +498,11 @@ int main(void) {
     test_release_semantics();
     TEST_SECTION("记账");
     test_accounting();
+    TEST_SECTION("重复释放");
+    test_double_free_rejected();
+#if KMM_V4_DEBUG_MODE
+    test_kmm_v4_free_double();
+#endif
     TEST_SECTION("churn");
     test_mixed_churn();
     TEST_SECTION("并发");

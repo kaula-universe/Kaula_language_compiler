@@ -956,9 +956,41 @@ extern size_t kmm_v4_idle_reclaim(void);
 typedef struct {
     uint8_t*  slots;        // 本级槽位内存（slots_count * bucket_size）
     uint64_t* bitmap;       // 本级占用位图（level 0 指向桶内联位图）
+    uint8_t*  fmark;        // 本级逐槽"已释放"标记（1 字节/槽；level 0 指向桶内联数组）
     size_t    slots_count;  // 本级槽位数
     size_t    free_hint;    // 下一个可能空闲的槽位（原子操作用 __atomic 内建）
 } kmm_slab_level_t;
+
+// 内部：槽位是否已被释放过（"已释放"标记）。
+// 用 relaxed 原子访问：x86 上就是普通 load/store（无 lock 前缀、无 CAS），
+// 但让数据竞争检测器（TSan）能看清 happens-before 关系。
+// 逐槽 1 字节 → 不同槽位不共享缓存行，不存在位图那种"同 word 互相覆盖"
+// 的丢失更新问题（并发重复释放至多漏检一次，不会误伤合法释放）。
+static inline bool kmm_v4_slab_is_freed(kmm_slab_level_t* lv, size_t slot) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    return __atomic_load_n(&lv->fmark[slot], __ATOMIC_RELAXED) != 0;
+#else
+    return lv->fmark[slot] != 0;
+#endif
+}
+
+// 内部：标记槽位"已释放"（free 时调用）
+static inline void kmm_v4_slab_set_freed(kmm_slab_level_t* lv, size_t slot) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    __atomic_store_n(&lv->fmark[slot], (uint8_t)1, __ATOMIC_RELAXED);
+#else
+    lv->fmark[slot] = 1;
+#endif
+}
+
+// 内部：清"已释放"标记（分配时清；flush 归还时清）
+static inline void kmm_v4_slab_clear_freed(kmm_slab_level_t* lv, size_t slot) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    __atomic_store_n(&lv->fmark[slot], (uint8_t)0, __ATOMIC_RELAXED);
+#else
+    lv->fmark[slot] = 0;
+#endif
+}
 
 // Slab 桶。**热区分区**是刻意的：释放路径在桶缓存未命中时会扫全部 50 个桶，
 // 每次扫描只应碰每个桶的第一条 cache line——桶若摊得太宽（级描述符内联
@@ -975,6 +1007,7 @@ typedef struct {
     size_t total_slots;                   // 全部级总槽位容量（统计用）
     kmm_slab_level_t extra[KMM_V4_SLAB_MAX_LEVELS - 1]; // level 1.. 的补充区（冷）
     uint64_t bitmap0[KMM_V4_SLAB_BITMAP_WORDS];        // level 0 位图（热：CAS 目标）
+    uint8_t  fmark0[KMM_V4_SLAB_SLOTS];               // level 0 逐槽"已释放"标记（冷）
 } kmm_slab_bucket_t;
 
 // 内部：level 0 是否已就绪（桶的槽位内存已分配并发布）。
@@ -1344,6 +1377,7 @@ static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_level_slow(kmm_sla
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 const size_t slot = w * 64 + bit_idx;
                 __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
+                kmm_v4_slab_clear_freed(lv, slot);
                 return lv->slots + slot * bucket_size;
             }
             // CAS 失败：重读该 word 重试
@@ -1351,6 +1385,7 @@ static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_level_slow(kmm_sla
             lv->bitmap[w] = old | bit;
             const size_t slot = w * 64 + bit_idx;
             lv->free_hint = slot + 1;
+            kmm_v4_slab_clear_freed(lv, slot);
             return lv->slots + slot * bucket_size;
 #endif
         }
@@ -1379,6 +1414,7 @@ static KMM_V4_SLAB_ALWAYS_INLINE void* kmm_v4_slab_alloc_from_level(kmm_slab_lev
         if (__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
+            kmm_v4_slab_clear_freed(lv, slot);
             return lv->slots + slot * bucket_size;
         }
     }
@@ -1387,6 +1423,7 @@ static KMM_V4_SLAB_ALWAYS_INLINE void* kmm_v4_slab_alloc_from_level(kmm_slab_lev
     if (!(old & bit)) {
         lv->bitmap[word] = old | bit;
         lv->free_hint = slot + 1;
+        kmm_v4_slab_clear_freed(lv, slot);
         return lv->slots + slot * bucket_size;
     }
 #endif
@@ -1508,6 +1545,77 @@ static inline kmm_slab_hit_t kmm_v4_slab_bucket_locate(kmm_slab_bucket_t* bucket
     return miss;
 }
 
+// ---- 重复释放检测（security-review §2.5 / P3） ----
+//
+// 重复释放计数：发布期只计数并**拒绝这次释放**（不压垃圾箱、不清位图，
+// 因此不会把在用槽位误清成空闲）；调试期（KMM_V4_DEBUG_MODE）额外 fail-fast
+// ——重复释放是调用方的逻辑错误，继续跑只会把错误推迟到更难查的地方。
+extern KMM_ATOMIC_TYPE g_kmm_v4_double_free_count;
+// 重复释放的处理策略：1 = 立即 abort（调试期默认，fail-fast）；0 = 只计数并拒绝。
+// 测试可以临时置 0 以便断言"重复释放被拒绝"而不是被 abort 掉。
+extern int kmm_v4_double_free_abort;
+
+static inline void kmm_v4_double_free_report(void* ptr) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    KMM_ATOMIC_FETCH_ADD(g_kmm_v4_double_free_count, 1);
+#else
+    g_kmm_v4_double_free_count++;
+#endif
+#if KMM_V4_DEBUG_MODE
+    if (kmm_v4_double_free_abort) {
+#if defined(KAULA_FREESTANDING) || defined(KMM_V4_STATIC_POOL)
+        (void)ptr;
+        __builtin_trap();
+#else
+        fprintf(stderr, "KMM FATAL: double free of %p (already freed)\n", ptr);
+        abort();
+#endif
+    }
+#else
+    (void)ptr;
+#endif
+}
+
+//
+// 动态池的 slab free 是**延迟归还**：free 时不立即清占用位，而是把槽位压进
+// TLS 垃圾箱，flush 时才批量归还。于是"同一指针 free 两次"会把同一个槽位
+// 压进垃圾箱两次：flush 时位图被清零两次 → 若期间该槽位已被重新发放，
+// 第二次清零会把**在用对象**的槽位标成空闲 → 同一槽位被发给两个对象
+// （静默内存损坏）。
+//
+// 修法：给每级加一张逐槽的"已释放"标记（fmark，1 字节/槽）：
+//   - 标记语义 = "自该槽位上次被分配以来，已被 free 过"。
+//   - 分配：发放槽位时清标记（该槽位现在是"活着"的）。
+//   - free：标记已置位 ⇒ 同一指针被 free 两次 ⇒ **拒绝这次 free**
+//     （不压垃圾箱、不清位图 → 槽位不会被归还两次 → 不会被发给两个对象）。
+//   - flush：只清占用位（归还槽位），**不动标记**——标记由下次分配清，
+//     这样 flush 路径不必逐槽写标记（省一次写），且"释放过但还没被重新
+//     分配"的槽位在标记上仍可辨识。
+//   - 静态池（freestanding）free 是立即归还，占用位本身就是状态：位已清
+//     ⇒ 重复释放，同样拒绝。
+// 逐槽 1 字节 + relaxed 原子读写（x86 上就是普通 load/store，无 CAS）：
+// 释放热路径不引入任何 lock 前缀指令，也不在同 word 上互相覆盖。
+//
+// 已知边界（无法在没有 per-object header 的前提下消除）：槽位被回收并
+// 重新发放后，**陈旧指针**的再次 free 与"对新持有者的合法 free"在分配器
+// 看来完全一样，无法区分——这需要对象头里的 generation 号，超出本次范围。
+
+// ---- kmm_v4_free（no-op）的重复释放检测（调试期）----
+//
+// kmm_v4_free 是显式 no-op：池按作用域回收，对象并没有真的被释放。于是
+// "同一指针被 free 两次"在池看来完全正常——第一次 free 什么都没做，
+// 第二次也什么都没做，直到某次作用域回卷把还在用的内存一起回收（静默腐化）。
+// 池无法自己发现，但**调用方**可以：这里用一张小哈希表记录"已逻辑释放"的
+// 指针，重复 free 立即报出来（调试期 abort，发布期不计成本）。
+//
+// 配对方覆盖 kmm_v4_free 的真实使用路径：kmm_v4_malloc / kmm_v4_strdup
+// 都落在 kmm_v4_alloc_auto 上，而 kmm_v4_alloc_auto 返回精确指针 →
+// 地址被重新分配时能精确失效旧记录（不会把"地址复用"误报成重复释放）。
+#if KMM_V4_DEBUG_MODE
+extern bool kmm_v4_free_registry_check(void* ptr);   // true = 重复释放
+extern void kmm_v4_free_registry_note_alloc(void* ptr); // 地址复用 → 失效旧记录
+#endif
+
 // 内部：释放指定桶中的槽位（静态池路径：立即清位图）
 static inline bool kmm_v4_slab_free_from_bucket(kmm_slab_bucket_t* bucket, void* ptr) {
     kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(bucket, ptr, 0);
@@ -1519,15 +1627,25 @@ static inline bool kmm_v4_slab_free_from_bucket(kmm_slab_bucket_t* bucket, void*
     uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
     uint64_t old = __atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED);
-    if (!(old & bit)) return false;  // 本来就空闲
+    if (!(old & bit)) {
+        // 占用位已清 ⇒ 该槽位已被归还 ⇒ 重复释放
+        kmm_v4_double_free_report(ptr);
+        return false;
+    }
     uint64_t neu = old & ~bit;
     while (!__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        if (!(old & bit)) return false;
+        if (!(old & bit)) {
+            kmm_v4_double_free_report(ptr);
+            return false;
+        }
         neu = old & ~bit;
     }
 #else
-    if (!(lv->bitmap[word] & bit)) return false;
+    if (!(lv->bitmap[word] & bit)) {
+        kmm_v4_double_free_report(ptr);
+        return false;
+    }
     lv->bitmap[word] &= ~bit;
 #endif
     return true;
@@ -1572,6 +1690,7 @@ static inline void kmm_v4_survivor_lazy_init(void) {
         g_kmm_v4_survivor.buckets[i].level0_state = 2;  // 静态池：预分配，直接就绪
 #endif
         g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.fmark = g_kmm_v4_survivor.buckets[i].fmark0;
         g_kmm_v4_survivor.buckets[i].level0.slots_count = KMM_V4_SLAB_SLOTS;
         g_kmm_v4_survivor.buckets[i].level0.free_hint = 0;
         g_kmm_v4_survivor.buckets[i].level_count = 1;
@@ -1580,6 +1699,8 @@ static inline void kmm_v4_survivor_lazy_init(void) {
         _off += _bucket_sizes[i] * KMM_V4_SLAB_SLOTS;
         memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
                sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
+        memset(g_kmm_v4_survivor.buckets[i].fmark0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].fmark0));
     }
     g_kmm_v4_survivor.large_base = g_kmm_v4_survivor_storage + _off;
     g_kmm_v4_survivor.large_capacity = KMM_V4_SURVIVOR_REGION_SIZE - _slab_total;
@@ -1597,6 +1718,7 @@ static inline void kmm_v4_survivor_lazy_init(void) {
         g_kmm_v4_survivor.buckets[i].level0_state = 0;
 #endif
         g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.fmark = g_kmm_v4_survivor.buckets[i].fmark0;
         g_kmm_v4_survivor.buckets[i].level0.slots_count = kmm_v4_slab_slots_for(bs);
         g_kmm_v4_survivor.buckets[i].level0.free_hint = 0;
         g_kmm_v4_survivor.buckets[i].level_count = 1;
@@ -1604,6 +1726,8 @@ static inline void kmm_v4_survivor_lazy_init(void) {
         g_kmm_v4_survivor.buckets[i].total_slots = g_kmm_v4_survivor.buckets[i].level0.slots_count;
         memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
                sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
+        memset(g_kmm_v4_survivor.buckets[i].fmark0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].fmark0));
     }
     g_kmm_v4_survivor.large_base = NULL;
     g_kmm_v4_survivor.large_capacity = 0;
@@ -1791,18 +1915,13 @@ static inline int kmm_v4_survivor_debug_is_live(void* ptr) {
         size_t word = slot / 64;
         uint64_t bit = (uint64_t)1 << (slot % 64);
         if ((__atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED) & bit) == 0) {
-            return 0; // 位图已清：flush 后确认释放
+            return 0; // 占用位已清：flush 后确认释放
         }
 #ifndef KMM_V4_STATIC_POOL
-        // 动态池：free 是**延迟归还**（进 TLS 垃圾箱，flush 时才清位图），
-        // 位图仍置位 → 还要查垃圾箱才能判定"已 free、待 flush"。
-        // 静态池：free 立即清位图，位图即真相源，无需查垃圾箱
-        //（静态池根本没有垃圾箱——它是动态池专有结构）。
-        for (size_t g = 0; g < g_kmm_garbage_count; g++) {
-            if (g_kmm_garbage[g].bucket == i && g_kmm_garbage[g].level == level &&
-                g_kmm_garbage[g].slot == slot) {
-                return 0; // 已 free、待 flush
-            }
+        // 动态池：free 是**延迟归还**——占用位仍置位，但逐槽"已释放"标记已置位。
+        // 探针改看标记：O(1)，不再扫 TLS 垃圾箱（原来 O(垃圾箱长度)）。
+        if (kmm_v4_slab_is_freed(lv, slot)) {
+            return 0; // 已 free、待 flush
         }
 #endif
         return 1;
@@ -1869,6 +1988,19 @@ static inline bool kmm_v4_survivor_free(void* ptr) {
             slot = hit.slot;
             level = hit.level;
         }
+        // 重复释放检测：槽位若已带"已释放"标记 ⇒ 同一指针被 free 过两次。
+        // 拒绝这次释放（不压垃圾箱、不清位图）——否则 flush 会把同一槽位归还
+        // 两次，可能把在用对象所在的槽位清成空闲（同一槽位发给两个对象）。
+        {
+            kmm_slab_level_t* lv = kmm_v4_slab_level(b, level);
+            // 槽位不能已被释放过：标记已置位 ⇒ 同一指针被 free 两次
+            // （标记的语义是"自上次分配以来被释放过"，由分配路径清零）
+            if (KMM_V4_UNLIKELY(kmm_v4_slab_is_freed(lv, slot))) {
+                kmm_v4_double_free_report(ptr);
+                return false;
+            }
+            kmm_v4_slab_set_freed(lv, slot);
+        }
         if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
             kmm_v4_survivor_flush();
         }
@@ -1899,6 +2031,15 @@ survivor_free_scan:
         }
         g_survivor_last_bucket = i;
         g_survivor_last_level = level;
+        // 重复释放检测（同上）
+        {
+            kmm_slab_level_t* lv = kmm_v4_slab_level(b, level);
+            if (KMM_V4_UNLIKELY(kmm_v4_slab_is_freed(lv, slot))) {
+                kmm_v4_double_free_report(ptr);
+                return false;
+            }
+            kmm_v4_slab_set_freed(lv, slot);
+        }
         if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
             kmm_v4_survivor_flush();
         }
@@ -1972,6 +2113,7 @@ static inline void kmm_v4_survivor_rewind(kmm_survivor_checkpoint_t cp) {
 #else
                 lv->bitmap[word] &= ~bit;
 #endif
+                kmm_v4_slab_clear_freed(lv, slot);
             }
         } else {
             kmm_v4_survivor_flush();
@@ -2167,6 +2309,9 @@ static inline void* kmm_v4_alloc_auto(size_t size) {
             kaula_kmm_fail_fast("alloc fast-path", (uintptr_t)g_kmm_v4_thread_heap.base,
                                 g_kmm_v4_thread_heap.offset, g_kmm_v4_thread_heap.capacity);
         }
+#if KMM_V4_DEBUG_MODE
+        kmm_v4_free_registry_note_alloc(ptr);  // 地址复用 → 失效旧的"已释放"记录
+#endif
 
         #ifdef KMM_V4_DEBUG
         KMM_ATOMIC_FETCH_ADD(g_kmm_v4_alloc_count, 1);
@@ -2185,6 +2330,9 @@ static inline void* kmm_v4_alloc_auto(size_t size) {
                 kaula_kmm_fail_fast("alloc refill-path", (uintptr_t)g_kmm_v4_thread_heap.base,
                                     g_kmm_v4_thread_heap.offset, g_kmm_v4_thread_heap.capacity);
             }
+#if KMM_V4_DEBUG_MODE
+            kmm_v4_free_registry_note_alloc(ptr);
+#endif
 
             #ifdef KMM_V4_DEBUG
             KMM_ATOMIC_FETCH_ADD(g_kmm_v4_alloc_count, 1);
@@ -2506,6 +2654,12 @@ static inline void* kmm_v4_calloc(size_t num, size_t size) {
 
 // 修复 #6：free 为 no-op，bump allocator 靠 scope 回收
 static inline void kmm_v4_free(void* ptr) {
+#if KMM_V4_DEBUG_MODE
+    // 调试期：no-op free 的重复释放检测（见 kmm_v4_free_registry_check 注释）
+    if (ptr != NULL && kmm_v4_free_registry_check(ptr)) {
+        kmm_v4_double_free_report(ptr);
+    }
+#endif
     (void)ptr;
 }
 
@@ -2536,6 +2690,7 @@ static inline void kmm_v4_init_pool(size_t reserved) {
         g_kmm_v4_survivor.buckets[i].level0_state = 2;  // 静态池：预分配，直接就绪
 #endif
         g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.fmark = g_kmm_v4_survivor.buckets[i].fmark0;
         g_kmm_v4_survivor.buckets[i].level0.slots_count = KMM_V4_SLAB_SLOTS;
         g_kmm_v4_survivor.buckets[i].level_count = 1;
         g_kmm_v4_survivor.buckets[i].cur_level = 0;
@@ -2543,6 +2698,8 @@ static inline void kmm_v4_init_pool(size_t reserved) {
         slab_total += bsize * KMM_V4_SLAB_SLOTS;
         memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
                sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
+        memset(g_kmm_v4_survivor.buckets[i].fmark0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].fmark0));
 #if KMM_THREAD_SAFETY_LEVEL >= 1
         __atomic_store_n(&g_kmm_v4_survivor.buckets[i].level0.free_hint, 0, __ATOMIC_RELAXED);
 #else

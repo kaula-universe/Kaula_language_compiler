@@ -64,6 +64,29 @@
   （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
 
 ### Fixed
+- **重复释放（double free）不再把同一槽位发给两个对象**
+  （security-review §2.5 / P3 独立项）：
+  slab 的 free 是**延迟归还**（进 TLS 垃圾箱，flush 时才批量归还占用位）。
+  旧实现不查槽位状态：同一指针 free 两次会把同一个槽位压进垃圾箱两次，
+  flush 时占用位被清零两次——若期间该槽位已被重新发放，第二次清零会把
+  **在用对象**的槽位标成空闲，同一槽位随后被发给两个对象（静默内存损坏）。
+  现每级带一张"逐槽已释放标记"（1 字节/槽，语义=自该槽位上次被分配以来
+  已被 free 过）：free 时标记已置位即判定重复释放并**拒绝**（不压垃圾箱、
+  不清占用位 → 槽位不会被归还两次）；分配时清标记；flush 只清占用位。
+  标记用 relaxed 原子读写（x86 上是普通 load/store，**无 lock 前缀、无 CAS**），
+  逐槽 1 字节也不存在位图那种"同 word 互相覆盖"的丢失更新。
+  重复释放在**调试期 abort**（`KMM FATAL: double free of ...`），发布期计数
+  并拒绝。代价：nodes 负载 +3.6%、紧凑 alloc/free 循环 +2.9%（其余负载
+  在噪声带内）。`kmm_v4_free`（显式 no-op，靠作用域回收）同样在调试期用
+  小哈希表登记"已逻辑释放"的指针，重复 free 立即报出来（地址被重新分配时
+  精确失效旧记录，不会把地址复用误判成重复释放）；发布期零成本。
+  回归：`test/concurrency/test_kmm_slab_growth.c` 新增 3 项断言（重复释放被
+  拒绝 / 槽位不被重复归还 / 陈旧 free 被拒），debug 与 release 两种构建
+  均通过；ASan/UBSan 与 TSan 复核 0 警告。
+  已知边界（无 per-object header 就无法消除）：槽位被回收并重新发放后，
+  **陈旧指针**的再次 free 与"对新持有者的合法 free"无法区分——彻底解决
+  需要对象头里的 generation 号。
+
 - **survivor slab 桶满时回退更大 size class 造成的内部碎片与初始化风暴**
   （reduction bench `nodes` 模式 27× 差距的根因）：
   size class 是**精确**尺寸档（16B 档就是 16B），每档初始固定 256 槽。

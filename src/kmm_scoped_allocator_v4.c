@@ -349,6 +349,47 @@ int kmm_v4_survivor_bucket_ensure(int idx) {
 
 static KMM_ATOMIC_TYPE g_slab_grow_lock = 0;
 
+#if KMM_V4_DEBUG_MODE
+// ---- kmm_v4_free（no-op）的重复释放检测：调试期哈希表 ----
+//
+// 直接映射哈希表（1024 槽）：槽位冲突只会"漏检"，不会"误报"——
+// 只有槽里记的指针与传入指针完全相同才判为重复释放。
+// 地址被重新分配时（kmm_v4_alloc_auto 登记）旧记录失效，因此
+// "先 free、后复用地址、再 free"不会被误判。
+#define KMM_V4_FREED_REG_CAP 1024   // 2 的幂
+static void* g_kmm_v4_freed_reg[KMM_V4_FREED_REG_CAP];
+
+static inline size_t kmm_v4_freed_hash(void* p) {
+    uintptr_t v = (uintptr_t)p;
+    v ^= v >> 33; v *= (uintptr_t)0xff51afd7ed558ccdULL; v ^= v >> 33;
+    return (size_t)(v & (KMM_V4_FREED_REG_CAP - 1));
+}
+
+bool kmm_v4_free_registry_check(void* ptr) {
+    size_t h = kmm_v4_freed_hash(ptr);
+    void** slot = &g_kmm_v4_freed_reg[h];
+    if (*slot == ptr) return true;   // 已登记过 → 重复释放
+    *slot = ptr;                     // 登记（冲突时覆盖最旧的）
+    return false;
+}
+
+void kmm_v4_free_registry_note_alloc(void* ptr) {
+    size_t h = kmm_v4_freed_hash(ptr);
+    if (g_kmm_v4_freed_reg[h] == ptr) g_kmm_v4_freed_reg[h] = NULL;  // 地址复用
+}
+#endif
+
+// 重复释放计数（发布期计数并拒绝，调试期 fail-fast）
+KMM_ATOMIC_TYPE g_kmm_v4_double_free_count = 0;
+// 重复释放的处置策略：调试期默认 abort（fail-fast），发布期只计数并拒绝。
+// 测试可临时置 0 以断言"重复释放被拒绝"这条语义本身。
+int kmm_v4_double_free_abort =
+#if KMM_V4_DEBUG_MODE
+    1;
+#else
+    0;
+#endif
+
 static void kmm_v4_slab_grow_lock(void) {
     while (KMM_V4_UNLIKELY(__atomic_exchange_n(&g_slab_grow_lock, 1, __ATOMIC_ACQUIRE) != 0)) {
         while (__atomic_load_n(&g_slab_grow_lock, __ATOMIC_RELAXED) != 0) { }
@@ -387,9 +428,18 @@ int kmm_v4_survivor_bucket_grow(int idx) {
         kmm_v4_slab_grow_unlock();
         return -1;
     }
+    // 逐槽"已释放"标记（重复释放检测用）：1 字节/槽
+    uint8_t* fm = (uint8_t*)calloc(slots, sizeof(uint8_t));
+    if (KMM_V4_UNLIKELY(fm == NULL)) {
+        free(bm);
+        free(mem);
+        kmm_v4_slab_grow_unlock();
+        return -1;
+    }
     kmm_slab_level_t* lv = kmm_v4_slab_level(b, lc);
     lv->slots = mem;
     lv->bitmap = bm;
+    lv->fmark = fm;
     lv->slots_count = slots;
     lv->free_hint = 0;
     b->total_slots += slots;
@@ -795,6 +845,8 @@ void kmm_v4_survivor_flush(void) {
 #else
             lv->bitmap[word] &= ~bit;
 #endif
+            // 标记不在此清：标记语义是"自上次分配以来被释放过"，
+            // 由下一次分配（alloc 路径）清零。
         }
         return;
     }
@@ -863,6 +915,7 @@ void kmm_v4_survivor_flush(void) {
 #else
             lv->bitmap[word] &= ~bit;
 #endif
+            /* 标记由分配路径清零（见 kmm_v4_slab_alloc_from_level） */
         }
         return;
     }
@@ -1450,8 +1503,17 @@ void* kmm_v4_malloc(size_t size) {
 }
 
 // 修复 #6：free 为 no-op，bump allocator 靠 scope 回收
+// 调试期（P3）：no-op free 无法自己发现"同一指针被 free 两次"——
+// 第一次什么都没做，第二次也什么都没做，直到作用域回卷把还在用的内存
+// 一起回收（静默腐化）。这里用一张哈希表记录"已逻辑释放"的指针，
+// 重复 free 立即报出来（abort）。
 __attribute__((used))
 void kmm_v4_free(void* ptr) {
+#if KMM_V4_DEBUG_MODE
+    if (ptr != NULL && kmm_v4_free_registry_check(ptr)) {
+        kmm_v4_double_free_report(ptr);
+    }
+#endif
     (void)ptr;
 }
 #endif
@@ -1653,6 +1715,10 @@ void kmm_v4_destroy_pool(void) {
                 free(lv->bitmap);
                 lv->bitmap = NULL;
             }
+            if (L > 0 && lv->fmark) {
+                free(lv->fmark);
+                lv->fmark = NULL;
+            }
             lv->free_hint = 0;
             lv->slots_count = 0;
         }
@@ -1709,6 +1775,9 @@ void kmm_v4_reset_full(void) {
             if (lv->bitmap && lv->slots) {
                 size_t words = (lv->slots_count + 63) / 64;
                 memset(lv->bitmap, 0, words * sizeof(uint64_t));
+            }
+            if (lv->fmark && lv->slots) {
+                memset(lv->fmark, 0, lv->slots_count * sizeof(uint8_t));
             }
         #if KMM_THREAD_SAFETY_LEVEL >= 1
             __atomic_store_n(&lv->free_hint, 0, __ATOMIC_RELAXED);

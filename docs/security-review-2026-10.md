@@ -99,8 +99,8 @@ sema 自己推一遍类型（`inferExpressionType`），推完就丢，只把 `a
 
 | 位置 | 问题 |
 |---|---|
-| `src/kmm_scoped_allocator_v4.c:1288-1292` | `kmm_v4_free` 是显式 no-op |
-| `.h:1483-1491` | slab 路径的 `kmm_v4_survivor_free` 只按地址算槽位、不查占用位图，重复释放会把在用的槽再压进垃圾表，flush 时把位图清零并双减计数 → **同一槽发两次** |
+| ~~`src/kmm_scoped_allocator_v4.c:1288-1292`~~ | ~~`kmm_v4_free` 是显式 no-op~~ **已修（调试期）**：no-op free 无法自己发现重复释放，改用哈希表登记"已逻辑释放"的指针（地址被重新分配时精确失效），重复 free 在调试期直接 abort，发布期零成本 |
+| ~~`.h:1483-1491`~~ | ~~slab 路径的 `kmm_v4_survivor_free` 只按地址算槽位、不查占用位图，重复释放会把在用的槽再压进垃圾表，flush 时把位图清零并双减计数 → **同一槽发两次**~~ **已修**：每级加"逐槽已释放标记"（1 字节/槽，relaxed 原子读写，无 CAS 开销），free 时标记已置位即判定重复释放并**拒绝**（不压垃圾箱、不清位图 → 槽位不会被归还两次 → 不会被发给两个对象）；调试期 abort、发布期计数 |
 | — | `>1MB` 的 paged 才有双 magic + alive CAS 校验；V4 无 canary/毒化（带 canary 的 V3 被 `toolkit_build.py:135` 排除在构建外） |
 | — | 作用域栈溢出/欠载会 `abort()`；池耗尽返回 `NULL` 而生成码不检查 → SIGSEGV |
 | `.c:1310-1322` | `kmm_v4_realloc` 对池内指针按"到池尾"复制，**越界读邻居** |
@@ -326,5 +326,5 @@ worktree 把修复前（`8bbff76`）/后（`ee9c5e2`）两个编译器在同一�
 | **P2** | 建立集中 `types.Env`（sema/codegen/sor 共用） | 根治"两套类型世界" |
 | **P2** | develop 分支 20 个提交评估合并 | 可能有未吸收的 KMM 修复 |
 | **P2** | CI 加 TSan/ASan（§3.7） | F11/F13 再现工具 |
-| **P3** | `kmm_v4_free` no-op 改 abort-on-double-free | 调试友好 |
+| ~~**P3**~~ | ~~`kmm_v4_free` no-op 改 abort-on-double-free~~ **已修**：调试期哈希表登记 + abort-on-double-free（发布期零成本） | 调试友好 |
 | **P3** | std.panic longjmp 还原 KMM 栈（§2.6） | 边缘但严重 |
