@@ -4,7 +4,7 @@
  * 与 Kaula 边逐位同事务、同内核、同轮次；不使用线程/任务，单线程归约。
  *
  * 用法：reduction_bench_c <mode> <N> <rounds> <steps> [chunk]
- *   mode: 0 compute / 1 memory / 2 mixed / 3 alloc
+ *   mode: 0 compute / 1 memory / 2 mixed / 3 alloc / 4 churn
  *
  * 输出（与 Kaula 边同键）：
  *   REF checksum=<i64>
@@ -89,11 +89,29 @@ static int64_t kernel_alloc(int64_t n, int64_t chunk) {
     return acc;
 }
 
+/* ---------- 动态负载（mode 4） ---------- */
+
+static int64_t kernel_churn(int64_t n) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t sz = (2 + i % 7) * 1024;
+        int64_t* p = (int64_t*)malloc((size_t)sz);
+        if (p == NULL) { fprintf(stdout, "BENCH_ERROR malloc failed\n"); exit(2); }
+        int64_t words = sz / 8;
+        p[0] = mix64(i);
+        p[words - 1] = mix64(i + 1);
+        acc = (acc + p[0] + p[words - 1]) % P;
+        free(p);
+    }
+    return acc;
+}
+
 static int64_t run_kernel(int mode, const int64_t* arr, int64_t n, int64_t steps, int64_t chunk) {
     switch (mode) {
         case 0: return kernel_compute(n, steps);
         case 1: return kernel_memory(arr, n);
         case 2: return kernel_mixed(arr, n, steps);
+        case 4: return kernel_churn(n);
         default: return kernel_alloc(n, chunk);
     }
 }
@@ -115,7 +133,7 @@ int main(int argc, char** argv) {
     int64_t steps = strtoll(argv[4], NULL, 10);
     int64_t chunk = (argc > 5) ? strtoll(argv[5], NULL, 10) : DEFAULT_CHUNK;
 
-    if (mode < 0 || mode > 3 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0) {
+    if (mode < 0 || mode > 4 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0) {
         fprintf(stdout, "BENCH_ERROR bad args\n");
         return 2;
     }

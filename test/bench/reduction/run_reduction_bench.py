@@ -35,13 +35,14 @@ BUILD = REPO / "build" / "reduction_bench"
 KAULAC = REPO / "build" / "bin" / ("kaulac.exe" if sys.platform.startswith("win") else "kaulac")
 EXE = ".exe" if sys.platform.startswith("win") else ""
 
-MODE_NAMES = {0: "compute", 1: "memory", 2: "mixed", 3: "alloc"}
+MODE_NAMES = {0: "compute", 1: "memory", 2: "mixed", 3: "alloc", 4: "churn"}
 
 DEFAULT_MATRIX = [
     {"mode": 0, "n": 2_000_000, "steps": 8},
     {"mode": 1, "n": 8_000_000},
     {"mode": 2, "n": 4_000_000, "steps": 8},
     {"mode": 3, "n": 2_000_000, "chunk": 8192},
+    {"mode": 4, "n": 100_000},
 ]
 
 SMOKE_MATRIX = [
@@ -49,6 +50,7 @@ SMOKE_MATRIX = [
     {"mode": 1, "n": 400_000},
     {"mode": 2, "n": 200_000, "steps": 4},
     {"mode": 3, "n": 131_072, "chunk": 1024},
+    {"mode": 4, "n": 10_000},
 ]
 
 KV_RE = re.compile(r"(\w+)=\s*(-?\d+)")
@@ -173,7 +175,7 @@ def summarize(rec: dict) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--modes", default="compute,memory,mixed,alloc")
+    ap.add_argument("--modes", default="compute,memory,mixed,alloc,churn")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--passes", type=int, default=2)
     ap.add_argument("--timeout", type=float, default=300.0)

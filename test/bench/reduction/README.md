@@ -79,6 +79,7 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 8,000,000 | 32.17 | 31.33 | 0.974 | 248.67 | 255.36 | 1.99 | 2.04 | 4.2 / 4.0 |
 | mixed | 4,000,000 | 104.71 | 102.11 | 0.975 | 38.20 | 39.17 | 0.31 | 0.31 | 3.8 / 3.1 |
 | alloc | 2,000,000 | 358.45 | 10.56 | 0.029 | 5.58 | 189.33 | — | — | 1.8 / 8.4 |
+| churn | 100,000 | 125.94 | 2.10 | 0.017 | 0.79 | 47.52 | — | — | 4.5 / 0.5 |
 
 ### release 口径（Kaula `--release`，C 同步 -O3）
 
@@ -88,6 +89,7 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 8,000,000 | 30.01 | 31.82 | 1.060 | 266.61 | 251.41 | 2.13 | 2.01 | 8.4 / 2.8 |
 | mixed | 4,000,000 | 102.22 | 103.27 | 1.010 | 39.13 | 38.73 | 0.31 | 0.31 | 4.2 / 5.0 |
 | alloc | 2,000,000 | 10.72 | 10.56 | 0.986 | 186.61 | 189.34 | — | — | 0.4 / 0.9 |
+| churn | 100,000 | 3.60 | 2.16 | 0.600 | 27.80 | 46.30 | — | — | 21.3 / 11.6 |
 
 （`RESULTS.md` = debug，`RESULTS_release.md` = release。不同机器绝对值会变，比例关系可复现。）
 
@@ -99,6 +101,7 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 32.17 | 30.01 | 1.07× | 访问经 `void*` 形参，本来就不发射护栏 |
 | mixed | 104.71 | 102.22 | 1.02× | 内存带宽主导 |
 | alloc | 358.45 | 10.72 | 33.4× | 每次 `buf[k]` 的 UAF 存活探针（扫 50 个 slab 桶）被去掉 |
+| churn | 125.94 | 3.60 | 35.0× | 变尺寸分配抖动；release 仍比 C 慢 1.67×（页式分配路径） |
 
 ## 结论与已知发现
 
@@ -106,6 +109,9 @@ python test/bench/reduction/run_reduction_bench.py --strict
   Kaula 的归约代码生成没有额外税。
 - **debug 口径**：compute 的 2.33× 差距来自逐运算溢出检查；memory/mixed 因
   数组经 `void*` 形参访问、本就不发射指针护栏，差距可以忽略。
+- **动态分配（churn，2–8KB 变尺寸）**：debug 125.94 ms、release 3.60 ms，
+  C 为 2.10/2.16 ms。debug 的 35× 同样主要是护栏；release 剩 1.67×，
+  来自页式分配路径（header + 活跃链表自旋锁 + Treiber 池）对 glibc tcache 的差距。
 - **alloc 的 33× 是 debug 护栏，不是分配器**：拆分实测中，64KB 的
   `global_alloc/global_free` 本身只占 0.3 ms/轮；剩下约 350 ms/轮来自每次
   `buf[k]` 触发的 UAF 存活探针（`kmm_v4_survivor_debug_is_live` 扫 50 个
@@ -126,6 +132,18 @@ python test/bench/reduction/run_reduction_bench.py --strict
 
 - `compiler/internal/codegen/pointer_borrow_free_test.go`（代码生成单测）
 - `test/pointer_borrow_alias.kl`（1.2MB 数组连续归约两次，运行时回归）
+
+## 已知问题：`nodes`（逐节点链表）暂未纳入
+
+曾尝试 `逐节点 global_alloc → 链式 next → 逐节点 free` 的动态对象模式，
+在 n=1000 即挂死。最小复现与生成 C 片段见 [`NODES_KNOWN_ISSUE.md`](NODES_KNOWN_ISSUE.md)，
+根因是所有权回收把“链表节点指针”当成自有子树：
+
+- 建链 `head = nd` 前发射 `kmm_v4_survivor_free(head)`，释放了上一节点；
+- 释放循环里对 `nx = cur->next` 发射 `__kaula_deepfree_DNode(nx)`，
+  每轮递归释放剩余整条链。
+
+在修复前不把该模式放进基准矩阵，避免用错误结果污染结论。
 
 ## 文件
 

@@ -44,6 +44,11 @@
   - 端到端：`scripts/arcade_smoke.py` 在伪终端里真实跑「安装游戏 → 5s 编译 →
     喂按键 → 自动存档 → 日志回放」，CI Linux job 执行；修复了 `--arcade-game`
     自动开始路径未进入 raw 模式导致按键读不到的问题（失败路径同步恢复终端）。
+- **reduction 基准新增动态分配模式（churn）**：2–8KB 变尺寸 alloc/free 抖动。
+  release 3.60 ms vs C 2.16 ms（1.67×，页式分配路径差距）；debug 125.94 ms，
+  主要仍是护栏开销。逐节点链表 `nodes` 模式暴露所有权回收缺陷（建链释放旧头、
+  循环内深释放整条剩余链），最小复现与生成 C 记录于
+  `test/bench/reduction/NODES_KNOWN_ISSUE.md`，修复前不纳入矩阵。
 - **reduction 归约混合负载基准（单线程，Kaula vs C）**：`test/bench/reduction/`
   四个模式（compute / memory / mixed / alloc）同事务、同 N、同轮次，C 侧
   `gcc -O2`，Kaula 保留默认检查；输出中位/CV、跨语言 checksum 与两趟 A/A 偏差，

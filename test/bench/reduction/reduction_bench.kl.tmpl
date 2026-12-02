@@ -2,11 +2,12 @@
 //
 // 由 run_reduction_bench.py 渲染 @@...@@ 占位符后编译。
 //
-// 四个模式在**同一个线程、同一个循环**里完成归约，不使用 spawn/线程：
+// 五个模式在**同一个线程**里完成归约/动态负载，不使用 spawn/线程：
 //   mode 0 compute : 逐元素现算 LCG（计算密集），累加归约
 //   mode 1 memory  : 顺序扫描预建数组（内存/带宽密集），累加归约
 //   mode 2 mixed   : 每元素先读数组，再做 STEPS 轮 LCG（计算+内存混合）
 //   mode 3 alloc   : 按 chunk 反复 alloc → 填充 → 归约 → free（分配+内存）
+//   mode 4 churn   : 2KB..8KB 变尺寸 alloc/free 抖动（动态分配）
 //
 // 计时只覆盖一次完整归约内核；数组构建与串行参考值都在区外。
 // 输出（run_reduction_bench.py 解析）：
@@ -83,6 +84,23 @@ fn kernel_alloc(n: i64, chunk: i64) -> i64 {
     return acc
 }
 
+// ---------- 动态负载（mode 4） ----------
+
+// 变尺寸分配抖动：2KB..8KB 循环 alloc → 首尾写读 → free
+fn kernel_churn(n: i64) -> i64 {
+    i64 acc = 0
+    for i in range(0, n) {
+        i64 sz = (2 + i % 7) * 1024
+        i64* p = as<i64*>(std.memory.kmm_v4_global_alloc(sz))
+        i64 words = sz / 8
+        p[0] = mix64(i)
+        p[words - 1] = mix64(i + 1)
+        acc = (acc + p[0] + p[words - 1]) % 1000000007
+        std.memory.kmm_v4_global_free(p)
+    }
+    return acc
+}
+
 fn run_kernel(mode: i64, data: void*, n: i64, steps: i64, chunk: i64) -> i64 {
     if mode == 0 {
         return kernel_compute(n, steps)
@@ -92,6 +110,9 @@ fn run_kernel(mode: i64, data: void*, n: i64, steps: i64, chunk: i64) -> i64 {
     }
     if mode == 2 {
         return kernel_mixed(data, n, steps)
+    }
+    if mode == 4 {
+        return kernel_churn(n)
     }
     return kernel_alloc(n, chunk)
 }
@@ -103,7 +124,7 @@ fn main() -> i32 {
     i64 steps = @@STEPS@@
     i64 chunk = @@CHUNK@@
 
-    if mode < 0 || mode > 3 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0 {
+    if mode < 0 || mode > 4 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0 {
         std.io.println("BENCH_ERROR bad args mode=", mode, " n=", n, " rounds=", rounds)
         return 2
     }
