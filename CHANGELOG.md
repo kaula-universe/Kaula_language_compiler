@@ -47,8 +47,10 @@
 - **reduction 归约混合负载基准（单线程，Kaula vs C）**：`test/bench/reduction/`
   四个模式（compute / memory / mixed / alloc）同事务、同 N、同轮次，C 侧
   `gcc -O2`，Kaula 保留默认检查；输出中位/CV、跨语言 checksum 与两趟 A/A 偏差，
-  checksum 不一致直接失败。首次完整运行：compute 1.00×、memory 0.98×、
-  mixed 0.99×、alloc 0.03×（分配路径页式开销，登记为后续优化项）。
+  checksum 不一致直接失败。支持 `--release` 口径（C 同步 -O3）与
+  `-DBENCH_STEPS` 编译期对齐。实测：release 四模式 0.986–1.060（与 C 持平）；
+  debug 下 alloc 0.03×，拆分确认 97.7% 耗时来自每次 `buf[k]` 的 UAF 存活探针
+  （扫 50 个 slab 桶），分配器本身仅 0.3 ms/轮，登记为后续优化项。
 - **reduction 归约混合负载压测**：新增 `test/concurrency/test_reduction_load.kl`，
   8 任务并发窗口内混跑纯计算局部归约、`time_sleep` 挂起后归约、逐元素原子合并
   （高竞争归约路径）与空分片边界；判据为 await 返回值逐位等于分片串行参考和、

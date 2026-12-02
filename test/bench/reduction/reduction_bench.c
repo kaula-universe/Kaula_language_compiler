@@ -20,6 +20,13 @@
 #define P 1000000007LL
 #define DEFAULT_CHUNK 8192
 
+/* 与 Kaula 边的字面量口径对齐：Kaula 模板里 STEPS 是编译期常量，
+   内层 mix 循环会被展开；C 若从 argv 读运行期值，循环不展开，compute
+   模式会凭空慢一倍。构建时用 -DBENCH_STEPS=<n> 固定，0 表示仍走运行期。 */
+#ifndef BENCH_STEPS
+#define BENCH_STEPS 0
+#endif
+
 static int64_t mix64(int64_t x) {
     int64_t y = x % 1048576;
     y = (y * 1103515245 + 12345) % 2147483647;
@@ -28,7 +35,8 @@ static int64_t mix64(int64_t x) {
 
 static int64_t mix_steps(int64_t seed, int64_t steps) {
     int64_t x = seed;
-    for (int64_t s = 0; s < steps; s++) {
+    const int64_t n = (BENCH_STEPS > 0) ? (int64_t)BENCH_STEPS : steps;
+    for (int64_t s = 0; s < n; s++) {
         x = (x % 1048576 * 1103515245 + 12345) % 2147483647;
     }
     return x % 4096;

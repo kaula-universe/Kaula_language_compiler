@@ -82,7 +82,7 @@ def render(mode: int, cfg: dict, rounds: int) -> str:
     return tmpl
 
 
-def build_kaula(mode: int, cfg: dict, rounds: int, cc: str) -> Path:
+def build_kaula(mode: int, cfg: dict, rounds: int, cc: str, release: bool = False) -> Path:
     if not KAULAC.is_file():
         raise SystemExit(f"找不到 {KAULAC}，先构建编译器（python toolkit_build.py --target compiler）")
     src = BUILD / f"gen_m{mode}.kl"
@@ -91,8 +91,12 @@ def build_kaula(mode: int, cfg: dict, rounds: int, cc: str) -> Path:
     outdir.mkdir(parents=True, exist_ok=True)
     exe = outdir / f"gen_m{mode}{EXE}"
     exe.unlink(missing_ok=True)
+    cmd = [str(KAULAC)]
+    if release:
+        cmd.append("--release")
+    cmd += ["-cc", cc, "-output-dir", str(outdir), str(src)]
     r = subprocess.run(
-        [str(KAULAC), "-cc", cc, "-output-dir", str(outdir), str(src)],
+        cmd,
         capture_output=True, encoding="utf-8", errors="replace", cwd=str(REPO),
     )
     if r.returncode != 0 or not exe.is_file():
@@ -100,10 +104,14 @@ def build_kaula(mode: int, cfg: dict, rounds: int, cc: str) -> Path:
     return exe
 
 
-def build_c(cc: str) -> Path:
-    exe = BUILD / f"reduction_bench_c{EXE}"
+def build_c(cc: str, release: bool = False, steps: int = 0) -> Path:
+    exe = BUILD / f"reduction_bench_c_s{steps}{EXE}"
     exe.unlink(missing_ok=True)
-    cmd = [cc, "-O2", "-std=c11", "-o", str(exe), str(HERE / "reduction_bench.c")]
+    opt = "-O3" if release else "-O2"
+    cmd = [cc, opt, "-std=c11"]
+    if steps > 0:
+        cmd.append(f"-DBENCH_STEPS={steps}")
+    cmd += ["-o", str(exe), str(HERE / "reduction_bench.c")]
     r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode != 0 or not exe.is_file():
         raise SystemExit(f"C 基准编译失败\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
@@ -171,8 +179,15 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=300.0)
     ap.add_argument("--json", default=str(HERE / "results.json"))
     ap.add_argument("--md", default=str(HERE / "RESULTS.md"))
+    ap.add_argument("--release", action="store_true", help="Kaula 用 --release（O3/无运行期护栏），C 同步 O3")
     ap.add_argument("--strict", action="store_true")
     args = ap.parse_args()
+    if args.release:
+        # 不覆盖 debug 口径的结果文件
+        if args.json == str(HERE / "results.json"):
+            args.json = str(HERE / "results_release.json")
+        if args.md == str(HERE / "RESULTS.md"):
+            args.md = str(HERE / "RESULTS_release.md")
 
     matrix = SMOKE_MATRIX if args.smoke else DEFAULT_MATRIX
     want = {m.strip() for m in args.modes.split(",") if m.strip()}
@@ -184,11 +199,15 @@ def main() -> int:
     passes = 1 if args.smoke else args.passes
     cc = find_cc()
     BUILD.mkdir(parents=True, exist_ok=True)
-    log(f"编译器={cc} 轮数={rounds} 趟数={passes}（单线程）")
+    log(f"编译器={cc} 轮数={rounds} 趟数={passes}（单线程，Kaula={'release' if args.release else 'debug'}）")
 
-    exes = {"c": build_c(cc)}
+    exes = {}
     for cfg in matrix:
-        exes[f"kaula:{cfg['mode']}"] = build_kaula(cfg["mode"], cfg, rounds, cc)
+        st = int(cfg.get("steps", 0))
+        if st not in exes:
+            exes[st] = build_c(cc, args.release, st)
+    for cfg in matrix:
+        exes[f"kaula:{cfg['mode']}"] = build_kaula(cfg["mode"], cfg, rounds, cc, args.release)
     log("构建完成")
 
     records = []
@@ -197,7 +216,7 @@ def main() -> int:
         for cfg in matrix:
             mode = cfg["mode"]
             for lang in order:
-                exe = exes["c"] if lang == "c" else exes[f"kaula:{mode}"]
+                exe = exes[int(cfg.get("steps", 0))] if lang == "c" else exes[f"kaula:{mode}"]
                 rec = run_one(exe, lang, mode, cfg, rounds, args.timeout)
                 rec["pass"] = p
                 records.append(rec)
@@ -236,7 +255,12 @@ def main() -> int:
         for lang in ("kaula", "c"):
             vals = entry["lang"][lang]["pass_median_ms"]
             if len(vals) > 1:
-                delta = abs(vals[0] - vals[1]) / max(1e-9, min(vals)) * 100.0
+                delta = 0.0
+                for ai in range(len(vals)):
+                    for bi in range(ai + 1, len(vals)):
+                        d = abs(vals[ai] - vals[bi]) / max(1e-9, min(vals[ai], vals[bi])) * 100.0
+                        if d > delta:
+                            delta = d
                 entry["lang"][lang]["pass_delta_pct"] = delta
                 if delta > 10.0:
                     failures.append(f"{MODE_NAMES[mode]}/{lang}: 两趟偏差 {delta:.1f}% > 10%")
@@ -244,7 +268,10 @@ def main() -> int:
 
     payload = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "rounds": rounds, "passes": passes, "matrix": matrix, "summary": summary,
+        "rounds": rounds, "passes": passes,
+        "kaula_mode": "release" if args.release else "debug",
+        "c_opt": "-O3" if args.release else "-O2",
+        "matrix": matrix, "summary": summary,
     }
     Path(args.json).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -253,6 +280,7 @@ def main() -> int:
         "",
         f"- 生成时间：{payload['generated_at']}",
         f"- 每档轮数：{rounds}；交错趟数：{passes}；均为单线程归约",
+        f"- Kaula 口径：{'--release（O3，无运行期护栏）' if args.release else 'debug（默认检查）'}；C：{'-O3' if args.release else '-O2'}",
         "- 判据：跨语言 checksum 逐位一致；同一二进制两趟中位偏差 ≤ 10%",
         "",
         "| 模式 | N | Kaula 中位 ms | C 中位 ms | C/Kaula | Kaula Mwork/s | C Mwork/s | Kaula GB/s | C GB/s | CV(K/C) % |",
