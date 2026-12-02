@@ -377,6 +377,10 @@ type CodeGenerator struct {
 	// as<T>() 强转/别名，所有权属于调用方，作用域出口与 return 都不得回收。
 	borrowedPointerVars map[string]bool
 
+	// survivorOriginVars: 由 kmm_v4_global_alloc 直接分配的指针（已在幸存段）。
+	// 这类指针跨作用域赋值无需再 promote 一份副本。
+	survivorOriginVars map[string]bool
+
 	// promoteHolders: **持有** promote 出来的幸存副本的变量名集合（赋值/提取的目标）。
 	// 与 assignEscapedVars（标记**源**变量、用于抑制源自身的 free）互补：
 	// 这里标记的是目标变量，用于 return 判定——若返回值正是某个幸存副本的持有者，
@@ -1553,6 +1557,11 @@ func (cg *CodeGenerator) RecordVarOriginFromAST(name string, expr ast.Expression
 	if fnName == "" {
 		return
 	}
+	// 幸存段直接分配：无需跨作用域 promote 副本（origin 仍按原语义，
+	// 不并入 kmmAllocFuncs，避免影响用户显式 free 的回收判定）。
+	if fnName == "kmm_v4_global_alloc" || fnName == "kmm_v4_alloc_global" {
+		cg.MarkSurvivorOrigin(name)
+	}
 	// 类实例构造（`Elem e = Elem()`）：本作用域新建的堆对象，所有权在当前
 	// 作用域，登记为 owned obj——实参交给可能持有它的被调方前需要 promote。
 	if cg.IsClassType(fnName) {
@@ -1629,6 +1638,7 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	delete(cg.ownedObjVars, name)
 	delete(cg.borrowedStringVars, name)
 	delete(cg.borrowedPointerVars, name)
+	delete(cg.survivorOriginVars, name)
 	// 有界指针：同名变量重新声明 = 新实例，容量登记随实例复位
 	// （声明路径随后重新登记；赋值路径按实际分配更新）
 	delete(cg.pointerExtentExprs, name)
@@ -1681,6 +1691,18 @@ func (cg *CodeGenerator) MarkBorrowedPointer(name string) {
 // IsBorrowedPointer 查询变量是否为借用指针。
 func (cg *CodeGenerator) IsBorrowedPointer(name string) bool {
 	return cg.borrowedPointerVars[name]
+}
+
+// MarkSurvivorOrigin 登记变量直接来自幸存段分配（kmm_v4_global_alloc）。
+func (cg *CodeGenerator) MarkSurvivorOrigin(name string) {
+	if name != "" {
+		cg.survivorOriginVars[name] = true
+	}
+}
+
+// IsSurvivorOrigin 查询变量是否已直接分配在幸存段。
+func (cg *CodeGenerator) IsSurvivorOrigin(name string) bool {
+	return cg.survivorOriginVars[name]
 }
 
 // IsOwnedObj 查询变量是否是本作用域新建的类实例
@@ -2028,6 +2050,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		assignEscapedVars:        make(map[string]bool),
 		borrowedStringVars:       make(map[string]bool),
 		borrowedPointerVars:      make(map[string]bool),
+		survivorOriginVars:       make(map[string]bool),
 		promoteHolders:           make(map[string]bool),
 		paramNames:               make(map[string]bool),
 		safeLocalContainers:      make(map[string]bool),

@@ -2,12 +2,13 @@
 //
 // 由 run_reduction_bench.py 渲染 @@...@@ 占位符后编译。
 //
-// 五个模式在**同一个线程**里完成归约/动态负载，不使用 spawn/线程：
+// 六个模式在**同一个线程**里完成归约/动态负载，不使用 spawn/线程：
 //   mode 0 compute : 逐元素现算 LCG（计算密集），累加归约
 //   mode 1 memory  : 顺序扫描预建数组（内存/带宽密集），累加归约
 //   mode 2 mixed   : 每元素先读数组，再做 STEPS 轮 LCG（计算+内存混合）
 //   mode 3 alloc   : 按 chunk 反复 alloc → 填充 → 归约 → free（分配+内存）
 //   mode 4 churn   : 2KB..8KB 变尺寸 alloc/free 抖动（动态分配）
+//   mode 5 nodes   : 逐节点分配 → 链式遍历 → 逐节点释放（动态对象）
 //
 // 计时只覆盖一次完整归约内核；数组构建与串行参考值都在区外。
 // 输出（run_reduction_bench.py 解析）：
@@ -84,6 +85,37 @@ fn kernel_alloc(n: i64, chunk: i64) -> i64 {
     return acc
 }
 
+// ---------- 动态负载（mode 4 churn / mode 5 nodes） ----------
+
+// 逐节点分配 + 链式遍历 + 逐节点释放：分配器 + 指针追逐
+struct DNode {
+    value: i64
+    next: DNode*
+}
+
+fn kernel_nodes(n: i64) -> i64 {
+    DNode* head = null
+    for i in range(0, n) {
+        DNode* nd = as<DNode*>(std.memory.kmm_v4_global_alloc(16))
+        nd.value = mix64(i) % 1024
+        nd.next = head
+        head = nd
+    }
+    i64 acc = 0
+    DNode* cur = head
+    while cur != null {
+        acc = (acc + cur.value) % 1000000007
+        cur = cur.next
+    }
+    cur = head
+    while cur != null {
+        DNode* nx = cur.next
+        std.memory.kmm_v4_global_free(cur)
+        cur = nx
+    }
+    return acc
+}
+
 // ---------- 动态负载（mode 4） ----------
 
 // 变尺寸分配抖动：2KB..8KB 循环 alloc → 首尾写读 → free
@@ -114,6 +146,9 @@ fn run_kernel(mode: i64, data: void*, n: i64, steps: i64, chunk: i64) -> i64 {
     if mode == 4 {
         return kernel_churn(n)
     }
+    if mode == 5 {
+        return kernel_nodes(n)
+    }
     return kernel_alloc(n, chunk)
 }
 
@@ -124,7 +159,7 @@ fn main() -> i32 {
     i64 steps = @@STEPS@@
     i64 chunk = @@CHUNK@@
 
-    if mode < 0 || mode > 4 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0 {
+    if mode < 0 || mode > 5 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0 {
         std.io.println("BENCH_ERROR bad args mode=", mode, " n=", n, " rounds=", rounds)
         return 2
     }

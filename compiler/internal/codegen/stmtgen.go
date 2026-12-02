@@ -4516,6 +4516,12 @@ func (sg *StatementGenerator) canReleasePreviousSurvivorCopy(dstName, holder str
 	if sg.codegen.IsAssignEscaped(holder) || sg.codegen.IsPromoted(holder) {
 		return false
 	}
+	// 链上对象：holder 已被写穿进另一个对象的字段（如 `nd.next = head`），
+	// 旧值仍被链引用，释放会让字段悬垂。ChainLinked 已在 early-free/return
+	// 路径豁免，这里必须同样豁免，否则循环推进链头时直接截断链。
+	if sg.codegen.IsChainLinked(holder) {
+		return false
+	}
 	holderDepth, recorded := sg.codegen.declScopeDepth[holder]
 	if !recorded {
 		return false
@@ -5503,6 +5509,11 @@ func (sg *StatementGenerator) emitPromoteForType(targetCVar, sizeExpr, commentTa
 		}
 		// 注：yield 路径下 targetCVar = yield 目标，而 extern 标记是沿别名传播的
 		// （escape.go checkExternSink 已把 extern fn 继承给目标），所以仅查 targetCVar 即可。
+	}
+	// 已在幸存段的对象无需再 promote：副本只增加一次分配 + memcpy，
+	// 链表推进（head = nd）里每轮一次，直接拖慢一个数量级。
+	if sg.codegen.IsSurvivorOrigin(promotedSrc) {
+		return fmt.Sprintf("/* SOR: skip promote for %s (already survivor-owned) */\n", promotedSrc)
 	}
 	if sg.isStringTyped(targetCVar) {
 		// 任务①：String 特判走 string_clone_global

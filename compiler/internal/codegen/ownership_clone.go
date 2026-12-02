@@ -299,6 +299,20 @@ func (sg *StatementGenerator) recordPointerBorrowFromAST(name string, expr ast.E
 		}
 		break
 	}
+	// 聚合字段读取（`DNode* n = cur->next`）：字段归宿主所有，
+	// 局部变量只是借用视图，作用域出口不得深释放整棵子树。
+	switch e := expr.(type) {
+	case *ast.MemberAccessExpression:
+		if obj, ok := e.Object.(*ast.Identifier); ok && sg.isPointerTyped(obj.Name) {
+			sg.codegen.MarkBorrowedPointer(name)
+		}
+		return
+	case *ast.MemberExpression:
+		if obj, ok := e.Object.(*ast.Identifier); ok && sg.isPointerTyped(obj.Name) {
+			sg.codegen.MarkBorrowedPointer(name)
+		}
+		return
+	}
 	id, ok := expr.(*ast.Identifier)
 	if !ok {
 		return

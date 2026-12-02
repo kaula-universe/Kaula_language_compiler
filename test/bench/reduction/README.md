@@ -1,4 +1,4 @@
-# reduction 归约 · 计算/内存混合负载基准（单线程）
+# reduction 归约 / 动态负载基准（单线程，Kaula vs C）
 
 回答一个问题：**同一个归约内核，在纯计算、纯内存、计算+内存混合、分配抖动四种负载下，Kaula 与 C 各要多久。**
 
@@ -79,7 +79,8 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 8,000,000 | 32.17 | 31.33 | 0.974 | 248.67 | 255.36 | 1.99 | 2.04 | 4.2 / 4.0 |
 | mixed | 4,000,000 | 104.71 | 102.11 | 0.975 | 38.20 | 39.17 | 0.31 | 0.31 | 3.8 / 3.1 |
 | alloc | 2,000,000 | 358.45 | 10.56 | 0.029 | 5.58 | 189.33 | — | — | 1.8 / 8.4 |
-| churn | 100,000 | 125.94 | 2.10 | 0.017 | 0.79 | 47.52 | — | — | 4.5 / 0.5 |
+| churn | 100,000 | 124.37 | 2.12 | 0.017 | 0.80 | 47.13 | — | — | 3.3 / 1.6 |
+| nodes | 200,000 | 80.58 | 3.11 | 0.039 | 2.48 | 64.38 | — | — | 4.5 / 3.7 |
 
 ### release 口径（Kaula `--release`，C 同步 -O3）
 
@@ -89,7 +90,8 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 8,000,000 | 30.01 | 31.82 | 1.060 | 266.61 | 251.41 | 2.13 | 2.01 | 8.4 / 2.8 |
 | mixed | 4,000,000 | 102.22 | 103.27 | 1.010 | 39.13 | 38.73 | 0.31 | 0.31 | 4.2 / 5.0 |
 | alloc | 2,000,000 | 10.72 | 10.56 | 0.986 | 186.61 | 189.34 | — | — | 0.4 / 0.9 |
-| churn | 100,000 | 3.60 | 2.16 | 0.600 | 27.80 | 46.30 | — | — | 21.3 / 11.6 |
+| churn | 100,000 | 3.09 | 2.10 | 0.679 | 32.36 | 47.66 | — | — | 1.1 / 0.8 |
+| nodes | 200,000 | 79.17 | 2.90 | 0.037 | 2.53 | 68.95 | — | — | 1.0 / 1.3 |
 
 （`RESULTS.md` = debug，`RESULTS_release.md` = release。不同机器绝对值会变，比例关系可复现。）
 
@@ -101,7 +103,8 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | memory | 32.17 | 30.01 | 1.07× | 访问经 `void*` 形参，本来就不发射护栏 |
 | mixed | 104.71 | 102.22 | 1.02× | 内存带宽主导 |
 | alloc | 358.45 | 10.72 | 33.4× | 每次 `buf[k]` 的 UAF 存活探针（扫 50 个 slab 桶）被去掉 |
-| churn | 125.94 | 3.60 | 35.0× | 变尺寸分配抖动；release 仍比 C 慢 1.67×（页式分配路径） |
+| churn | 124.37 | 3.09 | 40.2× | 变尺寸分配抖动；release 仍比 C 慢 1.47×（页式分配路径） |
+| nodes | 80.58 | 79.17 | 1.02× | 逐对象分配/释放；release 仍比 C 慢 27×（每轮 mark 记账 + 逐对象回收） |
 
 ## 结论与已知发现
 
@@ -109,7 +112,11 @@ python test/bench/reduction/run_reduction_bench.py --strict
   Kaula 的归约代码生成没有额外税。
 - **debug 口径**：compute 的 2.33× 差距来自逐运算溢出检查；memory/mixed 因
   数组经 `void*` 形参访问、本就不发射指针护栏，差距可以忽略。
-- **动态分配（churn，2–8KB 变尺寸）**：debug 125.94 ms、release 3.60 ms，
+- **动态对象（nodes，逐节点 16B 分配/链接/释放）**：debug 80.58 ms、
+  release 79.17 ms，C 为 3.11/2.90 ms。release 的 27× 不在分配器裸开销
+  （16B alloc/free 实测 12 ns/op，与 C 持平），而在每个循环的
+  `mark_save/mark_restore` 记账与逐对象回收；这是后续动态分配优化项。
+- **动态分配（churn，2–8KB 变尺寸）**：debug 124.37 ms、release 3.09 ms，
   C 为 2.10/2.16 ms。debug 的 35× 同样主要是护栏；release 剩 1.67×，
   来自页式分配路径（header + 活跃链表自旋锁 + Treiber 池）对 glibc tcache 的差距。
 - **alloc 的 33× 是 debug 护栏，不是分配器**：拆分实测中，64KB 的
@@ -133,18 +140,27 @@ python test/bench/reduction/run_reduction_bench.py --strict
 - `compiler/internal/codegen/pointer_borrow_free_test.go`（代码生成单测）
 - `test/pointer_borrow_alias.kl`（1.2MB 数组连续归约两次，运行时回归）
 
-## 已知问题：`nodes`（逐节点链表）暂未纳入
+## `nodes` 所有权缺陷（已修复）
 
-曾尝试 `逐节点 global_alloc → 链式 next → 逐节点 free` 的动态对象模式，
-在 n=1000 即挂死。最小复现与生成 C 片段见 [`NODES_KNOWN_ISSUE.md`](NODES_KNOWN_ISSUE.md)，
-根因是所有权回收把“链表节点指针”当成自有子树：
+逐节点链表曾触发三处错误回收，n=1000 即挂死：
 
-- 建链 `head = nd` 前发射 `kmm_v4_survivor_free(head)`，释放了上一节点；
-- 释放循环里对 `nx = cur->next` 发射 `__kaula_deepfree_DNode(nx)`，
-  每轮递归释放剩余整条链。
+1. `head = nd` 前发射 `kmm_v4_survivor_free(head)`，把上一节点释放掉，
+   而 `nd->next` 正指向它 → 链被截断；
+2. 循环内 `nx = cur->next` 被当作自有聚合树，块尾发射
+   `__kaula_deepfree_DNode(nx)`，每轮递归释放剩余整条链；
+3. 节点已由 `kmm_v4_global_alloc` 分配在幸存段，`head = nd` 仍每轮
+   promote 一份 16B 副本。
 
-在修复前不把该模式放进基准矩阵，避免用错误结果污染结论。
+修复：
 
+- `canReleasePreviousSurvivorCopy` 增加 ChainLinked 豁免（链上对象不释放旧副本）；
+- 成员读取得到的指针登记为借用视图，作用域出口/return 不再深释放；
+- `kmm_v4_global_alloc` 直接分配的对象登记为 survivor-origin，跳过冗余 promote。
+
+回归：`compiler/internal/codegen/chain_linked_free_test.go`、
+`test/linked_list_ownership.kl`（5000 节点，校验和精确匹配）。
+
+## 文件
 ## 文件
 
 | 文件 | 职责 |
