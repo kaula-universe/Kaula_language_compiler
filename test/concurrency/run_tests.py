@@ -192,6 +192,23 @@ def collect_tests(only=None):
     return tests
 
 
+# 个别用例需要与默认编译口径不同的编译标志。
+#
+# test_kmm_slab_growth：KMM survivor slab 桶增长的正确性/并发压力用例。
+#   默认编译没有 -O → __OPTIMIZE__ 未定义 → KMM_V4_OPT_LEVEL=0 →
+#   KMM_THREAD_SAFETY_LEVEL=0（单线程语义，普通读写）。该用例含多线程
+#   压力，必须走原子路径（level 1）才有意义；同时线上口径恒为 1。
+#   显式钉住 -O2 -DKMM_THREAD_SAFETY_LEVEL=1，让用例 TU 与被链接的运行时
+#   TU（kmm_scoped_allocator_v4.c，同一份编译命令）保持同一口径。
+TEST_EXTRA_FLAGS = {
+    "test_kmm_slab_growth": ["-O2", "-DKMM_THREAD_SAFETY_LEVEL=1"],
+}
+
+
+def test_extra_flags(test_file):
+    return list(TEST_EXTRA_FLAGS.get(test_file.stem, []))
+
+
 def runtime_sources():
     """
     内核运行时代码 TU。
@@ -273,7 +290,7 @@ def build_one(cc, test_file, extra, verbose):
     # clang 在 Windows 上接受 -L<带空格路径> 的单参数形式（无需额外引号）。
     # subprocess 已在 list 形式下对每个元素做正确的命令行转义，
     # 手工加引号反而会让引号本身变成路径的一部分。
-    cmd = [cc] + common_flags() + extra + compile_only + link_flags()
+    cmd = [cc] + common_flags() + extra + test_extra_flags(test_file) + compile_only + link_flags()
     cmd += ["-o", str(exe)]
     # sanitizer 需在编译与链接两处都出现
     if extra:

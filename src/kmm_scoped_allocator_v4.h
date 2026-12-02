@@ -910,6 +910,21 @@ extern size_t kmm_v4_idle_reclaim(void);
 #define KMM_V4_SLAB_BUCKETS 50
 #endif
 
+// ---- 桶增长（动态池）：同一 size class 槽位不够时按几何级数追加补充区 ----
+// level 0 = 初始区（KMM_V4_SLAB_SLOTS 槽，位图内联在桶里，热路径不变）
+// level L>0 = 补充区：槽位数 = level0 槽位 × 4^L（受单级槽位/字节上限约束）
+//
+// 为什么需要（nodes 基准实测）：size class 是**精确**尺寸档（16B 档就是 16B），
+// 每档固定 256 槽。20 万个 16B 节点同时存活 → 16B 档 256 槽远远不够。
+// 旧实现把溢出对象回退到**更大**的 size class（16B → 32B → … → 1MB 档），
+// 于是 5000 个 16B 对象占了 15.6MB（真实数据仅 80KB），并为 1MB 档
+// memset 掉 256MB——比走页式 malloc 还慢，且制造巨大内部碎片。
+// 改为"同档按级数增长"后：溢出对象留在精确档，碎片消失，分配/释放都走
+// slab 快路径（无 per-object header、无全局链表锁、无 malloc 往返）。
+#define KMM_V4_SLAB_MAX_LEVELS      12                          // 每桶最大级数（level 0..11）
+#define KMM_V4_SLAB_MAX_LEVEL_SLOTS (1u << 20)                 // 单级槽位上限（1M）
+#define KMM_V4_SLAB_MAX_LEVEL_BYTES (64ull << 20)              // 单级字节上限（64MB）
+
 // 8 字节对齐属性：32 位目标（i386）上 uint64_t 的自然对齐只有 4 字节，
 // clang 对未对齐的 8 字节原子操作不敢内联 cmpxchg8b，会 lower 成
 // __atomic_load / __atomic_compare_exchange 等 libcall —— 裸机没有 libatomic，
@@ -921,15 +936,67 @@ extern size_t kmm_v4_idle_reclaim(void);
 #define KMM_V4_ALIGN64
 #endif
 
-// Slab 桶：固定大小槽位数组 + bitmap（槽位数随档位递减，大档少槽控内存）
+#if defined(__GNUC__) || defined(__clang__)
+#define KMM_V4_SLAB_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define KMM_V4_SLAB_ALWAYS_INLINE inline
+#endif
+
+// Slab 级别（level）：一个 size class 的槽位按级组织。
+// level 0 = 初始区（热区：扫描/分配/释放路径只碰它）；
+// level L>0 = 桶满时追加的补充区（冷区，容量按 4^L 几何增长）。
+// 各级的槽位内存**永不搬移**（搬移会让已发放给用户的指针悬垂），
+// 因此每级都是独立 malloc 区域。
+//
+// ⚠ 不设"已分配槽位"计数器：满级判定与用量统计一律**从位图推导**
+// （逐 word 扫描 / popcount）。原因：计数器在多线程下必然漂移——
+// 丢失的更新会让计数器偏大，把"还有空位"的级误判成已满，进而触发
+// **无谓的级增长**（内存只涨不落）。位图是 CAS 同步的唯一真相源，
+// 天然无漂移。
 typedef struct {
-    uint8_t* slots;                       // 槽位内存（slots_count * bucket_size；NULL=未懒分配）
-    uint64_t bitmap[KMM_V4_SLAB_BITMAP_WORDS] KMM_V4_ALIGN64; // 占用位图（1=已分配，用 __atomic 内建操作）
-    size_t free_hint;                     // 下一个可能空闲的槽位（原子操作用 __atomic 内建）
+    uint8_t*  slots;        // 本级槽位内存（slots_count * bucket_size）
+    uint64_t* bitmap;       // 本级占用位图（level 0 指向桶内联位图）
+    size_t    slots_count;  // 本级槽位数
+    size_t    free_hint;    // 下一个可能空闲的槽位（原子操作用 __atomic 内建）
+} kmm_slab_level_t;
+
+// Slab 桶。**热区分区**是刻意的：释放路径在桶缓存未命中时会扫全部 50 个桶，
+// 每次扫描只应碰每个桶的第一条 cache line——桶若摊得太宽（级描述符内联
+// 在桶里），扫描就会退化成 L2 往返（50 桶 × 7 行 = 22KB，装不进 L1）。
+// 因此：level 0 的描述符 + 计数元数据放热区（首条 cache line），
+// 补充区描述符（level 1+）与 level 0 位图放冷区。
+typedef struct {
+    kmm_slab_level_t level0;                       // level 0（热）
+    uint8_t*  level0_end;                 // level 0 区间上界（热：扫描路径两次比较即可排除）
+    size_t level0_state;                  // level 0 就绪标志：0=未初始化 1=初始化中 2=就绪
     size_t bucket_size;                   // 本桶的 size class
-    size_t slots_count;                   // 本桶槽位数（≤ KMM_V4_SLAB_SLOTS）
-    size_t allocated;                     // 已分配槽位数（统计用）
+    size_t level_count;                   // 已用级数（>=1；发布后只增不减，原子读）
+    size_t cur_level;                     // 当前分配级（原子访问）
+    size_t total_slots;                   // 全部级总槽位容量（统计用）
+    kmm_slab_level_t extra[KMM_V4_SLAB_MAX_LEVELS - 1]; // level 1.. 的补充区（冷）
+    uint64_t bitmap0[KMM_V4_SLAB_BITMAP_WORDS];        // level 0 位图（热：CAS 目标）
 } kmm_slab_bucket_t;
+
+// 内部：level 0 是否已就绪（桶的槽位内存已分配并发布）。
+// 用状态位而不是"slots != NULL"：桶的懒分配必须**独占**——两个线程同时
+// 准备同一个桶时，双检（load 后 store）会互相覆盖对方的槽位内存，
+// 于是位图与内存对不上（同一槽位号落在两块内存上）→ 已释放的槽位
+// 永远清不掉、活对象被复用。
+static inline bool kmm_v4_slab_level0_ready(const kmm_slab_bucket_t* b) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    return __atomic_load_n(&b->level0_state, __ATOMIC_ACQUIRE) == 2;
+#else
+    return b->level0_state == 2;
+#endif
+}
+
+// 内部：取某级的描述符（level 0 在热区，level>0 在冷区）
+static inline kmm_slab_level_t* kmm_v4_slab_level(kmm_slab_bucket_t* b, size_t L) {
+    return (L == 0) ? &b->level0 : &b->extra[L - 1];
+}
+static inline const kmm_slab_level_t* kmm_v4_slab_level_c(const kmm_slab_bucket_t* b, size_t L) {
+    return (L == 0) ? &b->level0 : &b->extra[L - 1];
+}
 
 // Survivor 段状态
 typedef struct {
@@ -953,6 +1020,31 @@ typedef struct {
 // Survivor 段全局状态（定义在 .c 中）
 extern kmm_survivor_state_t g_kmm_v4_survivor;
 
+// 懒初始化的发布/读取：initialized 用 release/acquire 配对，
+// 保证"看到 initialized==true"必然也能看到完整的桶元数据
+// （否则读到的 bucket_size 可能还没写 → 落错 size class）。
+static inline bool kmm_v4_survivor_initialized(void) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    return __atomic_load_n(&g_kmm_v4_survivor.initialized, __ATOMIC_ACQUIRE);
+#else
+    return g_kmm_v4_survivor.initialized;
+#endif
+}
+static inline void kmm_v4_survivor_mark_initialized(void) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    __atomic_store_n(&g_kmm_v4_survivor.initialized, true, __ATOMIC_RELEASE);
+#else
+    g_kmm_v4_survivor.initialized = true;
+#endif
+}
+static inline void kmm_v4_survivor_mark_uninitialized(void) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    __atomic_store_n(&g_kmm_v4_survivor.initialized, false, __ATOMIC_RELEASE);
+#else
+    g_kmm_v4_survivor.initialized = false;
+#endif
+}
+
 // 大对象区内存基址（slab 桶内存从 .c 中按需分配）
 #ifdef KMM_V4_STATIC_POOL
 // 静态池：slab 桶 slots 内存 + 大对象区,统一从一块静态数组中划分
@@ -961,6 +1053,8 @@ static inline void kmm_v4_survivor_commit(size_t needed) { (void)needed; }
 #else
 // 动态池（方案 A）：无大对象 bump 区；桶 slots 懒分配，超大对象页式
 extern int  kmm_v4_survivor_bucket_ensure(int idx);        // 懒分配桶 slots，0=成功
+extern void kmm_v4_survivor_ensure_init(void);            // 懒初始化（双检锁，多线程安全）
+extern int  kmm_v4_survivor_bucket_grow(int idx);          // 桶满时追加补充区(level)，0=成功
 extern void* kmm_v4_survivor_paged_alloc(size_t size);     // 页式分配（池化复用 + 登记）
 extern bool kmm_v4_survivor_paged_free(void* ptr);         // 页式释放（O(1) 双 magic + alive CAS，池化/归还）
 extern bool kmm_v4_survivor_paged_contains(const void* ptr); // 页式对象识别（O(1) magic 校验）
@@ -972,7 +1066,8 @@ extern void kmm_v4_survivor_commit(size_t needed);         // 兼容保留（no-
 // ---- TLS 垃圾箱（延迟批量归还 slab 槽位，header 内联访问消除跨 TU 调用）----
 typedef struct {
     int    bucket;   // 桶下标
-    size_t slot;     // 槽位下标
+    uint32_t level;  // 桶内级号（level 0 = 初始区）
+    uint32_t slot;   // 本级内槽位下标
 } kmm_garbage_entry_t;
 
 #define KMM_V4_GARBAGE_CAP 4096   // 垃圾箱容量（槽位数），满则 flush
@@ -1142,63 +1237,199 @@ static inline int kmm_v4_slab_bucket_index(size_t size) {
 #endif
 }
 
-// 内部：从指定桶分配一个槽位，返回槽位指针，满返回 NULL
-static inline void* kmm_v4_slab_alloc_from_bucket(kmm_slab_bucket_t* bucket) {
-    size_t n = bucket->slots_count;
-    if (KMM_V4_UNLIKELY(n == 0)) return NULL;
-    // O(1) 判满：桶满时立即返回，避免满桶 bitmap 全扫描（fallback 链路上
-    // 满桶很常见，全扫描会放大成 O(slots) × 档数；allocated 竞争时偏保守，
-    // 可能误判满 → fallback 更大档，不影响正确性）。
-    if (KMM_V4_UNLIKELY(bucket->allocated >= n)) return NULL;
+// ---- 桶元数据的原子访问（level_count / cur_level 跨线程共享）----
+static inline size_t kmm_v4_slab_level_count(kmm_slab_bucket_t* bucket) {
 #if KMM_THREAD_SAFETY_LEVEL >= 1
-    size_t hint = __atomic_load_n(&bucket->free_hint, __ATOMIC_RELAXED);
+    return __atomic_load_n(&bucket->level_count, __ATOMIC_ACQUIRE);
 #else
-    size_t hint = 0;
+    return bucket->level_count;
 #endif
-    // slots_count 恒为 2 的幂（动态池 256/256/8，见 kmm_v4_slab_slots_for；
-    // 静态池 KMM_V4_SLAB_SLOTS=256），掩码替代运行期取模：每次分配省一次
-    // 整数除法（x86 div 约 20-40 周期）。非 2 的幂时回退取模，保持语义一致。
-    const size_t nmask = n - 1;
-    const int use_mask = ((n & nmask) == 0);
-    for (int attempt = 0; attempt < (int)n; attempt++) {
-        size_t slot = use_mask ? ((hint + attempt) & nmask) : ((hint + attempt) % n);
-        size_t word = slot / 64;
-        uint64_t bit = (uint64_t)1 << (slot % 64);
+}
+static inline void kmm_v4_slab_set_level_count(kmm_slab_bucket_t* bucket, size_t v) {
 #if KMM_THREAD_SAFETY_LEVEL >= 1
-        // CAS 设置占用位（bitmap 是普通 uint64_t 数组，用 __atomic 内建）
-        uint64_t old = __atomic_load_n(&bucket->bitmap[word], __ATOMIC_RELAXED);
-        if (old & bit) continue;  // 已占用
-        uint64_t neu = old | bit;
-        if (__atomic_compare_exchange_n(&bucket->bitmap[word], &old, neu, 1,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&bucket->free_hint,
-                             use_mask ? ((slot + 1) & nmask) : ((slot + 1) % n),
-                             __ATOMIC_RELAXED);
-            bucket->allocated++;
-            return bucket->slots + slot * bucket->bucket_size;
-        }
-        // CAS 失败，重试当前 slot
-        attempt--;
+    __atomic_store_n(&bucket->level_count, v, __ATOMIC_RELEASE);
 #else
-        if (bucket->bitmap[word] & bit) continue;
-        bucket->bitmap[word] |= bit;
-        bucket->allocated++;
-        return bucket->slots + slot * bucket->bucket_size;
+    bucket->level_count = v;
 #endif
-    }
-    return NULL;  // 桶满
+}
+static inline size_t kmm_v4_slab_cur_level(kmm_slab_bucket_t* bucket) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    return __atomic_load_n(&bucket->cur_level, __ATOMIC_RELAXED);
+#else
+    return bucket->cur_level;
+#endif
+}
+static inline void kmm_v4_slab_set_cur_level(kmm_slab_bucket_t* bucket, size_t v) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    __atomic_store_n(&bucket->cur_level, v, __ATOMIC_RELAXED);
+#else
+    bucket->cur_level = v;
+#endif
 }
 
-// 内部：求 ptr 在桶内的槽位号；不属于该桶返回 SIZE_MAX
+// 内部：某一级(level)的槽位数。level 0 = 基准档槽位数；level L 按 4^L 几何
+// 增长，并受单级槽位上限(1M)与单级字节上限(64MB)约束。
+// 几何级数保证"级数"随对象数对数增长——桶内查找最多扫 12 级，
+// 且不会出现"最后一级吃掉绝大部分内存"的碎片形态。
+// ⚠ 结果恒为 2 的幂：分配热路径用掩码代替取模（省一次整数除法）。
+static inline size_t kmm_v4_slab_level_slots(size_t bucket_size, size_t base_slots, int level) {
+    if (level <= 0) return base_slots;
+    size_t slots = base_slots;
+    for (int i = 0; i < level; i++) {
+        if (slots >= KMM_V4_SLAB_MAX_LEVEL_SLOTS / 4) {
+            slots = KMM_V4_SLAB_MAX_LEVEL_SLOTS;
+            break;
+        }
+        slots *= 4;
+    }
+    if (slots > KMM_V4_SLAB_MAX_LEVEL_SLOTS) slots = KMM_V4_SLAB_MAX_LEVEL_SLOTS;
+    size_t max_by_bytes = (size_t)(KMM_V4_SLAB_MAX_LEVEL_BYTES / (bucket_size ? bucket_size : 1));
+    if (max_by_bytes < 1) max_by_bytes = 1;
+    if (slots > max_by_bytes) slots = max_by_bytes;
+    // 向下取整到 2 的幂（掩码寻址的前提）
+    size_t p = 1;
+    while ((p << 1) != 0 && (p << 1) <= slots) p <<= 1;
+    return p;
+}
+
+// 内部：从指定级分配一个槽位，返回槽位指针，本级已满返回 NULL
+//
+// 两条路径：
+//  A. 快路径（占绝大多数，内联）：命中 hint 指向的槽位 → 1 次 load + 1 次 CAS，
+//     与旧实现逐槽扫描同构，指令数基本持平（无回归）。
+//  B. 慢路径（不内联）：hint 槽已被占用 → **逐 word** 扫描（成本 O(slots/64)，
+//     而非旧实现的 O(slots)）。
+// 满级判定完全来自位图（唯一真相源），不依赖任何计数器——多线程下计数器
+// 漂移会把"还有空位"的级误判成已满，触发无谓的级增长（内存只涨不落）。
+//
+// ⚠ 慢路径必须独立成函数（不内联）：快路径只有十几条指令，内联后每次分配
+// 只剩一次 CAS；慢路径带循环，内联进来会把分配点的指令缓存 footprint 撑大，
+// 实测反而更慢（20M 次分配多耗 ~90ms）。
+
+// 慢路径：hint 槽已被占用时，逐 word 扫描本级找空位。
+static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_level_slow(kmm_slab_level_t* lv,
+                                                                        size_t bucket_size) {
+    const size_t n = lv->slots_count;
+    const size_t nmask = n - 1;          // n 恒为 2 的幂（见 level_slots）
+    const size_t words = (n + 63) / 64;
+    // words 恒为 2 的幂（n 是 2 的幂 → ceil(n/64) 也是 2 的幂）→ 用掩码环形
+    // 扫描，**不能写成 % words**：运行期整数除法一次 20~40 周期，在
+    // "hint 槽已被占用"的常态路径上直接吃掉整个分配优势。
+    const size_t wmask = words - 1;
+    // 末位 word 的有效位掩码（n 不是 64 的倍数时，高位是无效槽位）
+    const uint64_t last_mask = (n % 64) ? (((uint64_t)1 << (n % 64)) - 1) : ~(uint64_t)0;
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    const size_t hint = __atomic_load_n(&lv->free_hint, __ATOMIC_RELAXED);
+#else
+    const size_t hint = 0;
+#endif
+    const size_t w0 = (hint & nmask) / 64;
+    for (size_t k = 0; k < words; k++) {
+        const size_t w = (w0 + k) & wmask;
+        // 同一 word 内重试若干次：CAS 失败说明有并发抢占，重读该 word 再试
+        for (int tries = 0; tries < 8; tries++) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+            uint64_t old = __atomic_load_n(&lv->bitmap[w], __ATOMIC_RELAXED);
+#else
+            uint64_t old = lv->bitmap[w];
+#endif
+            uint64_t avail = ~old;
+            if (w == words - 1) avail &= last_mask;
+            if (avail == 0) break;   // 该 word 已满 → 下一个 word
+            const size_t bit_idx = (size_t)__builtin_ctzll((unsigned long long)avail);
+            const uint64_t bit = (uint64_t)1 << bit_idx;
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+            uint64_t neu = old | bit;
+            if (__atomic_compare_exchange_n(&lv->bitmap[w], &old, neu, 1,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                const size_t slot = w * 64 + bit_idx;
+                __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
+                return lv->slots + slot * bucket_size;
+            }
+            // CAS 失败：重读该 word 重试
+#else
+            lv->bitmap[w] = old | bit;
+            const size_t slot = w * 64 + bit_idx;
+            lv->free_hint = slot + 1;
+            return lv->slots + slot * bucket_size;
+#endif
+        }
+    }
+    return NULL;  // 本级已满
+}
+
+// 快路径 + 慢路径兜底（快路径内联进分配点）
+static KMM_V4_SLAB_ALWAYS_INLINE void* kmm_v4_slab_alloc_from_level(kmm_slab_level_t* lv,
+                                                                    size_t bucket_size) {
+    const size_t n = lv->slots_count;
+    if (KMM_V4_UNLIKELY(n == 0)) return NULL;
+    const size_t nmask = n - 1;          // n 恒为 2 的幂（见 level_slots）
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    const size_t hint = __atomic_load_n(&lv->free_hint, __ATOMIC_RELAXED);
+#else
+    const size_t hint = 0;
+#endif
+    const size_t slot = hint & nmask;
+    const size_t word = slot / 64;
+    const uint64_t bit = (uint64_t)1 << (slot % 64);
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    uint64_t old = __atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED);
+    if (!(old & bit)) {
+        uint64_t neu = old | bit;
+        if (__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
+            return lv->slots + slot * bucket_size;
+        }
+    }
+#else
+    uint64_t old = lv->bitmap[word];
+    if (!(old & bit)) {
+        lv->bitmap[word] = old | bit;
+        lv->free_hint = slot + 1;
+        return lv->slots + slot * bucket_size;
+    }
+#endif
+    return kmm_v4_slab_alloc_from_level_slow(lv, bucket_size);
+}
+
+// 内部：从指定桶分配一个槽位（按级遍历：当前级 → 后续补充区），全满返回 NULL
+// 慢路径（不内联）：level 0 已满且桶已增长 → 在补充区里找空位。
+// 独立成函数是为了让分配点只保留"level 0 一次 CAS"的紧凑代码——
+// 把它内联进分配点会撑大指令缓存 footprint，实测反而更慢。
+static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_levels(kmm_slab_bucket_t* bucket,
+                                                                      size_t cur) {
+    const size_t lc = kmm_v4_slab_level_count(bucket);
+    if (lc == 0) return NULL;
+    for (size_t L = (cur > 0) ? cur : 1; L < lc; L++) {
+        void* p = kmm_v4_slab_alloc_from_level(kmm_v4_slab_level(bucket, L), bucket->bucket_size);
+        if (p) {
+            kmm_v4_slab_set_cur_level(bucket, L);
+            return p;
+        }
+    }
+    return NULL;  // 全级已满（调用方负责增长）
+}
+
+static inline void* kmm_v4_slab_alloc_from_bucket(kmm_slab_bucket_t* bucket) {
+    // 热路径：桶未增长时只有 level 0，一次 cur_level 读 + 一次 level 0 分配。
+    // （不读 level_count：它只在"桶已增长"时才需要。）
+    const size_t cur = kmm_v4_slab_cur_level(bucket);
+    if (KMM_V4_LIKELY(cur == 0)) {
+        void* p = kmm_v4_slab_alloc_from_level(&bucket->level0, bucket->bucket_size);
+        if (KMM_V4_LIKELY(p != NULL)) return p;
+    }
+    return kmm_v4_slab_alloc_from_levels(bucket, cur);
+}
+
+// 内部：由「桶内偏移」求槽位号；未落在槽位边界返回 SIZE_MAX。
 // 槽位判定走「2 的幂 → 掩码 + 移位」快路径：idx<9 的 8..2048 档全是 2 的幂，
 // 也正是热点档；密档大对象（2560 以上，步长 B/4）保留一次除法。
 // 每次分配/释放省掉一次运行期整数除法（x86 div 约 20-40 周期）。
-static inline size_t kmm_v4_slab_bucket_slot_of(const kmm_slab_bucket_t* bucket, const void* ptr) {
-    if (bucket->slots == NULL) return SIZE_MAX;
-    const size_t bs = bucket->bucket_size;
-    if (KMM_V4_UNLIKELY(bs == 0)) return SIZE_MAX;
-    const size_t offset = (size_t)((const uint8_t*)ptr - bucket->slots);
-    if (offset >= bucket->slots_count * bs) return SIZE_MAX;
+// ⚠ always_inline：释放路径在桶缓存未命中时要扫全部 50 个桶，这段代码
+// 必须内联进扫描循环，否则每次释放多出 50 次函数调用开销（实测 +14ns/op）。
+
+static KMM_V4_SLAB_ALWAYS_INLINE size_t kmm_v4_slab_slot_index(size_t bs, size_t offset) {
     if (KMM_V4_LIKELY((bs & (bs - 1)) == 0)) {   // 2 的幂
         const size_t bmask = bs - 1;
         if (offset & bmask) return SIZE_MAX;      // 未落在槽位边界
@@ -1208,34 +1439,112 @@ static inline size_t kmm_v4_slab_bucket_slot_of(const kmm_slab_bucket_t* bucket,
     return (slot * bs == offset) ? slot : SIZE_MAX;
 }
 
-// 内部：释放指定桶中的槽位
+// 内部：ptr 在某一级内的槽位号；不属于该级返回 SIZE_MAX
+static inline size_t kmm_v4_slab_level_slot_of(const kmm_slab_level_t* lv, size_t bucket_size, const void* ptr) {
+    if (lv->slots == NULL) return SIZE_MAX;
+    const size_t bs = bucket_size;
+    if (KMM_V4_UNLIKELY(bs == 0)) return SIZE_MAX;
+    const size_t offset = (size_t)((const uint8_t*)ptr - lv->slots);
+    if (offset >= lv->slots_count * bs) return SIZE_MAX;
+    return kmm_v4_slab_slot_index(bs, offset);
+}
+
+// 内部：ptr 在 level 0（初始区）内的槽位号；不属于返回 SIZE_MAX。
+// 释放路径的主力判定：绝大多数对象都在 level 0，一条区间比较 + 一次
+// 掩码/移位即可定位，**不触碰任何补充区元数据**。
+static KMM_V4_SLAB_ALWAYS_INLINE size_t kmm_v4_slab_level0_slot(const kmm_slab_bucket_t* b, const void* ptr) {
+    // 就绪标志（acquire）：确保同时可见 slots / level0_end（发布者在
+    // 写完两者后才 release 置位）
+    if (KMM_V4_UNLIKELY(!kmm_v4_slab_level0_ready(b))) return SIZE_MAX;
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    const uint8_t* s = b->level0.slots;
+#else
+    const uint8_t* s = b->level0.slots;
+#endif
+    // 区间判定用预置的上界（level0_end）：两次比较即可排除，
+    // 免掉"槽位数 × size class"的一次乘法与两次访存。
+    // 与 slots 同为原子访问：level0_end 由桶懒分配线程写、由释放线程读，
+    // 两者靠 slots 的 release/acquire 配对发布，但原子访问才能让
+    // 数据竞争检测器（TSan）看清这条 happens-before 链。
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    const uint8_t* e = __atomic_load_n(&b->level0_end, __ATOMIC_ACQUIRE);
+#else
+    const uint8_t* e = b->level0_end;
+#endif
+    if ((const uint8_t*)ptr < s || (const uint8_t*)ptr >= e) return SIZE_MAX;
+    const size_t bs = b->bucket_size;
+    if (KMM_V4_UNLIKELY(bs == 0)) return SIZE_MAX;
+    return kmm_v4_slab_slot_index(bs, (size_t)((const uint8_t*)ptr - s));
+}
+
+// 内部：桶内定位结果（命中：level + 槽位号；未命中：slot == SIZE_MAX）。
+// 用 16 字节结构体返回（寄存器返回），**不用出参指针**——出参会被编译器
+// 强制落到栈内存，在释放热路径上凭空多出一次内存写 + 一次读。
+typedef struct {
+    size_t level;
+    size_t slot;
+} kmm_slab_hit_t;
+
+// 内部：在桶内定位 ptr 所属的级与槽位。pref 级优先（TLS 缓存的最近命中级，
+// 顺序分配/释放的负载命中率极高）；未命中再逐级扫描（级数 ≤ 12）。
+static inline kmm_slab_hit_t kmm_v4_slab_bucket_locate(kmm_slab_bucket_t* bucket, const void* ptr,
+                                                        size_t pref) {
+    kmm_slab_hit_t miss = { 0, SIZE_MAX };
+    // 最快失败：未初始化的桶。50 档里通常只用几档，释放路径在桶缓存未命中
+    // 时会扫全部 50 个桶——这一条必须只有一次内存读（与旧实现同构），
+    // 否则每次多几次访存就是每次释放多几纳秒。
+    if (KMM_V4_UNLIKELY(bucket->level0.slots == NULL)) return miss;
+    const size_t lc = kmm_v4_slab_level_count(bucket);
+    if (lc == 0) return miss;
+    if (pref < lc) {
+        size_t slot = kmm_v4_slab_level_slot_of(kmm_v4_slab_level(bucket, pref), bucket->bucket_size, ptr);
+        if (slot != SIZE_MAX) { kmm_slab_hit_t h = { pref, slot }; return h; }
+    }
+    for (size_t L = 0; L < lc; L++) {
+        if (L == pref) continue;
+        size_t slot = kmm_v4_slab_level_slot_of(kmm_v4_slab_level(bucket, L), bucket->bucket_size, ptr);
+        if (slot != SIZE_MAX) { kmm_slab_hit_t h = { L, slot }; return h; }
+    }
+    return miss;
+}
+
+// 内部：释放指定桶中的槽位（静态池路径：立即清位图）
 static inline bool kmm_v4_slab_free_from_bucket(kmm_slab_bucket_t* bucket, void* ptr) {
-    const size_t slot = kmm_v4_slab_bucket_slot_of(bucket, ptr);
-    if (KMM_V4_UNLIKELY(slot == SIZE_MAX)) return false;
+    kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(bucket, ptr, 0);
+    if (hit.slot == SIZE_MAX) return false;
+    const size_t L = hit.level;
+    const size_t slot = hit.slot;
+    kmm_slab_level_t* lv = kmm_v4_slab_level(bucket, L);
     size_t word = slot / 64;
     uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
-    uint64_t old = __atomic_load_n(&bucket->bitmap[word], __ATOMIC_RELAXED);
+    uint64_t old = __atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED);
     if (!(old & bit)) return false;  // 本来就空闲
     uint64_t neu = old & ~bit;
-    while (!__atomic_compare_exchange_n(&bucket->bitmap[word], &old, neu, 1,
+    while (!__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         if (!(old & bit)) return false;
         neu = old & ~bit;
     }
 #else
-    if (!(bucket->bitmap[word] & bit)) return false;
-    bucket->bitmap[word] &= ~bit;
+    if (!(lv->bitmap[word] & bit)) return false;
+    lv->bitmap[word] &= ~bit;
 #endif
-    if (bucket->allocated > 0) bucket->allocated--;
     return true;
 }
 
-// 内部：判断 ptr 是否在指定桶内
+// 内部：判断 ptr 是否在指定桶的任一级范围内（不要求槽位对齐）
 static inline bool kmm_v4_slab_bucket_contains(kmm_slab_bucket_t* bucket, const void* ptr) {
-    return bucket->slots != NULL &&
-           (const uint8_t*)ptr >= bucket->slots &&
-           (const uint8_t*)ptr <  bucket->slots + bucket->slots_count * bucket->bucket_size;
+    const size_t lc = kmm_v4_slab_level_count(bucket);
+    for (size_t L = 0; L < lc; L++) {
+        const kmm_slab_level_t* lv = kmm_v4_slab_level(bucket, L);
+        if (lv->slots == NULL) continue;
+        if ((const uint8_t*)ptr >= lv->slots &&
+            (const uint8_t*)ptr <  lv->slots + lv->slots_count * bucket->bucket_size) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- Survivor lazy init ----
@@ -1244,7 +1553,7 @@ static inline bool kmm_v4_slab_bucket_contains(kmm_slab_bucket_t* bucket, const 
 // 动态池：只初始化桶元数据（bucket_size/slots_count），slots 置 NULL，
 // 首次分配时由 kmm_v4_survivor_bucket_ensure 懒分配（避免 49 档全预分配）。
 static inline void kmm_v4_survivor_lazy_init(void) {
-    if (g_kmm_v4_survivor.initialized) return;
+    if (kmm_v4_survivor_initialized()) return;
 #ifdef KMM_V4_STATIC_POOL
     static const size_t _bucket_sizes[KMM_V4_SLAB_BUCKETS] = {8,16,32,64,128,256,512,1024,2048};
     size_t _slab_total = 0;
@@ -1253,39 +1562,63 @@ static inline void kmm_v4_survivor_lazy_init(void) {
     size_t _off = 0;
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         g_kmm_v4_survivor.buckets[i].bucket_size = _bucket_sizes[i];
-        g_kmm_v4_survivor.buckets[i].slots_count = KMM_V4_SLAB_SLOTS;
-        g_kmm_v4_survivor.buckets[i].slots = g_kmm_v4_survivor_storage + _off;
+        g_kmm_v4_survivor.buckets[i].level0.slots = g_kmm_v4_survivor_storage + _off;
+        g_kmm_v4_survivor.buckets[i].level0_end =
+            g_kmm_v4_survivor.buckets[i].level0.slots + KMM_V4_SLAB_SLOTS * _bucket_sizes[i];
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+        // 静态池：预分配，直接就绪（原子发布：并发读者用 acquire 读）
+        __atomic_store_n(&g_kmm_v4_survivor.buckets[i].level0_state, 2, __ATOMIC_RELEASE);
+#else
+        g_kmm_v4_survivor.buckets[i].level0_state = 2;  // 静态池：预分配，直接就绪
+#endif
+        g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.slots_count = KMM_V4_SLAB_SLOTS;
+        g_kmm_v4_survivor.buckets[i].level0.free_hint = 0;
+        g_kmm_v4_survivor.buckets[i].level_count = 1;
+        g_kmm_v4_survivor.buckets[i].cur_level = 0;
+        g_kmm_v4_survivor.buckets[i].total_slots = KMM_V4_SLAB_SLOTS;
         _off += _bucket_sizes[i] * KMM_V4_SLAB_SLOTS;
-        memset(g_kmm_v4_survivor.buckets[i].bitmap, 0,
-               sizeof(g_kmm_v4_survivor.buckets[i].bitmap));
-        g_kmm_v4_survivor.buckets[i].free_hint = 0;
-        g_kmm_v4_survivor.buckets[i].allocated = 0;
+        memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
     }
     g_kmm_v4_survivor.large_base = g_kmm_v4_survivor_storage + _off;
     g_kmm_v4_survivor.large_capacity = KMM_V4_SURVIVOR_REGION_SIZE - _slab_total;
     g_kmm_v4_survivor.large_offset = 0;
-    g_kmm_v4_survivor.initialized = true;
+    kmm_v4_survivor_mark_initialized();
 #else
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
-        g_kmm_v4_survivor.buckets[i].bucket_size = kmm_v4_slab_bucket_size(i);
-        g_kmm_v4_survivor.buckets[i].slots_count = kmm_v4_slab_slots_for(g_kmm_v4_survivor.buckets[i].bucket_size);
-        g_kmm_v4_survivor.buckets[i].slots = NULL;  // 懒分配
-        g_kmm_v4_survivor.buckets[i].free_hint = 0;
-        g_kmm_v4_survivor.buckets[i].allocated = 0;
-        memset(g_kmm_v4_survivor.buckets[i].bitmap, 0,
-               sizeof(g_kmm_v4_survivor.buckets[i].bitmap));
+        size_t bs = kmm_v4_slab_bucket_size(i);
+        g_kmm_v4_survivor.buckets[i].bucket_size = bs;
+        g_kmm_v4_survivor.buckets[i].level0.slots = NULL;  // 懒分配
+        g_kmm_v4_survivor.buckets[i].level0_end = NULL;
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+        __atomic_store_n(&g_kmm_v4_survivor.buckets[i].level0_state, 0, __ATOMIC_RELEASE);
+#else
+        g_kmm_v4_survivor.buckets[i].level0_state = 0;
+#endif
+        g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.slots_count = kmm_v4_slab_slots_for(bs);
+        g_kmm_v4_survivor.buckets[i].level0.free_hint = 0;
+        g_kmm_v4_survivor.buckets[i].level_count = 1;
+        g_kmm_v4_survivor.buckets[i].cur_level = 0;
+        g_kmm_v4_survivor.buckets[i].total_slots = g_kmm_v4_survivor.buckets[i].level0.slots_count;
+        memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
     }
     g_kmm_v4_survivor.large_base = NULL;
     g_kmm_v4_survivor.large_capacity = 0;
     g_kmm_v4_survivor.large_offset = 0;
-    g_kmm_v4_survivor.initialized = true;
+    kmm_v4_survivor_mark_initialized();
 #endif
 }
 
 #ifndef KMM_V4_ALLOC_GLOBAL_IMPL
+#ifndef KMM_V4_STATIC_POOL
 // TLS 最近分配桶缓存：分配尺寸局部性强（同函数内分配相似大小对象），
 // 命中后跳过 bucket_index 计算与懒分配检查（O(1) 无分支）。
+// 仅动态池使用（静态池无桶缓存路径）。
 static KMM_TLS int g_survivor_alloc_bucket = -1;
+#endif
 
 static inline void* kmm_v4_alloc_global(size_t size) {
     if (KMM_V4_UNLIKELY(size == 0)) return NULL;
@@ -1293,10 +1626,19 @@ static inline void* kmm_v4_alloc_global(size_t size) {
     const size_t mask = KMM_V4_ALIGNMENT - 1;
     if (KMM_V4_UNLIKELY(size > SIZE_MAX - mask)) return NULL;
 
-    // 首次调用时懒初始化 survivor 段
-    if (KMM_V4_UNLIKELY(!g_kmm_v4_survivor.initialized)) {
+    // 首次调用时懒初始化 survivor 段。
+    // 动态池走 .c 里的双检锁版本（多线程同时初始化 = 数据竞争：
+    // 一个线程可能看到 initialized==true 却读到尚未写完的桶元数据，
+    // 落错 size class → 越界写）；静态池单线程，直接内联初始化。
+#ifndef KMM_V4_STATIC_POOL
+    if (KMM_V4_UNLIKELY(!kmm_v4_survivor_initialized())) {
+        kmm_v4_survivor_ensure_init();
+    }
+#else
+    if (KMM_V4_UNLIKELY(!kmm_v4_survivor_initialized())) {
         kmm_v4_survivor_lazy_init();
     }
+#endif
 
 #ifndef KMM_V4_STATIC_POOL
     // 快路径：TLS 最近桶。size 严格落在该档范围（> 上一档 && ≤ 本档）才命中，
@@ -1305,7 +1647,7 @@ static inline void* kmm_v4_alloc_global(size_t size) {
         int lb = g_survivor_alloc_bucket;
         if (KMM_V4_LIKELY(lb >= 0 && lb < KMM_V4_SLAB_BUCKETS)) {
             kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[lb];
-            if (KMM_V4_LIKELY(b->slots != NULL && size <= b->bucket_size &&
+            if (KMM_V4_LIKELY(kmm_v4_slab_level0_ready(b) && size <= b->bucket_size &&
                               (lb == 0 || size > kmm_v4_slab_bucket_size(lb - 1)))) {
                 void* p = kmm_v4_slab_alloc_from_bucket(b);
                 if (p) {
@@ -1330,7 +1672,7 @@ static inline void* kmm_v4_alloc_global(size_t size) {
                         return p;
                     }
                 }
-                // 仍满：清缓存，落慢路径（更大档 fallback / 页式）
+                // 仍满：清缓存，落慢路径（同档增长 / 页式）
                 g_survivor_alloc_bucket = -1;
             }
         }
@@ -1342,7 +1684,7 @@ static inline void* kmm_v4_alloc_global(size_t size) {
     if (idx >= 0) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[idx];
 #ifndef KMM_V4_STATIC_POOL
-        if (KMM_V4_UNLIKELY(b->slots == NULL)) {
+        if (KMM_V4_UNLIKELY(!kmm_v4_slab_level0_ready(b))) {
             if (kmm_v4_survivor_bucket_ensure(idx) != 0) {
                 return NULL;  // 桶懒分配失败
             }
@@ -1373,26 +1715,20 @@ static inline void* kmm_v4_alloc_global(size_t size) {
                 return p;
             }
         }
-        // 桶满：向更大档 fallback（避免高频分配直接落页式慢路径）
-        for (int j = idx + 1; j < KMM_V4_SLAB_BUCKETS; j++) {
-            kmm_slab_bucket_t* bj = &g_kmm_v4_survivor.buckets[j];
-            if (KMM_V4_UNLIKELY(bj->slots == NULL)) {
-                if (kmm_v4_survivor_bucket_ensure(j) != 0) continue;
-            }
-            void* pj = kmm_v4_slab_alloc_from_bucket(bj);
-            if (pj) {
-                g_survivor_alloc_bucket = j;
-                #ifdef KMM_V4_DEBUG
-                #if KMM_THREAD_SAFETY_LEVEL >= 1
-                KMM_ATOMIC_FETCH_ADD(g_kmm_v4_alloc_count, 1);
-                #else
-                g_kmm_v4_alloc_count++;
-                #endif
-                #endif
-                return pj;
+        // 仍满：**同档增长**——追加一个补充区(level)，对象留在精确 size class。
+        //
+        // 旧实现在这里"向更大档 fallback"：16B 的对象被塞进 32B/64B/…/1MB 档，
+        // 于是 5000 个 16B 对象占用 15.6MB（真实数据仅 80KB），并为 1MB 档
+        // memset 掉 256MB——比页式 malloc 还慢，且制造巨大内部碎片。
+        // 同档增长后：碎片消失，分配/释放都留在 slab 快路径。
+        if (kmm_v4_survivor_bucket_grow(idx) == 0) {
+            p = kmm_v4_slab_alloc_from_bucket(b);
+            if (p) {
+                g_survivor_alloc_bucket = idx;
+                return p;
             }
         }
-        // 全部更大档也满 → fallthrough 到页式（最终兜底）
+        // 增长失败（内存不足 / 达级数上限）→ fallthrough 到页式（精确大小兜底）
 #else
         // 桶满：静态池 fallthrough 到大对象 bump
 #endif
@@ -1447,21 +1783,29 @@ static inline int kmm_v4_survivor_debug_is_live(void* ptr) {
     if (ptr == NULL) return -1;
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
-        size_t slot = kmm_v4_slab_bucket_slot_of(b, ptr);
-        if (slot != SIZE_MAX) {
-            size_t word = slot / 64;
-            uint64_t bit = (uint64_t)1 << (slot % 64);
-            if ((__atomic_load_n(&b->bitmap[word], __ATOMIC_RELAXED) & bit) == 0) {
-                return 0; // 位图已清：flush 后确认释放
-            }
-            // 位图仍置位：查垃圾箱（延迟归还队列）
-            for (size_t g = 0; g < g_kmm_garbage_count; g++) {
-                if (g_kmm_garbage[g].bucket == i && g_kmm_garbage[g].slot == slot) {
-                    return 0; // 已 free、待 flush
-                }
-            }
-            return 1;
+        kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(b, ptr, 0);
+        if (hit.slot == SIZE_MAX) continue;
+        const size_t level = hit.level;
+        const size_t slot = hit.slot;
+        kmm_slab_level_t* lv = kmm_v4_slab_level(b, level);
+        size_t word = slot / 64;
+        uint64_t bit = (uint64_t)1 << (slot % 64);
+        if ((__atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED) & bit) == 0) {
+            return 0; // 位图已清：flush 后确认释放
         }
+#ifndef KMM_V4_STATIC_POOL
+        // 动态池：free 是**延迟归还**（进 TLS 垃圾箱，flush 时才清位图），
+        // 位图仍置位 → 还要查垃圾箱才能判定"已 free、待 flush"。
+        // 静态池：free 立即清位图，位图即真相源，无需查垃圾箱
+        //（静态池根本没有垃圾箱——它是动态池专有结构）。
+        for (size_t g = 0; g < g_kmm_garbage_count; g++) {
+            if (g_kmm_garbage[g].bucket == i && g_kmm_garbage[g].level == level &&
+                g_kmm_garbage[g].slot == slot) {
+                return 0; // 已 free、待 flush
+            }
+        }
+#endif
+        return 1;
     }
     return -1; // 页式对象/非幸存段：探针无法判定，视同存活
 }
@@ -1473,6 +1817,11 @@ static inline int kmm_v4_survivor_debug_is_live(void* ptr) {
 // 阈值 / 函数出口 rewind 触发（kmm_v4_survivor_flush）。
 // 静态池：保持 per-object bitmap 释放 + large bump 不可 free。
 static KMM_TLS int g_survivor_last_bucket = -1;
+#ifndef KMM_V4_STATIC_POOL
+// TLS 最近命中级：同一 size class 的补充区按级顺序分配/释放，
+// 命中缓存级可把"桶内定位"从 O(级数) 降到 O(1)。
+static KMM_TLS size_t g_survivor_last_level = 0;
+#endif
 
 #ifdef KMM_V4_STATIC_POOL
 static inline bool kmm_v4_survivor_free(void* ptr) {
@@ -1506,33 +1855,58 @@ static inline bool kmm_v4_survivor_free(void* ptr) {
         }
     }
     // 快速路径：最近命中桶（范围 + 槽位判定后入垃圾箱，内联 push）
+    // 绝大多数对象都在 level 0（初始区）——一条区间比较即可定位；只有
+    // "桶已增长出补充区"时才需要完整的多级定位。
     int last = g_survivor_last_bucket;
     if (KMM_V4_LIKELY(last >= 0 && last < KMM_V4_SLAB_BUCKETS)) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[last];
-        size_t slot = kmm_v4_slab_bucket_slot_of(b, ptr);
-        if (KMM_V4_LIKELY(slot != SIZE_MAX)) {
-            if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
-                kmm_v4_survivor_flush();
-            }
-            g_kmm_garbage[g_kmm_garbage_count].bucket = last;
-            g_kmm_garbage[g_kmm_garbage_count].slot = slot;
-            g_kmm_garbage_count++;
-            return true;
+        size_t slot = kmm_v4_slab_level0_slot(b, ptr);
+        size_t level = 0;
+        if (KMM_V4_UNLIKELY(slot == SIZE_MAX)) {
+            if (kmm_v4_slab_level_count(b) <= 1) goto survivor_free_scan;  // 无补充区 → 必不命中
+            kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(b, ptr, g_survivor_last_level);
+            if (hit.slot == SIZE_MAX) goto survivor_free_scan;
+            slot = hit.slot;
+            level = hit.level;
         }
+        if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
+            kmm_v4_survivor_flush();
+        }
+        g_kmm_garbage[g_kmm_garbage_count].bucket = (uint32_t)last;
+        g_kmm_garbage[g_kmm_garbage_count].level = (uint32_t)level;
+        g_kmm_garbage[g_kmm_garbage_count].slot = (uint32_t)slot;
+        g_kmm_garbage_count++;
+        g_survivor_last_level = level;
+        return true;
     }
+survivor_free_scan:
     // 慢路径：全扫所有 slab 桶（含大对象密档）
+    // 全局判定：没有任何桶长出补充区时，只判 level 0 即可（省每桶一次读）
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
-        size_t slot = kmm_v4_slab_bucket_slot_of(&g_kmm_v4_survivor.buckets[i], ptr);
-        if (slot != SIZE_MAX) {
-            g_survivor_last_bucket = i;
-            if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
-                kmm_v4_survivor_flush();
-            }
-            g_kmm_garbage[g_kmm_garbage_count].bucket = i;
-            g_kmm_garbage[g_kmm_garbage_count].slot = slot;
-            g_kmm_garbage_count++;
-            return true;
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        size_t slot = kmm_v4_slab_level0_slot(b, ptr);
+        size_t level = 0;
+        if (KMM_V4_UNLIKELY(slot == SIZE_MAX)) {
+            // 本桶此刻只有 level 0 → level 0 的判定是充分的（必不命中）。
+            // 必须读**本桶**的 level_count（原子、实时）：不能用"全局是否有
+            // 桶长出补充区"的快照——快照会在扫描期间过期，导致刚长出补充区
+            // 的桶被跳过 → 该桶里的对象 free 不到（槽位永久泄漏）。
+            if (kmm_v4_slab_level_count(b) <= 1) continue;
+            kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(b, ptr, 0);
+            if (hit.slot == SIZE_MAX) continue;
+            slot = hit.slot;
+            level = hit.level;
         }
+        g_survivor_last_bucket = i;
+        g_survivor_last_level = level;
+        if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
+            kmm_v4_survivor_flush();
+        }
+        g_kmm_garbage[g_kmm_garbage_count].bucket = (uint32_t)i;
+        g_kmm_garbage[g_kmm_garbage_count].level = (uint32_t)level;
+        g_kmm_garbage[g_kmm_garbage_count].slot = (uint32_t)slot;
+        g_kmm_garbage_count++;
+        return true;
     }
     // 动态池：不在任何桶 → 页式对象（登记表识别后释放，立即归还不延迟）
     return kmm_v4_survivor_paged_free(ptr);
@@ -1579,23 +1953,25 @@ static inline void kmm_v4_survivor_rewind(kmm_survivor_checkpoint_t cp) {
             g_kmm_garbage_count = 0;
             for (size_t i = 0; i < n; i++) {
                 kmm_slab_bucket_t* bk = &g_kmm_v4_survivor.buckets[g_kmm_garbage[i].bucket];
-                if (KMM_V4_UNLIKELY(bk->slots == NULL)) continue;  // 防御
+                size_t level = g_kmm_garbage[i].level;
+                if (KMM_V4_UNLIKELY(level >= KMM_V4_SLAB_MAX_LEVELS)) continue;  // 防御
+                kmm_slab_level_t* lv = kmm_v4_slab_level(bk, level);
+                if (KMM_V4_UNLIKELY(lv->slots == NULL)) continue;  // 防御
                 size_t slot = g_kmm_garbage[i].slot;
                 size_t word = slot / 64;
                 uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
-                uint64_t old = __atomic_load_n(&bk->bitmap[word], __ATOMIC_RELAXED);
+                uint64_t old = __atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED);
                 for (;;) {
                     uint64_t neu = old & ~bit;
-                    if (__atomic_compare_exchange_n(&bk->bitmap[word], &old, neu, 1,
+                    if (__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
                         break;
                     }
                 }
 #else
-                bk->bitmap[word] &= ~bit;
+                lv->bitmap[word] &= ~bit;
 #endif
-                if (bk->allocated > 0) bk->allocated--;
             }
         } else {
             kmm_v4_survivor_flush();
@@ -1604,11 +1980,33 @@ static inline void kmm_v4_survivor_rewind(kmm_survivor_checkpoint_t cp) {
 #endif
 }
 
+// 内部：某级已占用槽位数（从位图 popcount 推导——唯一真相源，无计数器漂移）
+static inline size_t kmm_v4_slab_level_used(const kmm_slab_level_t* lv) {
+    if (lv->slots == NULL || lv->bitmap == NULL) return 0;
+    const size_t words = (lv->slots_count + 63) / 64;
+    size_t used = 0;
+    for (size_t w = 0; w < words; w++) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+        uint64_t bits = __atomic_load_n(&lv->bitmap[w], __ATOMIC_RELAXED);
+#else
+        uint64_t bits = lv->bitmap[w];
+#endif
+        used += (size_t)__builtin_popcountll((unsigned long long)bits);
+    }
+    return used;
+}
+
 // survivor 段已用字节数（slab 桶已分配槽位；动态池无大对象区）
+// 从位图推导（逐 word popcount）：不依赖计数器，多线程下也不会漂移。
+// 成本 O(总槽位/64)——只在用量查询路径调用，不在分配热路径。
 static inline size_t kmm_v4_survivor_usage(void) {
     size_t slab_used = 0;
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
-        slab_used += g_kmm_v4_survivor.buckets[i].allocated * g_kmm_v4_survivor.buckets[i].bucket_size;
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        size_t lc = kmm_v4_slab_level_count(b);
+        for (size_t L = 0; L < lc; L++) {
+            slab_used += kmm_v4_slab_level_used(kmm_v4_slab_level(b, L)) * b->bucket_size;
+        }
     }
 #ifdef KMM_V4_STATIC_POOL
 #if KMM_THREAD_SAFETY_LEVEL >= 1
@@ -1626,7 +2024,11 @@ static inline size_t kmm_v4_survivor_available(void) {
     size_t slab_total = 0;
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
-        size_t slots = (b->slots_count > 0) ? b->slots_count : kmm_v4_slab_slots_for(b->bucket_size);
+        // 容量 = 各级槽位总数之和（桶满时增长，总容量随之上升）
+        size_t slots = b->total_slots;
+        if (slots == 0) {
+            slots = kmm_v4_slab_slots_for(b->bucket_size);
+        }
         slab_total += slots * b->bucket_size;
     }
 #ifdef KMM_V4_STATIC_POOL
@@ -2124,28 +2526,40 @@ static inline void kmm_v4_init_pool(size_t reserved) {
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         size_t bsize = bucket_sizes[i];
         g_kmm_v4_survivor.buckets[i].bucket_size = bsize;
-        g_kmm_v4_survivor.buckets[i].slots_count = KMM_V4_SLAB_SLOTS;
-        g_kmm_v4_survivor.buckets[i].allocated = 0;
-        g_kmm_v4_survivor.buckets[i].slots = g_kmm_v4_survivor_storage + slab_total;
-        slab_total += bsize * KMM_V4_SLAB_SLOTS;
-        memset(g_kmm_v4_survivor.buckets[i].bitmap, 0, sizeof(g_kmm_v4_survivor.buckets[i].bitmap));
+        g_kmm_v4_survivor.buckets[i].level0.slots = g_kmm_v4_survivor_storage + slab_total;
+        g_kmm_v4_survivor.buckets[i].level0_end =
+            g_kmm_v4_survivor.buckets[i].level0.slots + KMM_V4_SLAB_SLOTS * bsize;
 #if KMM_THREAD_SAFETY_LEVEL >= 1
-        __atomic_store_n(&g_kmm_v4_survivor.buckets[i].free_hint, 0, __ATOMIC_RELAXED);
+        // 静态池：预分配，直接就绪（原子发布：并发读者用 acquire 读）
+        __atomic_store_n(&g_kmm_v4_survivor.buckets[i].level0_state, 2, __ATOMIC_RELEASE);
 #else
-        g_kmm_v4_survivor.buckets[i].free_hint = 0;
+        g_kmm_v4_survivor.buckets[i].level0_state = 2;  // 静态池：预分配，直接就绪
+#endif
+        g_kmm_v4_survivor.buckets[i].level0.bitmap = g_kmm_v4_survivor.buckets[i].bitmap0;
+        g_kmm_v4_survivor.buckets[i].level0.slots_count = KMM_V4_SLAB_SLOTS;
+        g_kmm_v4_survivor.buckets[i].level_count = 1;
+        g_kmm_v4_survivor.buckets[i].cur_level = 0;
+        g_kmm_v4_survivor.buckets[i].total_slots = KMM_V4_SLAB_SLOTS;
+        slab_total += bsize * KMM_V4_SLAB_SLOTS;
+        memset(g_kmm_v4_survivor.buckets[i].bitmap0, 0,
+               sizeof(g_kmm_v4_survivor.buckets[i].bitmap0));
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+        __atomic_store_n(&g_kmm_v4_survivor.buckets[i].level0.free_hint, 0, __ATOMIC_RELAXED);
+#else
+        g_kmm_v4_survivor.buckets[i].level0.free_hint = 0;
 #endif
     }
     // 大对象区：slab 桶之后的剩余空间
     g_kmm_v4_survivor.large_base = g_kmm_v4_survivor_storage + slab_total;
     g_kmm_v4_survivor.large_capacity = KMM_V4_SURVIVOR_REGION_SIZE - slab_total;
     KMM_ATOMIC_STORE(g_kmm_v4_survivor.large_offset, 0);
-    g_kmm_v4_survivor.initialized = true;
+    kmm_v4_survivor_mark_initialized();
 }
 
 static inline void kmm_v4_destroy_pool(void) {
     KMM_ATOMIC_STORE(g_kmm_v4_offset, 0);
     KMM_ATOMIC_STORE(g_kmm_v4_survivor.large_offset, 0);
-    g_kmm_v4_survivor.initialized = false;
+    kmm_v4_survivor_mark_uninitialized();
 }
 #else
 void* kmm_v4_malloc(size_t size);

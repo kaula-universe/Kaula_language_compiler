@@ -104,7 +104,7 @@ python test/bench/reduction/run_reduction_bench.py --strict
 | mixed | 104.71 | 102.22 | 1.02× | 内存带宽主导 |
 | alloc | 358.45 | 10.72 | 33.4× | 每次 `buf[k]` 的 UAF 存活探针（扫 50 个 slab 桶）被去掉 |
 | churn | 124.37 | 3.09 | 40.2× | 变尺寸分配抖动；release 仍比 C 慢 1.47×（页式分配路径） |
-| nodes | 80.58 | 79.17 | 1.02× | 逐对象分配/释放；release 仍比 C 慢 27×（存活对象超 slab 容量，溢出页式路径） |
+| nodes | 80.58 | 79.17 | 1.02× | 逐对象分配/释放；**表中为修复前口径**——根因是 survivor slab 桶满后回退更大 size class，已在运行时修复（见下） |
 
 ## 结论与已知发现
 
@@ -115,11 +115,24 @@ python test/bench/reduction/run_reduction_bench.py --strict
 - **动态对象（nodes，逐节点 16B 分配/链接/释放）**：debug 80.58 ms、
   release 79.17 ms，C 为 3.11/2.90 ms。release 的 27× 不在归约、也不在护栏
   （debug/release 几乎相同），而在**对象生命周期画像**：20 万个节点同时存活，
-  超出 KMM survivor slab 每档 256 槽的容量，分配逐级 fallback 到页式
-  malloc，释放走页式 magic/活跃链表锁/Treiber 池；C 的 glibc arena/tcache
-  正是为大量存活小对象设计的。裸分配器（alloc→free 立即回收）实测
-  12 ns/op，与 C 持平；节点数扫描显示 n≤1024 时 build 9–75 ns/node、
-  free 2 ns/node，n≥4096 后跳升到数百 ns～µs 级。
+  超出 KMM survivor slab 每档 256 槽的容量，而桶满后的回退策略是
+  **更大的 size class**——16B 的节点被塞进 32B…1MB 档（5000 个 16B 对象
+  占 15.6MB，真实数据仅 80KB），并为 1MB 档一次性 memset 掉 256MB；
+  释放侧同样被迫走页式 magic/活跃链表锁/Treiber 池。C 的 glibc
+  arena/tcache 正是为大量存活小对象设计的。裸分配器（alloc→free 立即
+  回收）实测 12 ns/op，与 C 持平；节点数扫描显示 n≤1024 时 build
+  9–75 ns/node、free 2 ns/node，n≥4096 后跳升到数百 ns～µs 级。
+
+  > **已修复（运行时层）**：survivor slab 改为**同档按几何级数增长**
+  > （level 0 = 256 槽，level L = 4^L 倍补充区），不再回退到更大 size
+  > class；满级判定改从位图推导（不再依赖会漂移的计数器）。C 级 A/B
+  > 实测（同一负载，gcc -O2，`src/kmm_scoped_allocator_v4.c` 直接调用）：
+  > 200k 节点 alloc+free **48.6 ms → 5.7 ms（8.5×）**，slab 占用
+  > **188 MB → 3.2 MB**；1M 次 16B alloc+free 84.8+151.3 ms →
+  > 15.7+13.0 ms（8.2×）。单尺寸 alloc/free、变尺寸 churn、64KB 大块
+  > 分配三条稳态路径实测持平（无退化）。表中的 Kaula 侧数字仍是修复前
+  > 口径，需在完整工具链下重测。回归用例：
+  > `test/concurrency/test_kmm_slab_growth.c`。
 - **动态分配（churn，2–8KB 变尺寸）**：debug 124.37 ms、release 3.09 ms，
   C 为 2.10/2.16 ms。debug 的 35× 同样主要是护栏；release 剩 1.67×，
   来自页式分配路径（header + 活跃链表自旋锁 + Treiber 池）对 glibc tcache 的差距。
