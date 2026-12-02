@@ -1039,6 +1039,9 @@ slab 位图用 `KMM_V4_ALIGN64`（`__attribute__((aligned(8)))`）显式对齐�
 - **KMM V3 的 arena 子系统已移除**，相关开关保留为 `KMM_ENABLE_ARENA 0`，
   供后续版本复用。
 
+上述限制的**改进方案与优先级**见 [KMM V4 改进路线图](perf/KMM-v4-roadmap.md)
+（运行时 / 代码生成 / API 三条线，含可复现证据与落地顺序）。
+
 ---
 
 # 第 3 章 · 已知缺口

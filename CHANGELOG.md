@@ -144,6 +144,15 @@
   `KAULA_CONC_DEBUG=1` 时输出，诊断能力保留。`docs/core-runtime.md` §1.12 同步说明。
 
 ### Documentation
+- **KMM V4 改进路线图**（`docs/perf/KMM-v4-roadmap.md`）：把运行时、代码生成、
+  API 三条线尚未解决的问题收敛成一份带证据的待办清单（22 条，按影响×成本
+  排序，分 3 个 sprint 落地）。重点：分配失败无判空→池耗尽即 SIGSEGV；
+  slab 补充区永不回收→峰值即常驻；UAF 探针扫 50 个桶→debug 构建慢 33×
+  （实测探针 3.3~43.8 ns/次）；`realloc` 对池内指针静默丢数据；释放后不置
+  NULL→编译器无法发现二次释放；promote/free 类型集合不对称→struct 悬垂；
+  缺子树/arena 回收→指针树 workload OOM；`std.memory` 缺 size 查询 / OOM 策略 /
+  细粒度统计。文档同时修掉 `stdlib.json` 里 `kaula_scope_free` 的参数类型笔误
+  （`void()` → `void*`，与 C 侧实现对齐）。
 - **新增贡献指南与 AI Skill 体系**：根目录新增 `CONTRIBUTING.md`（统一面向人类与
   AI 贡献者的贡献规范，置顶 AI Skill 索引）；`skills/` 新增 4 个 AI 定制 skill——
   `kaula-ai-contribution.md`（AI 贡献总纲，强制入口）、`kaula-output-contract.md`

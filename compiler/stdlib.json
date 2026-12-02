@@ -579,7 +579,7 @@
     },
     "kaula_scope_free": {
       "args": [
-        "void()"
+        "void*"
       ]
     },
     "fast_alloc": {
