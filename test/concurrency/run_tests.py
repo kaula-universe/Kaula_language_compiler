@@ -235,6 +235,9 @@ def runtime_sources():
     kmm = SRC_DIR / "kmm_scoped_allocator_v4.c"
     if kmm.exists():
         sources.append(kmm)
+    kmm5 = SRC_DIR / "kmm5.c"
+    if kmm5.exists():
+        sources.append(kmm5)
     return sources
 
 

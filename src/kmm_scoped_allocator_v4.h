@@ -1079,6 +1079,8 @@ static inline void kmm_v4_survivor_mark_uninitialized(void) {
 }
 
 // 大对象区内存基址（slab 桶内存从 .c 中按需分配）
+// 对象大小查询：两种池口径都提供（slab 精确档 / 页式请求大小；未知=0）。
+extern size_t kmm_v4_size_of(const void* ptr);
 #ifdef KMM_V4_STATIC_POOL
 // 静态池：slab 桶 slots 内存 + 大对象区,统一从一块静态数组中划分
 extern uint8_t g_kmm_v4_survivor_storage[KMM_V4_SURVIVOR_REGION_SIZE];

@@ -33,6 +33,7 @@
 
 - [SOR Sub-structural Ownership](sor-system.md) - 所有权原语、分析流程、内存优化
 - [核心运行时](core-runtime.md) - 并发内核（conc fn lowering、IoDriver、阻塞车道、epoch 回收）与 KMM V4（slab / per-thread heap）
+- [KMM V5 兼容层](kmm5.md) - 源码零改动的 V5 API（Phase 1）：HEAP/SCOPE/release/size_of/realloc/region/stats
 - [KMM V4 改进路线图](perf/KMM-v4-roadmap.md) - 运行时 / 代码生成 / API 三条线的待办清单（含证据、设计要点与落地顺序）
 - [P3 返回链去逐对象提升 + TLAB 区域回收](perf/P3-chain-tlab-reclaim.md) - 链构造器识别、调用方接收者校验、TLAB 登记表与实测数据
 - [增量编译缓存](cache-system.md) - SHA-256 验证、原子写入、自动清理

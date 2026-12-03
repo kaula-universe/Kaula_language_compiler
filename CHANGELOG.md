@@ -10,6 +10,18 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 兼容层 Phase 1（源码零改动）**：新增 `src/kmm5.{h,c}` 与
+  `docs/kmm5.md`。`kmm5_alloc/alloc_zero/alloc_scope/release/discard/
+  size_of/realloc/scope_enter/scope_exit/flush/reset/stats/
+  set_oom_handler` 与独立 `kmm5_region_*`（malloc 后端 bump arena，
+  region_free 批量回收）。关键语义：不插 header、`kmm5_size_of` 查真实
+  大小（V4 新增 `kmm_v4_size_of`：slab 精确档 / 页式请求大小 / 未知=0）、
+  `kmm5_realloc` 已知大小精确复制、未知大小拒绝并诊断（R4/R6 第一步）、
+  OOM handler 可注册。旧 `kmm_v4_*` 签名与语义不变。
+  顺手修正 `stdlib.json` 中 `kmm_v4_free` / `kmm_v4_realloc` 的参数类型
+  笔误（`void()` → `void*`），并登记 `kmm5_*` 新 API。
+  测试：`test/concurrency/test_kmm5_api.c` 41 项断言全过；并发全量
+  35 用例全过；编译器 `go test ./...` 全绿。
 - **std.io.read_key：非阻塞单字节按键读取**：TUI / 游戏循环需要「这一帧没按键」
   与「输入结束」都返回 0，且下一帧还能继续读；原有 `read_char()` 走 `getchar`，
   在终端 `VTIME` 超时（`read(2)` 返回 0）后 stdio 会永久置 EOF 标志，之后按键

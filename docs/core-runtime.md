@@ -1041,6 +1041,7 @@ slab 位图用 `KMM_V4_ALIGN64`（`__attribute__((aligned(8)))`）显式对齐�
 
 上述限制的**改进方案与优先级**见 [KMM V4 改进路线图](perf/KMM-v4-roadmap.md)
 （运行时 / 代码生成 / API 三条线，含可复现证据与落地顺序）。
+V5 兼容层（`kmm5_*`，源码零改动）见 [KMM V5](kmm5.md)。
 
 ---
 

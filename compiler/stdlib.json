@@ -624,7 +624,7 @@
     },
     "kmm_v4_free": {
       "args": [
-        "void()"
+        "void*"
       ]
     },
     "kmm_v4_alloc": {
@@ -642,7 +642,7 @@
     },
     "kmm_v4_realloc": {
       "args": [
-        "void()",
+        "void*",
         "size_t"
       ],
       "return": "void()"
@@ -709,6 +709,65 @@
     "kmm_v4_total_usage": {
       "args": [],
       "return": "size_t"
+    },
+    "kmm5_alloc": {
+      "args": [
+        "size_t"
+      ],
+      "return": "void()",
+      "description": "KMM V5: allocate from HEAP (survivor slab/paged), supports kmm5_release"
+    },
+    "kmm5_alloc_zero": {
+      "args": [
+        "size_t"
+      ],
+      "return": "void()",
+      "description": "KMM V5: allocate zeroed from HEAP"
+    },
+    "kmm5_alloc_scope": {
+      "args": [
+        "size_t"
+      ],
+      "return": "void()",
+      "description": "KMM V5: allocate from SCOPE (bump/TLAB), reclaimed on scope exit"
+    },
+    "kmm5_release": {
+      "args": [
+        "void*"
+      ],
+      "return": "bool",
+      "description": "KMM V5: precise release of a HEAP object"
+    },
+    "kmm5_discard": {
+      "args": [
+        "void*"
+      ],
+      "description": "KMM V5: logical discard (scope semantics, no-op like kmm_v4_free)"
+    },
+    "kmm5_size_of": {
+      "args": [
+        "void*"
+      ],
+      "return": "size_t",
+      "description": "KMM V5: exact object size (0 = unknown)"
+    },
+    "kmm5_realloc": {
+      "args": [
+        "void*",
+        "size_t"
+      ],
+      "return": "void()",
+      "description": "KMM V5: realloc with exact copy; refuses unknown-size pointers"
+    },
+    "kmm5_scope_enter": {
+      "args": []
+    },
+    "kmm5_scope_exit": {
+      "args": []
+    },
+    "kmm5_flush": {
+      "args": [],
+      "description": "KMM V5: flush this thread's delayed-free garbage bin"
     }
   },
   "std.format": {

@@ -1518,6 +1518,35 @@ void kmm_v4_free(void* ptr) {
 }
 #endif
 
+// ==================== 对象大小查询（KMM V5 / R6） ====================
+// 语义：
+//   - 页式对象：返回 payload 请求大小（header 记录，精确）；
+//   - slab 槽位：返回所属桶的精确档尺寸（size class 即精确档，非向上取整）；
+//   - 主池 / TLAB / survivor large bump / 外部指针：返回 0（大小未知）。
+// 调用方契约：0 = "大小未知"，调用方不得据此复制（kmm5_realloc 拒绝）。
+size_t kmm_v4_size_of(const void* ptr) {
+    if (ptr == NULL) return 0;
+
+#ifndef KMM_V4_STATIC_POOL
+    // 页式对象必须先于 survivor_contains：页式对象不在任何 slab 桶内
+    //（与 kmm_v4_realloc 的判序一致）。
+    if (kmm_v4_survivor_paged_contains(ptr)) {
+        const kmm_v4_paged_hdr_t* hdr =
+            (const kmm_v4_paged_hdr_t*)((const uint8_t*)ptr - sizeof(kmm_v4_paged_hdr_t));
+        return hdr->size;
+    }
+#endif
+
+    if (!kmm_v4_survivor_contains(ptr)) return 0;
+    for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        if (kmm_v4_slab_bucket_contains(b, ptr)) {
+            return b->bucket_size;
+        }
+    }
+    return 0;
+}
+
 // 修复 #2：realloc 简化为 always-copy + 区间检查
 // 修复 #8：检查 ptr 是否在 pool 内
 __attribute__((used))
