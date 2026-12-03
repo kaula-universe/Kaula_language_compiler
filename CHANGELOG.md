@@ -10,6 +10,12 @@
 ## [Unreleased]
 
 ### Added
+- **KMM 内存占用对比基准**：新增 `test/bench/kmm5/memory_usage.c`——
+  V4 heap / V5 heap / V5 region / scope bump 四口径 RSS 实测（2×10⁵ 个
+  128B 写满对象 × 20 轮，每场景独立进程）。结论：V5 heap 与 V4 内存
+  行为逐字节一致（x1.83，源于 4^L 几何增长过冲，非元数据）；region
+  峰值 x1.00 且归还 OS（残留 0.3 MB）；heap 路径释放不归还（slab 补充
+  区常驻）。数据与根因分析见 `docs/kmm5.md` §5.1。
 - **KMM V5 Phase 2–5 落地（仍源码零改动）**：
   - **Phase 2 / 5（span 登记表）**：新增 `kmm_v4_span_locate`——每个 slab
     level（level0/补充区）按基址有序登记 `[base,end)`，指针→桶/级定位从

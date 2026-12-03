@@ -114,6 +114,34 @@ V4 口径取自 `docs/perf/KMM-v4-roadmap.md` 的实测表。
 | region/arena | 无 | `kmm5_region_*` 独立 bump arena，整批回收 |
 | 旧源码 | — | **零改动兼容** |
 
+### 5.1 内存占用对比（本机实测）
+
+基准：2×10⁵ 个 128B 对象（payload 24.4 MB，全部 memset 写满），20 轮 churn，
+每场景独立进程，RSS 取 `/proc/self/statm`。工具：`test/bench/kmm5/memory_usage.c`。
+
+| 场景 | 在途峰值 | 开销倍率 | 全释放后残留 |
+|---|---:|---:|---:|
+| V4 heap（alloc_global/survivor_free） | +44.6 MB | **x1.83** | **+43.2 MB（常驻）** |
+| V5 heap（kmm5_alloc/release，同一后端） | +44.6 MB | **x1.83** | **+43.2 MB（常驻）** |
+| V5 region（kmm5_region_* 批量回收） | +24.5 MB | **x1.00** | **+0.3 MB（归还）** |
+| V5 scope bump（kmm5_scope_enter/exit） | +24.6 MB | **x1.01** | 段常驻，复用不增长 |
+| 对照：glibc malloc 同负载 | +29.7 MB | x1.19 | 归还（trim） |
+
+关键结论：
+
+1. **V5 heap 与 V4 内存行为逐字节一致**——V5 API 是 V4 后端之上的路由层，
+   不引入额外元数据（per-slot fmark 1B + bitmap 均已计入 V4 口径）。
+2. **x1.83 的开销不是 per-object 元数据，而是几何增长过冲**：128B 桶按
+   4^L 增长（256→1k→4k→16k→65k→262k 槽），装 2×10⁵ 对象实际预留
+   3.49×10⁵ 槽（43.6 MB）。过冲上界为 x4，实测 x1.75–1.83。这是 V4
+   「桶满同档增长」的固有代价，V5 兼容层不改变它。
+3. **heap 路径释放不归还**：2×10⁵ 对象全部 release 后 RSS 仍 +43.2 MB
+   （slab 补充区永不收缩）——这是 V4 已知边界，兼容版保持。
+4. **region 是当前唯一能把内存还给 OS 的路径**：峰值即真实 live set
+   （x1.00），region_free 后残留 0.3 MB，20 轮零增长。
+5. 改进方向（后续版本，不破坏兼容）：增长因子 4^L → 2^L（过冲上界
+   x4 → x2），或按 span 粒度（如 4 MB）分块增长 + 空块归还。
+
 ## 6. 测试
 
 - `test/concurrency/test_kmm5_api.c`：41 项断言全过（release/debug 口径同源）。
