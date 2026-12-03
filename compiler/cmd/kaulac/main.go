@@ -5283,7 +5283,7 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 	// spend_call.o 按需链接：只有程序用了 spend 语法才加（见下方 UsesSpend 判断）。
 	// 裸机模式用 _fs 后缀的独立产物：KMM 的静态池/无 libc 变体与托管版不是同一个 .o，
 	// 共用缓存路径会互相覆盖（先编裸机再跑普通程序，就会链接到没有 calloc 的版本）。
-	runtimeObjs := []string{"kmm_v4.o", "allocator.o"}
+	runtimeObjs := []string{"kmm_v4.o", "kmm5.o", "allocator.o"}
 	if isFreestanding {
 		// 裸机只需要 KMM（见下方循环的跳过逻辑）
 		runtimeObjs = []string{"kmm_v4_fs.o"}
@@ -5298,6 +5298,7 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 			oName string
 		}{
 			{"kmm_scoped_allocator_v4.c", "kmm_v4.o"},
+			{"kmm5.c", "kmm5.o"},
 			{"allocator.c", "allocator.o"},
 		}
 

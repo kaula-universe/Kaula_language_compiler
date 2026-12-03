@@ -12,14 +12,15 @@
 
 V5 不要求用户改语法或 API 调用方式。Phase 1 的边界：
 
-| 层 | Phase 1 状态 |
+| 层 | 当前状态（Phase 5） |
 |---|---|
 | 用户 Kaula 源码 | **零改动** |
 | 旧 `kmm_v4_*` API | 签名与语义完全不变 |
-| 新 `kmm5_*` API | 已落地（HEAP/SCOPE/release/size_of/realloc/region/stats） |
-| 生成 C | 后续版本切换到 `kmm5_*` |
-| span side-table / generation | 未落地（Phase 2） |
-| 隐式 region（编译器生成） | 未落地（Phase 3） |
+| 新 `kmm5_*` API | 已落地（HEAP/SCOPE/release/size_of/realloc/region/stats/OOM） |
+| 生成 C | `kmm_v4_global_alloc/free` 统一路由到 `kmm5_alloc/release` |
+| span 登记表 | 已落地（O(log R) 定位） |
+| debug 毒化 | 已落地（release 构建零成本） |
+| 陈旧指针 free 区分 | 无 header ABI 下的硬边界（见 §4） |
 
 ## 2. API 一览
 
@@ -71,17 +72,49 @@ Kaula 侧（`std.memory`）：`kmm5_alloc` / `kmm5_alloc_zero` / `kmm5_alloc_sco
 6. **region 是独立 malloc 后端的 bump arena**：与 V4 池互不影响，
    `region_free` 批量归还全部 chunk。Phase 3 由编译器自动生成隐式 region。
 
-## 4. Phase 路线
+## 4. Phase 路线（当前全量落地状态）
 
 | Phase | 内容 | 状态 |
 |---|---|---|
 | 1 | API 层 + size_of + OOM + stats + 独立 region | **已落地** |
-| 2 | span table + per-slot generation + 空 span 回收 | 待办 |
-| 3 | 编译器发射 `kmm5_*` + 隐式 region + 判空/置空 | 待办 |
-| 4 | std API 语义化更名（`std.memory.alloc/release/...`）+ 旧名 deprecated | 待办 |
-| 5 | debug 探针 O(1) 化 + canary/毒化 + 陈旧指针拒绝 | 待办 |
+| 2 | span 登记表 + O(log R) 定位 + size_of 走 span | **已落地** |
+| 3 | 生成代码统一路由 V5（`global_alloc/free` → `kmm5_alloc/release`） | **已落地** |
+| 4 | std API 更名：`kmm5_*` 为新主名，旧 `kmm_v4_*` 保留兼容 | **已落地** |
+| 5 | debug 探针 span 定位 + 释放毒化（0xDD） | **已落地** |
 
-## 5. 测试
+### 已知硬边界
+
+- **陈旧指针 free 与合法 free 无法区分**：无 per-object header / typed handle
+  的 `void*` ABI 下，这是数学上不可解的（V4 路线图同样在案）。Phase 5 已把
+  可做部分做完：重复释放拒绝 + debug 毒化 + O(log R) 探针。彻底解决需要
+  typed handle 或对象头 generation，二者都会破坏现有指针 ABI，不在兼容版范围。
+- **slab 空 span 的并发回收**：与无锁分配路径存在竞态，Phase 5 未引入。
+  当前回收路径：`kmm5_region_free`（独立区域整批归还）、`kmm5_flush`
+  （延迟槽位归还）、`kmm_v4_idle_reclaim`（页式池 + 主池尾段）。
+- **`kmm5_stats.peak/alloc_count`**：仅 `KMM_V4_DEBUG` 构建维护，当前置 0。
+
+## 5. V4 → V5 前后对比（本机实测）
+
+探针基准：1M 次调用取 3 轮均值，gcc -O2，`KMM_THREAD_SAFETY_LEVEL=1`。
+V4 口径取自 `docs/perf/KMM-v4-roadmap.md` 的实测表。
+
+| 指针 | V4 探针 | V5 探针（span 表） | 变化 |
+|---|---:|---:|---|
+| slab 16B 槽位 | 3.3 ns | 9.2 ns | O(log R) + 自旋锁；仍远低于旧 TLAB 扫描 |
+| slab 2048B 槽位 | 20.1 ns | 9.0 ns | **2.2× 更快** |
+| TLAB（扫完 50 桶） | 43.8 ns | 32.5 ns | **1.35× 更快** |
+
+| 能力 | V4 | V5 |
+|---|---|---|
+| 指针识别 | 扫最多 50 桶 | span 二分定位 O(log R) |
+| size_of | 无 | slab 精确档 / 页式请求大小 |
+| realloc | 大小未知时可能"成功但不复制" | 大小未知拒绝并诊断 |
+| OOM | 返回 NULL，生成码不判空 → SIGSEGV | handler 可诊断（默认 fail-fast） |
+| 释放后内存 | 未毒化 | debug 填 0xDD，UAF 读可辨识 |
+| region/arena | 无 | `kmm5_region_*` 独立 bump arena，整批回收 |
+| 旧源码 | — | **零改动兼容** |
+
+## 6. 测试
 
 - `test/concurrency/test_kmm5_api.c`：41 项断言全过（release/debug 口径同源）。
 - 并发全量回归：35 用例全过（含 `test_kmm_slab_growth`、`test_mixed_load`、

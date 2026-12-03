@@ -147,7 +147,8 @@ void* kmm_v4_alloc_aligned(size_t size, size_t alignment);
  */
 #if defined(KMM_SCOPED_ALLOCATOR_V4_H)
 static inline void* kmm_v4_global_alloc(size_t size) {
-    return kmm_v4_alloc_global(size);
+    /* V5 路由：统一走 kmm5_alloc（HEAP），OOM 可经 kmm5_set_oom_handler 诊断 */
+    return kmm5_alloc(size);
 }
 #else
 void* kmm_v4_global_alloc(size_t size);
@@ -164,7 +165,8 @@ void* kmm_v4_global_alloc(size_t size);
  */
 #if defined(KMM_SCOPED_ALLOCATOR_V4_H)
 static inline bool kmm_v4_global_free(void* ptr) {
-    return kmm_v4_survivor_free(ptr);
+    /* V5 路由：精确释放走 kmm5_release（与 kmm_v4_survivor_free 同语义） */
+    return kmm5_release(ptr);
 }
 #else
 bool kmm_v4_global_free(void* ptr);

@@ -10,6 +10,24 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 Phase 2–5 落地（仍源码零改动）**：
+  - **Phase 2 / 5（span 登记表）**：新增 `kmm_v4_span_locate`——每个 slab
+    level（level0/补充区）按基址有序登记 `[base,end)`，指针→桶/级定位从
+    扫 50 桶降为 O(log R)；`kmm_v4_size_of` 与 debug UAF 探针优先走 span 表。
+    实测：slab 2048B 探针 20.1→9.0 ns，TLAB 43.8→32.5 ns（slab 16B 因
+    自旋锁 3.3→9.2 ns，仍远低于旧 TLAB 扫描）。
+  - **Phase 5（debug 毒化）**：debug 构建下 slab free 时把槽位填 0xDD，
+    UAF 读可辨识；release 构建编译为空、零成本。
+  - **Phase 3（V5 路由）**：`kmm_v4_global_alloc/free` 在 memory.h/memory.c
+    统一路由到 `kmm5_alloc/release`——生成代码无需改名即走 V5 入口，OOM
+    可经 `kmm5_set_oom_handler` 诊断；旧 ABI 签名/语义不变。
+  - **Phase 4（上层 API 更名）**：`kmm5_*` 为 std.memory 新主名（已登记
+    stdlib.json），旧 `kmm_v4_*` 保留兼容。
+  - kaulac：hosted 运行时链接清单补齐 `kmm5.o`（`kmm_v4_global_*` 路由
+    后的符号依赖）；freestanding 仍不编 kmm5（malloc 后端）。
+  - 文档：`docs/kmm5.md` 更新 Phase 状态、V4→V5 前后对比与硬边界
+    （无 header ABI 下陈旧指针 free 数学上不可区分；slab 空 span 并发
+    回收与无锁分配竞态，未强行引入）。
 - **KMM V5 兼容层 Phase 1（源码零改动）**：新增 `src/kmm5.{h,c}` 与
   `docs/kmm5.md`。`kmm5_alloc/alloc_zero/alloc_scope/release/discard/
   size_of/realloc/scope_enter/scope_exit/flush/reset/stats/

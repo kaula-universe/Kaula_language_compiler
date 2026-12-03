@@ -276,6 +276,83 @@ void kmm_v4_survivor_ensure_init(void) {
 #endif
 }
 
+// ==================== Span 登记表（KMM V5 Phase 2/5） ====================
+// 目标：把"指针 → slab 桶/级"的识别从 O(桶数) 降到 O(log R)。
+// 每个已分配的 slab level（level0 或补充区）登记一条 [base,end) 区间；
+// 区间只增不删（slot 内存永不搬移），查询用二分定位。
+// 用途：debug UAF 探针 / kmm_v4_size_of / 后续 V5 side-table 定位。
+// 并发：登记/查询都走自旋锁（登记罕见、查询是 debug 路径，可接受）。
+typedef struct kmm_v4_span_entry {
+    uint8_t* base;
+    uint8_t* end;         // base + slots * bucket_size
+    int      bucket_idx;
+    size_t   level_idx;
+} kmm_v4_span_entry_t;
+
+static kmm_v4_span_entry_t* g_kmm_v4_spans = NULL;
+static size_t g_kmm_v4_span_count = 0;
+static size_t g_kmm_v4_span_cap = 0;
+static KMM_ATOMIC_TYPE g_kmm_v4_span_lock = 0;
+
+static void kmm_v4_span_lock(void) {
+    while (KMM_V4_UNLIKELY(__atomic_exchange_n(&g_kmm_v4_span_lock, 1, __ATOMIC_ACQUIRE) != 0)) {
+        while (__atomic_load_n(&g_kmm_v4_span_lock, __ATOMIC_RELAXED) != 0) { }
+    }
+}
+static void kmm_v4_span_unlock(void) {
+    __atomic_store_n(&g_kmm_v4_span_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void kmm_v4_span_register(uint8_t* base, size_t bytes, int bucket_idx, size_t level_idx) {
+    if (base == NULL || bytes == 0) return;
+    kmm_v4_span_lock();
+    if (g_kmm_v4_span_count == g_kmm_v4_span_cap) {
+        size_t ncap = g_kmm_v4_span_cap == 0 ? 64 : g_kmm_v4_span_cap * 2;
+        kmm_v4_span_entry_t* ns = (kmm_v4_span_entry_t*)realloc(g_kmm_v4_spans, ncap * sizeof(*ns));
+        if (ns == NULL) {
+            kmm_v4_span_unlock();
+            return; // 登记失败仅退化为旧扫描路径，不影响正确性
+        }
+        g_kmm_v4_spans = ns;
+        g_kmm_v4_span_cap = ncap;
+    }
+    // 按基址有序插入（保持二分不变量）
+    size_t lo = 0, hi = g_kmm_v4_span_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (g_kmm_v4_spans[mid].base < base) lo = mid + 1; else hi = mid;
+    }
+    memmove(&g_kmm_v4_spans[lo + 1], &g_kmm_v4_spans[lo],
+            (g_kmm_v4_span_count - lo) * sizeof(*g_kmm_v4_spans));
+    g_kmm_v4_spans[lo].base = base;
+    g_kmm_v4_spans[lo].end = base + bytes;
+    g_kmm_v4_spans[lo].bucket_idx = bucket_idx;
+    g_kmm_v4_spans[lo].level_idx = level_idx;
+    g_kmm_v4_span_count++;
+    kmm_v4_span_unlock();
+}
+
+// 二分定位：命中返回 1 并输出桶/级；未命中返回 0。
+int kmm_v4_span_locate(const void* ptr, int* bucket_idx, size_t* level_idx) {
+    const uint8_t* p = (const uint8_t*)ptr;
+    int found = 0;
+    int bi = -1;
+    size_t li = 0;
+    kmm_v4_span_lock();
+    size_t lo = 0, hi = g_kmm_v4_span_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        const kmm_v4_span_entry_t* e = &g_kmm_v4_spans[mid];
+        if (p < e->base) hi = mid;
+        else if (p >= e->end) lo = mid + 1;
+        else { bi = e->bucket_idx; li = e->level_idx; found = 1; break; }
+    }
+    kmm_v4_span_unlock();
+    if (found && bucket_idx) *bucket_idx = bi;
+    if (found && level_idx) *level_idx = li;
+    return found;
+}
+
 // 懒分配指定桶的初始区(level 0)槽位内存（首次使用时才分配，50 档不全预分配）
 // 线程安全：**状态位 + CAS 独占准备权**（不是"load 后 store"的双检——
 // 那种写法下两个线程会各 malloc 一块槽位内存并互相覆盖对方的指针，
@@ -322,6 +399,7 @@ int kmm_v4_survivor_bucket_ensure(int idx) {
     // 因此一定看到"slots / end / 位图"三者一致。
     b->level0.slots = (uint8_t*)p;
     b->level0_end = (uint8_t*)p + bytes;
+    kmm_v4_span_register((uint8_t*)p, bytes, idx, 0);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
     __atomic_store_n(&b->level0_state, 2, __ATOMIC_RELEASE);
 #else
@@ -442,6 +520,7 @@ int kmm_v4_survivor_bucket_grow(int idx) {
     lv->fmark = fm;
     lv->slots_count = slots;
     lv->free_hint = 0;
+    kmm_v4_span_register(mem, bytes, idx, lc);
     b->total_slots += slots;
     // 发布：先填完描述符，再发布级数（release）
     kmm_v4_slab_set_level_count(b, lc + 1);
@@ -1538,6 +1617,15 @@ size_t kmm_v4_size_of(const void* ptr) {
 #endif
 
     if (!kmm_v4_survivor_contains(ptr)) return 0;
+
+#ifndef KMM_V4_STATIC_POOL
+    // V5 span 登记表：O(log R) 定位，未命中再退回逐桶扫描（静态池/旧路径）
+    int bi = -1;
+    size_t li = 0;
+    if (kmm_v4_span_locate(ptr, &bi, &li)) {
+        return g_kmm_v4_survivor.buckets[bi].bucket_size;
+    }
+#endif
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
         if (kmm_v4_slab_bucket_contains(b, ptr)) {

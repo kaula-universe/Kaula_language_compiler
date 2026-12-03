@@ -68,11 +68,13 @@ void* kmm_v4_alloc_aligned(size_t size, size_t alignment) {
  * kmm 头生效），因此这里导出可链接符号：委托 kmm 头的实现。生成的 C TU 若
  * 已展开 kmm 头，则由 memory.h 的 static inline 版本接管（热路径内联）。 */
 void* kmm_v4_global_alloc(size_t size) {
-    return kmm_v4_alloc_global(size);
+    /* V5 路由：统一走 kmm5_alloc（HEAP），OOM 可经 kmm5_set_oom_handler 诊断 */
+    return kmm5_alloc(size);
 }
 
 bool kmm_v4_global_free(void* ptr) {
-    return kmm_v4_survivor_free(ptr);
+    /* V5 路由：精确释放走 kmm5_release（与 kmm_v4_survivor_free 同语义） */
+    return kmm5_release(ptr);
 }
 
 /* ============================================================================

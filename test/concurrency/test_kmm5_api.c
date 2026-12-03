@@ -99,7 +99,11 @@ static void test_release_semantics(void) {
     void* p = kmm5_alloc(32);
     ASSERT_TRUE(p != NULL, "alloc(32) 失败");
     ASSERT_TRUE(kmm5_release(p), "首次 release 应成功");
+    /* debug 构建默认 abort；本用例要断言"拒绝"语义本身 */
+    int saved_abort = kmm_v4_double_free_abort;
+    kmm_v4_double_free_abort = 0;
     ASSERT_TRUE(!kmm5_release(p), "重复 release 应被拒绝");
+    kmm_v4_double_free_abort = saved_abort;
 
     /* 外部指针不属于 survivor 段 */
     void* ext = malloc(64);

@@ -992,6 +992,18 @@ static inline void kmm_v4_slab_clear_freed(kmm_slab_level_t* lv, size_t slot) {
 #endif
 }
 
+// V5 Phase 5：debug 构建下释放时毒化槽位（0xDD），UAF 读会看到可辨识填充；
+// 下次分配由 alloc 侧按需写内容覆盖。release 构建零成本（编译为空）。
+static inline void kmm_v4_slab_debug_poison(kmm_slab_level_t* lv, size_t slot, size_t bucket_size) {
+#if KMM_V4_DEBUG_MODE
+    if (lv->slots != NULL) {
+        memset(lv->slots + slot * bucket_size, 0xDD, bucket_size);
+    }
+#else
+    (void)lv; (void)slot; (void)bucket_size;
+#endif
+}
+
 // Slab 桶。**热区分区**是刻意的：释放路径在桶缓存未命中时会扫全部 50 个桶，
 // 每次扫描只应碰每个桶的第一条 cache line——桶若摊得太宽（级描述符内联
 // 在桶里），扫描就会退化成 L2 往返（50 桶 × 7 行 = 22KB，装不进 L1）。
@@ -1081,6 +1093,8 @@ static inline void kmm_v4_survivor_mark_uninitialized(void) {
 // 大对象区内存基址（slab 桶内存从 .c 中按需分配）
 // 对象大小查询：两种池口径都提供（slab 精确档 / 页式请求大小；未知=0）。
 extern size_t kmm_v4_size_of(const void* ptr);
+// span 登记表定位（O(log R)）：命中返回 1 并输出桶/级；未命中返回 0。
+extern int kmm_v4_span_locate(const void* ptr, int* bucket_idx, size_t* level_idx);
 #ifdef KMM_V4_STATIC_POOL
 // 静态池：slab 桶 slots 内存 + 大对象区,统一从一块静态数组中划分
 extern uint8_t g_kmm_v4_survivor_storage[KMM_V4_SURVIVOR_REGION_SIZE];
@@ -1907,6 +1921,29 @@ static inline void* kmm_v4_alloc_global(size_t size) {
 // 才能即时检测已释放槽位。
 static inline int kmm_v4_survivor_debug_is_live(void* ptr) {
     if (ptr == NULL) return -1;
+
+    // V5 span 登记表：O(log R) 定位（替代扫 50 桶），未命中再退回扫描
+#ifndef KMM_V4_STATIC_POOL
+    int bi = -1;
+    size_t li = 0;
+    if (kmm_v4_span_locate(ptr, &bi, &li)) {
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[bi];
+        kmm_slab_level_t* lv = kmm_v4_slab_level(b, li);
+        size_t slot = (size_t)(((uint8_t*)ptr - lv->slots) / b->bucket_size);
+        size_t word = slot / 64;
+        uint64_t bit = (uint64_t)1 << (slot % 64);
+        if ((__atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED) & bit) == 0) {
+            return 0;
+        }
+#ifndef KMM_V4_STATIC_POOL
+        if (kmm_v4_slab_is_freed(lv, slot)) {
+            return 0;
+        }
+#endif
+        return 1;
+    }
+#endif /* !KMM_V4_STATIC_POOL */
+
     for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
         kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
         kmm_slab_hit_t hit = kmm_v4_slab_bucket_locate(b, ptr, 0);
@@ -2002,6 +2039,7 @@ static inline bool kmm_v4_survivor_free(void* ptr) {
                 return false;
             }
             kmm_v4_slab_set_freed(lv, slot);
+            kmm_v4_slab_debug_poison(lv, slot, b->bucket_size);
         }
         if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
             kmm_v4_survivor_flush();
@@ -2041,6 +2079,7 @@ survivor_free_scan:
                 return false;
             }
             kmm_v4_slab_set_freed(lv, slot);
+            kmm_v4_slab_debug_poison(lv, slot, b->bucket_size);
         }
         if (KMM_V4_UNLIKELY(g_kmm_garbage_count >= KMM_V4_GARBAGE_CAP)) {
             kmm_v4_survivor_flush();
