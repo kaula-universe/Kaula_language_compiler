@@ -142,7 +142,37 @@ V4 口径取自 `docs/perf/KMM-v4-roadmap.md` 的实测表。
 5. 改进方向（后续版本，不破坏兼容）：增长因子 4^L → 2^L（过冲上界
    x4 → x2），或按 span 粒度（如 4 MB）分块增长 + 空块归还。
 
-## 6. 测试
+## 6. CLBG binary-trees 实战：V4 指针形态 vs V5 region 形态 vs C
+
+`test/bench/clbg/kaula/binary_trees_ptr_v5.kl`：标准递归指针树，每棵树一个
+`kmm5_region`，树用完 `region_free` 整批回收（替代 C 参考的递归 DeleteTree）。
+checksum 与 C 参考逐字节一致（N=10/16/18/21 全验）。3 轮取中位，clang/gcc -O3。
+
+| 实现 | N | wall | peak RSS | 说明 |
+|---|---|---:|---:|---|
+| Kaula V4 指针形态（弃树不回收） | 21 | 5.97 s | **4.06 GB** | 全程不回收，线性累积 |
+| Kaula V4 指针形态 | 20 | 3.24 s | 2.03 GB | 同上 |
+| Kaula V4 指针形态 | 16 | 0.05 s | 10.6 MB | — |
+| **Kaula V5 region 形态** | 21 | **3.16 s** | **133 MB** | **内存 x1/30，快 1.9×** |
+| Kaula V5 region 形态 | 18 | 0.34 s | 18.6 MB | — |
+| C 参考（gcc，递归 malloc/free） | 21 | 22.2 s | 264 MB | 每节点 malloc+递归 free |
+
+结论：
+
+1. **V5 region 让指针树形态首次在标准参数 N=21 下可用**：4.06 GB → 133 MB。
+   （注：V4 指针形态的 17GB/OOM 数据是旧版行为；本轮实测 V4 经历
+   所有权回收修复后驻留降至 ~4GB，但仍是"只增不减"模型。）
+2. **V5 比 C 参考快 7×**：C 每节点 malloc + 递归 free（~1700 万次分配/释放），
+   V5 region 是 bump 分配 + O(chunk) 批量回收——CLBG binary-trees 正是
+   region 模型的最佳场景。
+3. 相对 V4 还快 1.9×：弃树路径从"逐节点 survivor_free"变为 region 整批归还。
+
+编译器侧配套改动：`kmm5_alloc_in` 及"返回 region 内存的函数"在 SOR 中按
+region 所有权处理（不 promote、不 deep-free、不 per-object free）——
+接收 region 返回值的变量自动豁免 promote/deepfree，防止对已 region_free
+内存的悬垂回收。
+
+## 7. 测试
 
 - `test/concurrency/test_kmm5_api.c`：41 项断言全过（release/debug 口径同源）。
 - 并发全量回归：35 用例全过（含 `test_kmm_slab_growth`、`test_mixed_load`、

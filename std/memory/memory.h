@@ -173,6 +173,24 @@ bool kmm_v4_global_free(void* ptr);
 #endif
 
 /* ============================================================================
+ * KMM V5 region API（stdlib 桥接）
+ * region 是独立 bump arena（malloc 后端），region_free 一次性回收全部内存，
+ * 是"对象树/子树生命周期"的批量回收入口。
+ * ============================================================================ */
+/* KMM V5 region API（stdlib 桥接）。
+ * kmm5.h 已在本头文件顶部 include，提供真实声明（kmm5_region_t*）；
+ * 此处仅做 void* 形态的薄包装，方便生成代码以不透明句柄调用。 */
+static inline void* kaula_region_new(void) {
+    return (void*)kmm5_region_new();
+}
+static inline void* kaula_region_alloc(size_t size, void* region) {
+    return kmm5_alloc_in(size, (kmm5_region_t*)region);
+}
+static inline void kaula_region_free(void* region) {
+    kmm5_region_free((kmm5_region_t*)region);
+}
+
+/* ============================================================================
  * 作用域管理
  * ============================================================================ */
 

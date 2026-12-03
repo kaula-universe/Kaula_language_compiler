@@ -127,3 +127,4 @@ scratch/
 core.*
 # kaulac arcade：编译日志与游戏存档（本机运行产物）
 .kaula/
+test/bench/clbg/cache/

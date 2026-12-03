@@ -460,7 +460,14 @@ type CodeGenerator struct {
 	// exportedFuncNames: export 函数名集合
 	externFuncNames  map[string]bool
 	externOriginVars map[string]bool
-	varOrigins       map[string]string
+	// regionAllocVars: 由 kmm5_alloc_in（V5 region bump）分配的变量。
+	// 内存归 region 整批所有，region_free 时统一回收——对 SOR 完全豁免：
+	// 不 promote、不 per-object free，返回/传参都无需处理。
+	regionAllocVars map[string]bool
+	// regionReturnFuncs: 返回值来自 region 分配的函数——其返回指针同样
+	// 归调用方传入的 region 所有，接收变量按 regionAllocVars 语义处理。
+	regionReturnFuncs map[string]bool
+	varOrigins      map[string]string
 	promotedVars     map[string]bool
 	// ownedObjVars: 本作用域内由类构造函数新建的对象（`Elem e = Elem()`）。
 	// 这类对象归当前作用域所有，一旦把指针交给可能长期持有的被调方
@@ -1562,6 +1569,33 @@ func (cg *CodeGenerator) RecordVarOriginFromAST(name string, expr ast.Expression
 	if fnName == "kmm_v4_global_alloc" || fnName == "kmm_v4_alloc_global" {
 		cg.MarkSurvivorOrigin(name)
 	}
+	// KMM V5：HEAP 直接分配（kmm5_alloc/alloc_zero），与 kmm_v4_global_alloc
+	// 同语义——已落在 survivor，无需 promote；不并入 kmmAllocFuncs，
+	// 理由同上（保持用户显式 kmm5_release 的回收判定不受影响）。
+	if fnName == "kmm5_alloc" || fnName == "kmm5_alloc_zero" {
+		cg.MarkSurvivorOrigin(name)
+	}
+	// KMM V5 region：内存归 region 整批所有（region_free 一次性回收），
+	// 对 SOR 完全不透明——不 promote、不 per-object free，指针可安全返回。
+	if fnName == "kmm5_alloc_in" {
+		cg.externOriginVars[name] = true
+		cg.varOrigins[name] = OriginExtern
+		if cg.regionAllocVars == nil {
+			cg.regionAllocVars = make(map[string]bool)
+		}
+		cg.regionAllocVars[name] = true
+		return
+	}
+	// KMM V5：函数返回 region 内存——接收变量与直接 region 分配同语义。
+	if cg.IsRegionReturnFunc(fnName) {
+		cg.externOriginVars[name] = true
+		cg.varOrigins[name] = OriginExtern
+		if cg.regionAllocVars == nil {
+			cg.regionAllocVars = make(map[string]bool)
+		}
+		cg.regionAllocVars[name] = true
+		return
+	}
 	// 类实例构造（`Elem e = Elem()`）：本作用域新建的堆对象，所有权在当前
 	// 作用域，登记为 owned obj——实参交给可能持有它的被调方前需要 promote。
 	if cg.IsClassType(fnName) {
@@ -1613,7 +1647,30 @@ func (cg *CodeGenerator) SetVarOrigin(name, origin string) {
 
 // IsExternOrigin 查询变量是否来自 extern 函数返回
 func (cg *CodeGenerator) IsExternOrigin(name string) bool {
+	if cg.regionAllocVars[name] {
+		return false // region 内存归 region 所有，不按 extern 语义处理
+	}
 	return cg.externOriginVars[name] || cg.varOrigins[name] == OriginExtern
+}
+
+// IsRegionAlloc 查询变量是否来自 kmm5_alloc_in（V5 region bump 分配）
+func (cg *CodeGenerator) IsRegionAlloc(name string) bool {
+	return cg.regionAllocVars[name]
+}
+
+// MarkRegionReturnFunc 标记函数返回 region 内存（返回指针归调用方 region 所有）
+func (cg *CodeGenerator) MarkRegionReturnFunc(name string) {
+	if name != "" {
+		if cg.regionReturnFuncs == nil {
+			cg.regionReturnFuncs = make(map[string]bool)
+		}
+		cg.regionReturnFuncs[name] = true
+	}
+}
+
+// IsRegionReturnFunc 查询函数是否返回 region 内存
+func (cg *CodeGenerator) IsRegionReturnFunc(name string) bool {
+	return cg.regionReturnFuncs[name]
 }
 
 // MarkPromoted 标记变量已被 promote（reaching definition，防止重复 promote）
@@ -1812,12 +1869,12 @@ func (cg *CodeGenerator) IsMallocLikeCall(call *ast.CallExpression) bool {
 	switch fn := call.Function.(type) {
 	case *ast.Identifier:
 		switch fn.Name {
-		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc":
+		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc", "kmm5_alloc", "kmm5_alloc_zero", "kmm5_alloc_in":
 			return true
 		}
 	case *ast.MemberAccessExpression:
 		switch fn.Member {
-		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc":
+		case "std_malloc", "kmm_v4_malloc", "kmm_v4_alloc", "kmm_v4_alloc_auto", "kmm_v4_calloc", "kmm_v4_bump", "kmm_v4_global_alloc", "kmm5_alloc", "kmm5_alloc_zero", "kmm5_alloc_in":
 			return true
 		}
 	}

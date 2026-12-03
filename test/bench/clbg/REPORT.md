@@ -6,13 +6,13 @@
 
 | 项 | 值 |
 |---|---|
-| OS | Linux 6.6.117-45.19.1.tl4.x86_64 (x86_64) |
+| OS | Linux 6.6.69-cube.bm.guest.005.x-g039db8913c80 (x86_64) |
 | CPU | AMD EPYC 9K65 192-Core Processor |
-| 核心 / 内存 | 32 核 / 123 GiB |
+| 核心 / 内存 | 5 核 / 8 GiB |
 | 编译器 | gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0；Ubuntu clang version 18.1.3 (1ubuntu1) |
 | Go | go version go1.21.4 linux/amd64 |
-| Kaula 仓库 | 0cd9aaf（有未提交改动） |
-| 采样口径 | 每边 3 轮取中位数；`/usr/bin/time -v` wall clock + peak RSS |
+| Kaula 仓库 | a62f243（有未提交改动） |
+| 采样口径 | 每边 1 轮取中位数；`/usr/bin/time -v` wall clock + peak RSS |
 
 ## Checksum 校验（三边输出一致性）
 
@@ -30,13 +30,13 @@
 
 | 题目 | C（手动内存管理） | Go（自动 GC） | Kaula（arena） | Kaula/C | Go/C |
 |---|---|---|---|---|---|
-| binarytrees (N=21) | 17.130s / 257MB | 34.040s / 237MB | 1.620s / 65MB | 0.09× | 1.99× |
-| nbody (steps=5000000) | 0.240s / 1MB | 0.350s / 1MB | 0.280s / 1MB | 1.17× | 1.46× |
-| spectralnorm (N=5500) | 1.330s / 1MB | 3.930s / 2MB | 1.330s / 2MB | 1.00× | 2.95× |
-| fannkuchredux (n=12) | 34.180s / 1MB | 6.900s / 1MB | 36.740s / 1MB | 1.07× | 0.20× |
-| fasta (n=250000) | 0.030s / 1MB | 0.030s / 1MB | 0.030s / 1MB | 1.00× | 1.00× |
-| mandelbrot (N=16000) | 2.020s / 30MB | 2.070s / 32MB | 14.090s / 31MB | 6.98× | 1.02× |
-| revcomp (=None) | 0.000s / 5MB | 0.000s / 8MB | 0.010s / 4MB | — | — |
+| binarytrees (N=21) | 16.700s / 258MB | 14.460s / 269MB | 1.620s / 66MB | 0.10× | 0.87× |
+| nbody (steps=5000000) | 0.240s / 1MB | 0.350s / 1MB | 0.280s / 2MB | 1.17× | 1.46× |
+| spectralnorm (N=5500) | 1.350s / 2MB | 3.930s / 2MB | 1.420s / 2MB | 1.05× | 2.91× |
+| fannkuchredux (n=12) | 34.630s / 1MB | 7.100s / 2MB | 37.040s / 2MB | 1.07× | 0.21× |
+| fasta (n=250000) | 0.030s / 1MB | 0.030s / 1MB | 0.030s / 2MB | 1.00× | 1.00× |
+| mandelbrot (N=16000) | 1.890s / 31MB | 1.950s / 33MB | 14.290s / 32MB | 7.56× | 1.03× |
+| revcomp (=None) | 0.000s / 6MB | 0.000s / 8MB | 0.010s / 4MB | — | — |
 
 ### 逐题读表说明
 
@@ -47,16 +47,6 @@
 - **fasta**：LCG 伪随机 + 累积概率二分加权选择 + 定长缓冲区逐行输出，三边均为 I/O 与库调用主导（printf/print 每行一次），Kaula 与 C/Go 打平（0.99×–1.00×）。
 - **mandelbrot**：⚠ **C 参考用 SSE2 `v2df` 双像素向量化 + 8 pthread 并行，Go 用 4 goroutine 按行带并行；Kaula 边为同语义标量单线程实现**——7.1× 是并行度与向量化差异，不是语言差异（本套件隔离并行度变量，只比算法与输出正确性）。三边输出均为 32,000,015 字节 PBM P4 位图，逐字节一致。
 - **revcomp**：FASTA 反转互补，Kaula 用 `kmm_v4_realloc` 动态扩容的序列体缓冲 + 互补查表（256 项 u8），三边打平（1.01×）。输入为 fasta 的 C 边输出串联（CLBG 官方口径）。
-
-## Kaula 标准指针形态验证（小参数）
-
-binary-trees 另有一份**标准递归指针树**实现（`kaula/binary_trees_ptr.kl`，每节点 `kmm_v4_alloc`、无手动 free，即 Kaula 自然内存管理形态），在缩小参数下与 C 参考逐字节一致，证明 arena 改写未改变算法语义：
-
-| 形态 | 参数 | 与 C 参考输出 | wall | peak RSS |
-|---|---|---|---|---|
-| binarytrees 指针版 | N=10 | ✅ 一致 | 0.000s | 2MB |
-
-> 指针版在 CLBG 标准参数（N=21）下不可用：KMM V4 的 survivor 段只增不减，弃用的聚合树不回收，理论驻留约 17GB，实测 RSS 到 7.4GB 后 OOM 打断（见 `docs/core-runtime.md` §2.10 已知限制）。标准参数的 Kaula 边因此采用 arena 数组形态，算法语义、checksum 与指针版完全一致。
 
 ## 内存管理口径（三边本质差异）
 

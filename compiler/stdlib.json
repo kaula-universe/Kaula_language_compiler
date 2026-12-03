@@ -768,6 +768,25 @@
     "kmm5_flush": {
       "args": [],
       "description": "KMM V5: flush this thread's delayed-free garbage bin"
+    },
+    "kmm5_region_new": {
+      "args": [],
+      "return": "void()",
+      "description": "KMM V5: create an independent bump region (malloc backend), reclaimed wholly by kmm5_region_free"
+    },
+    "kmm5_alloc_in": {
+      "args": [
+        "size_t",
+        "void()"
+      ],
+      "return": "void()",
+      "description": "KMM V5: bump-allocate inside a region; memory reclaimed on kmm5_region_free"
+    },
+    "kmm5_region_free": {
+      "args": [
+        "void()"
+      ],
+      "description": "KMM V5: destroy a region, reclaiming all its memory at once"
     }
   },
   "std.format": {

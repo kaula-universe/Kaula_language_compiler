@@ -5707,6 +5707,16 @@ func (sg *StatementGenerator) structuralNeedsReturnPromote(name string) bool {
 		if sg.isStringTyped(name) && sg.codegen.IsSSOOnlyStringVar(name) {
 			return false
 		}
+		// KMM V5 region 来源：内存归 region 整批所有（region_free 统一回收），
+		// 指针可安全返回，既不需要 promote 也不触发 extern 警告。
+		if sg.codegen.IsRegionAlloc(name) {
+			if os.Getenv("KAULA_DEBUG_ORIGIN") != "" {
+				fmt.Fprintf(os.Stderr, "[REGION] func=%s return region var=%s\n",
+					sg.codegen.currentFunctionName, name)
+			}
+			sg.codegen.MarkRegionReturnFunc(sg.codegen.currentFunctionName)
+			return false
+		}
 		// extern 来源警告（从 SOR 下移的能力④）：基础层保守 promote，但提示语义可能不正确
 		if sg.codegen.IsExternOrigin(name) {
 			sg.codegen.error("[structural] 变量 '" + name + "' 来自 extern 函数返回值，" +

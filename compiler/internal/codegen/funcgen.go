@@ -289,6 +289,11 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 	fg.codegen.survivorStopScope = fg.codegen.GetCurrentScope()
 	fg.codegen.EnterScope("function_" + stmt.Name)
 
+	// 当前 KL 函数名（V5 region 返回标记等跨函数 origin 传播用）
+	prevFuncName := fg.codegen.currentFunctionName
+	fg.codegen.currentFunctionName = stmt.Name
+	defer func() { fg.codegen.currentFunctionName = prevFuncName }()
+
 	// 根治 #1：SOR 决策按 (函数, 变量名) 解析——进入函数时切换决策上下文，
 	// 退出时恢复。变量名只在词法作用域内唯一，跨函数同名是常态；
 	// 不切换上下文会让形参命中调用方同名局部变量的决策。

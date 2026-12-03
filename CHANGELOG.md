@@ -10,6 +10,16 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 region 实战 CLBG binary-trees（标准参数首次全量可用）**：新增
+  `test/bench/clbg/kaula/binary_trees_ptr_v5.kl`——标准递归指针树，每棵树
+  一个 kmm5_region、用完 region_free 整批回收。N=21 checksum 与 C 逐字节
+  一致；实测 N=21：V5 3.16s/133MB，V4 指针形态 5.97s/4.06GB（内存 x1/30、
+  快 1.9×），C 参考 22.2s/264MB（V5 快 7×）。编译器配套：kmm5_alloc_in 与
+  "返回 region 内存的函数"按 region 所有权豁免 promote/deepfree/per-object
+  free（codegen.go/stmtgen.go/funcgen.go），防对已 region_free 内存的悬垂
+  回收；stdlib.json + std/memory/memory.h 登记 kmm5_region_new/alloc_in/
+  region_free。CLBG 全套 7 题（binarytrees/nbody/spectralnorm/fannkuch/
+  fasta/mandelbrot/revcomp）--quick 校验全 PASS；go test ./... 全绿。
 - **KMM 内存占用对比基准**：新增 `test/bench/kmm5/memory_usage.c`——
   V4 heap / V5 heap / V5 region / scope bump 四口径 RSS 实测（2×10⁵ 个
   128B 写满对象 × 20 轮，每场景独立进程）。结论：V5 heap 与 V4 内存
