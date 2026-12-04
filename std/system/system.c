@@ -1286,8 +1286,21 @@ int system_syscall_fork() {
 
 int system_syscall_execve(const char* path, char* const argv[], char* const envp[]) {
 #ifdef _WIN32
-    // Windows 不直接支持 execve，使用 spawn 替代
-    return _spawnve(_P_OVERLAY, path, argv, envp);
+    // Windows 不直接支持 execve，使用 spawn 替代。
+    //
+    // 类型坑：MinGW 的 _spawnve 原型是
+    //     int _spawnve(int, const char*, const char* const*, const char* const*)
+    // 即 argv/envp 必须是 **const char* const***；本函数的参数是 char* const*
+    // → 直接传参是 incompatible-pointer-types。clang 15+ 只是警告，
+    // **GCC 14+ 默认按错误处理** → Windows 上用 gcc（CI 的 clang 不可用时
+    // 会回退到 MinGW gcc）直接编译失败，release 构建被卡住。
+    //
+    // C 不允许显式转换跨第二层加 const（"adds qualifiers" 同样是错误），
+    // 故经 void* 中转，把"只读视图"交给 _spawnve：它只读取指针数组本身，
+    // 不修改 argv/envp，语义安全。
+    return _spawnve(_P_OVERLAY, path,
+                    (const char* const*)(void*)argv,
+                    (const char* const*)(void*)envp);
 #else
     return execve(path, argv, envp);
 #endif
