@@ -32,7 +32,9 @@ fn view_of(data: char*) String {
 
 fn main() {
     # 准备一个超过 SSO 容量的文件（长串才走指针别名路径）
-    String path = std.string.create("/tmp/kaula_bug2_data.txt")
+    # 临时文件用相对路径（工作目录 = 仓库根），不硬编码 POSIX 的 "/tmp/..."：
+    # Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在 Windows CI 上是红的。
+    String path = std.string.create("kaula_bug2_data.txt")
     String payload = std.string.create("bug2_semantics_payload_longer_than_sso_capacity_1234")
     bool written = std.fs.fs_write_file(path, payload, std.string.length(payload))
     check(written, "fs_write_file")
@@ -57,6 +59,9 @@ fn main() {
 
     # —— create 与 borrow 内容一致（同一源） ——
     check(std.string.string_equals(text, view), "create and borrow agree")
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+    std.fs.fs_remove(path)
 
     std.io.println("done")
 }

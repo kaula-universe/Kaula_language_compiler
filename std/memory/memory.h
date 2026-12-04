@@ -145,7 +145,11 @@ void* kmm_v4_alloc_aligned(size_t size, size_t alignment);
  *
  * 返回: 分配的内存指针，失败返回 NULL
  */
-#if defined(KMM_SCOPED_ALLOCATOR_V4_H)
+/* V5 路由只在 **hosted** 构建启用：freestanding（静态池）构建不链接 kmm5.o，
+ * 走这里的路由会在链接期缺 kmm5_alloc（"undefined symbol: kmm5_alloc"）。
+ * freestanding 侧由 kaula_freestanding_runtime.c 提供同名转发
+ * （→ kmm_v4_alloc_global）✓。 */
+#if defined(KMM_SCOPED_ALLOCATOR_V4_H) && !defined(KAULA_FREESTANDING) && !defined(KMM_V4_STATIC_POOL)
 static inline void* kmm_v4_global_alloc(size_t size) {
     /* V5 路由：统一走 kmm5_alloc（HEAP），OOM 可经 kmm5_set_oom_handler 诊断 */
     return kmm5_alloc(size);
@@ -163,7 +167,9 @@ void* kmm_v4_global_alloc(size_t size);
  * 注意: 传入 bump 区域（kmm_v4_alloc）的指针会快速失败返回 false，
  *       那类内存仍由作用域退出批量回收。
  */
-#if defined(KMM_SCOPED_ALLOCATOR_V4_H)
+/* 同上：freestanding 构建不链接 kmm5.o → 保持 extern，由
+ * kaula_freestanding_runtime.c 的转发提供（→ kmm_v4_survivor_free）✓ */
+#if defined(KMM_SCOPED_ALLOCATOR_V4_H) && !defined(KAULA_FREESTANDING) && !defined(KMM_V4_STATIC_POOL)
 static inline bool kmm_v4_global_free(void* ptr) {
     /* V5 路由：精确释放走 kmm5_release（与 kmm_v4_survivor_free 同语义） */
     return kmm5_release(ptr);

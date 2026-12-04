@@ -29,7 +29,10 @@ fn main() {
     Logger* logger = std.logging.logger_create()
     check(logger != null, "logger_create")
     std.logging.logger_set_level(logger, 1)
-    std.logging.logger_set_file(logger, "/tmp/kaula_logging_test.log")
+    # 临时日志文件用**相对路径**（工作目录 = 仓库根），不硬编码 POSIX 的
+    # "/tmp/..."：Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在
+    # Windows CI 上一直是红的（"log file readable"）。
+    std.logging.logger_set_file(logger, "kaula_logging_test.log")
     std.logging.logger_enable_color(logger, true)
     std.logging.logger_enable_console(logger, false)
     std.logging.logger_debug(logger, "net", "this debug line must be filtered out")
@@ -41,7 +44,7 @@ fn main() {
 
     # 读回文件验证：被过滤的 DEBUG 不应出现，其余逐条在案
     u64 size = 0
-    char* data = std.fs.fs_read_file(std.string.create("/tmp/kaula_logging_test.log"), &size)
+    char* data = std.fs.fs_read_file(std.string.create("kaula_logging_test.log"), &size)
     bool dataOk = data != null
     check(dataOk, "log file readable")
     if dataOk {
@@ -73,6 +76,9 @@ fn main() {
     Logger* g2 = std.logging.log_global_logger()
     check(g2 != null, "global logger re-created after shutdown+init")
     std.logging.log_shutdown()
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+    std.fs.fs_remove(std.string.create("kaula_logging_test.log"))
 
     std.io.println("done")
 }

@@ -781,7 +781,12 @@ OS_ONLY_SYMBOLS = re.compile(
     r"|kaula_atomic_|test_|time_now_|time_sleep|clock_gettime"
     r"|string_|math_(atan|asin|acos|cos|sin|tan|exp|log|log2|log10|pow|sqrt|cbrt"
     r"|hypot|fmod|round|modf|abs_i8|abs_i16)"
-    r"|result_|option_|error_|panic)")
+    r"|result_|option_|error_|panic"
+    # 文件 I/O 与其上层封装（std.fs / std.serialize / std.logging / 终端输入）：
+    # 裸机没有文件系统与终端，这些符号在 freestanding 侧必然缺失，属"预期"。
+    # 缺了它们不是 freestanding 的 bug——语料仍须"生成 + C 编译"全过（下面
+    # 的闸门），链接缺失只作附注。
+    r"|fs_|serializer_|deserializer_|log_|logger_|read_key)")
 
 
 def layer_corpus(rep: Report, kaulac: Path, jobs: int, quick: bool, filt: str):

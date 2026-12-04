@@ -10,6 +10,7 @@
 import std.io
 import std.string
 import std.serialize
+import std.fs
 
 fn check(bool cond, string label) {
     if cond {
@@ -45,7 +46,9 @@ fn main() {
     bool bufOk = buf != null
     check(bufOk, "get_buffer non-null")
     check(bufLen > 0, "get_buffer length > 0")
-    bool saved = std.serialize.serializer_to_file(s, "/tmp/kaula_serialize_roundtrip.bin")
+    # 临时文件用相对路径（工作目录 = 仓库根），不硬编码 POSIX 的 "/tmp/..."：
+    # Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在 Windows CI 上是红的。
+    bool saved = std.serialize.serializer_to_file(s, "kaula_serialize_roundtrip.bin")
     check(saved, "serializer_to_file")
     u64 bufLenSnapshot = bufLen
     std.serialize.serializer_destroy(s)
@@ -82,7 +85,7 @@ fn main() {
     check(!atEnd, "peek does not consume cursor")
 
     # —— 文件 IO 路径 ——
-    Deserializer* fd = std.serialize.deserializer_from_file("/tmp/kaula_serialize_roundtrip.bin")
+    Deserializer* fd = std.serialize.deserializer_from_file("kaula_serialize_roundtrip.bin")
     bool fdOk = fd != null
     check(fdOk, "deserializer_from_file")
     check(std.serialize.deserializer_read_i64(fd) == 1234567890123, "file i64 round-trip")
@@ -100,6 +103,11 @@ fn main() {
     check(as<i64>(pt) == 12, "peek_type string (SER_STRING=12)")
     std.serialize.deserializer_destroy(d2)
     std.serialize.serializer_destroy(s2)
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+
+    std.fs.fs_remove(std.string.create("kaula_serialize_roundtrip.bin"))
+
 
     std.io.println("done")
 }

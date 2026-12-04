@@ -246,6 +246,21 @@ void kmm_v4_pool_commit(size_t needed) {
 
 // ==================== Survivor 段初始化与提交 ====================
 
+// 重复释放计数（发布期计数并拒绝，调试期 fail-fast）。
+// ⚠ 必须定义在 static-pool 排除块**之外**：freestanding（静态池）构建同样
+// 会引用它（kmm_v4_slab_free_from_bucket → kmm_v4_double_free_report），
+// 放进动态池分支会让 freestanding 链接期缺符号（"undefined symbol:
+// g_kmm_v4_double_free_count"）。
+KMM_ATOMIC_TYPE g_kmm_v4_double_free_count = 0;
+// 重复释放的处置策略：调试期默认 abort（fail-fast），发布期只计数并拒绝。
+// 测试可临时置 0 以断言"重复释放被拒绝"这条语义本身。
+int kmm_v4_double_free_abort =
+#if KMM_V4_DEBUG_MODE
+    1;
+#else
+    0;
+#endif
+
 #if !defined(KMM_V4_STATIC_POOL)
 // 线程安全的 survivor 段一次性初始化标志。
 // level 0（单线程）下双检锁被编译掉，标志同样不需要存在。
@@ -469,17 +484,6 @@ void kmm_v4_free_registry_note_alloc(void* ptr) {
     size_t h = kmm_v4_freed_hash(ptr);
     if (g_kmm_v4_freed_reg[h] == ptr) g_kmm_v4_freed_reg[h] = NULL;  // 地址复用
 }
-#endif
-
-// 重复释放计数（发布期计数并拒绝，调试期 fail-fast）
-KMM_ATOMIC_TYPE g_kmm_v4_double_free_count = 0;
-// 重复释放的处置策略：调试期默认 abort（fail-fast），发布期只计数并拒绝。
-// 测试可临时置 0 以断言"重复释放被拒绝"这条语义本身。
-int kmm_v4_double_free_abort =
-#if KMM_V4_DEBUG_MODE
-    1;
-#else
-    0;
 #endif
 
 static void kmm_v4_slab_grow_lock(void) {

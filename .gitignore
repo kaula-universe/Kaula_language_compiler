@@ -128,3 +128,8 @@ core.*
 # kaulac arcade：编译日志与游戏存档（本机运行产物）
 .kaula/
 test/bench/clbg/cache/
+
+# 语料临时文件（测试用相对路径写在工作目录；中断时可能残留）
+kaula_logging_test.log
+kaula_serialize_roundtrip.bin
+kaula_bug2_data.txt
