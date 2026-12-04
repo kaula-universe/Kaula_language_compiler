@@ -314,7 +314,12 @@ char* fs_read_file(const char* path, size_t* out_size) {
     if (!path) return NULL;
 
 #ifdef _WIN32
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+    // share mode 必须含 FILE_SHARE_WRITE：只给 FILE_SHARE_READ 时，
+    // "文件正被另一个句柄以写方式打开"（如日志器仍在写）→ 本次读打开
+    // 直接失败（ERROR_SHARING_VIOLATION）→ 读不到正在写的文件。
+    // Windows 上 FILE_SHARE_READ | FILE_SHARE_WRITE 才是常规可读语义
+    // （日志 tail、配置热读等场景都依赖它）。
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
 
@@ -374,7 +379,7 @@ bool_t fs_write_file(const char* path, const char* data, size_t size) {
     if (!path || (!data && size > 0)) return 0;
 
 #ifdef _WIN32
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
@@ -397,7 +402,7 @@ bool_t fs_append_file(const char* path, const char* data, size_t size) {
     if (!path || (!data && size > 0)) return 0;
 
 #ifdef _WIN32
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, 0, NULL, OPEN_ALWAYS,
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
