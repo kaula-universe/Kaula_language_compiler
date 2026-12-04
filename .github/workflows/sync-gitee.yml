@@ -95,11 +95,26 @@ jobs:
             -H "Content-Type: application/json" \
             -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Released from ${GITHUB_REPOSITORY}\",\"access_token\":\"${GITEE_TOKEN}\"}")
           REL_ID=$(echo "$GITEE_RELEASE" | jq -r '.id')
+          # Gitee 侧 release 必须真的建成：REL_ID 为空说明 API 调用失败（token
+          # 权限 / tag 不存在等）。此前不校验 → 后续 attach_files 全部 404，
+          # 脚本却照样打印 "uploaded: ..."，**静默失败**：Gitee 上没有产物，
+          # CI 却显示成功（v1.1.430 就是这样丢的产物）。这里显式判失败。
+          if [ -z "$REL_ID" ] || [ "$REL_ID" = "null" ]; then
+            echo "::error::Gitee release 创建失败（响应：$GITEE_RELEASE）"
+            exit 1
+          fi
 
           # 逐个下载 GitHub 附件并上传到 Gitee
-          echo "$RELEASE" | jq -r '.assets[] | "\(.name)\t\(.browser_download_url)"' | while IFS=$'\t' read -r name url; do
+          # 用文件重定向而不是管道：管道会让 while 跑在子 shell 里，exit 1
+          # 传不出去（失败无法让 job 变红）。
+          echo "$RELEASE" | jq -r '.assets[] | "\(.name)\t\(.browser_download_url)"' > /tmp/assets.tsv
+          while IFS=$'\t' read -r name url; do
+            [ -z "$name" ] && continue
             curl -sL -o "/tmp/$name" "$url"
-            curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name" \
-              && echo "uploaded: $name"
-          done
+            if ! curl -sf -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name"; then
+              echo "::error::上传到 Gitee 失败：$name"
+              exit 1
+            fi
+            echo "uploaded: $name"
+          done < /tmp/assets.tsv
