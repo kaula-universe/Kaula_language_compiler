@@ -202,6 +202,8 @@ def collect_tests(only=None):
 #   TU（kmm_scoped_allocator_v4.c，同一份编译命令）保持同一口径。
 TEST_EXTRA_FLAGS = {
     "test_kmm_slab_growth": ["-O2", "-DKMM_THREAD_SAFETY_LEVEL=1"],
+    # typed handle 实验分支：显式开启编译开关 + 原子口径（与运行时 TU 同口径）
+    "test_kmm5_handle": ["-O2", "-DKMM_THREAD_SAFETY_LEVEL=1", "-DKMM5_TYPED_HANDLE"],
 }
 
 

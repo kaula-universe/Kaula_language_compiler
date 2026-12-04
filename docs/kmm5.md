@@ -87,7 +87,8 @@ Kaula 侧（`std.memory`）：`kmm5_alloc` / `kmm5_alloc_zero` / `kmm5_alloc_sco
 - **陈旧指针 free 与合法 free 无法区分**：无 per-object header / typed handle
   的 `void*` ABI 下，这是数学上不可解的（V4 路线图同样在案）。Phase 5 已把
   可做部分做完：重复释放拒绝 + debug 毒化 + O(log R) 探针。彻底解决需要
-  typed handle 或对象头 generation，二者都会破坏现有指针 ABI，不在兼容版范围。
+  typed handle 或对象头 generation——**typed handle 已作为实验分支落地**
+  （`KMM5_TYPED_HANDLE` 编译开关，见 §8），不破坏默认 ABI，现有源码零影响。
 - **slab 空 span 的并发回收**：与无锁分配路径存在竞态，Phase 5 未引入。
   当前回收路径：`kmm5_region_free`（独立区域整批归还）、`kmm5_flush`
   （延迟槽位归还）、`kmm_v4_idle_reclaim`（页式池 + 主池尾段）。
@@ -121,26 +122,27 @@ V4 口径取自 `docs/perf/KMM-v4-roadmap.md` 的实测表。
 
 | 场景 | 在途峰值 | 开销倍率 | 全释放后残留 |
 |---|---:|---:|---:|
-| V4 heap（alloc_global/survivor_free） | +44.6 MB | **x1.83** | **+43.2 MB（常驻）** |
-| V5 heap（kmm5_alloc/release，同一后端） | +44.6 MB | **x1.83** | **+43.2 MB（常驻）** |
-| V5 region（kmm5_region_* 批量回收） | +24.5 MB | **x1.00** | **+0.3 MB（归还）** |
+| V4/V5 heap（2^L 前） | +44.6 MB | x1.83 | +43.2 MB（常驻） |
+| **V4/V5 heap（2^L 后，当前）** | **+34.1 MB** | **x1.40** | **`kmm5_flush` 后 +1.7 MB（归还 OS）** |
+| V5 region（kmm5_region_* 批量回收） | +24.5 MB | **x1.00** | +0.3 MB（归还） |
 | V5 scope bump（kmm5_scope_enter/exit） | +24.6 MB | **x1.01** | 段常驻，复用不增长 |
 | 对照：glibc malloc 同负载 | +29.7 MB | x1.19 | 归还（trim） |
 
-关键结论：
+关键结论（V5 Phase 6 更新后）：
 
-1. **V5 heap 与 V4 内存行为逐字节一致**——V5 API 是 V4 后端之上的路由层，
-   不引入额外元数据（per-slot fmark 1B + bitmap 均已计入 V4 口径）。
-2. **x1.83 的开销不是 per-object 元数据，而是几何增长过冲**：128B 桶按
-   4^L 增长（256→1k→4k→16k→65k→262k 槽），装 2×10⁵ 对象实际预留
-   3.49×10⁵ 槽（43.6 MB）。过冲上界为 x4，实测 x1.75–1.83。这是 V4
-   「桶满同档增长」的固有代价，V5 兼容层不改变它。
-3. **heap 路径释放不归还**：2×10⁵ 对象全部 release 后 RSS 仍 +43.2 MB
-   （slab 补充区永不收缩）——这是 V4 已知边界，兼容版保持。
-4. **region 是当前唯一能把内存还给 OS 的路径**：峰值即真实 live set
-   （x1.00），region_free 后残留 0.3 MB，20 轮零增长。
-5. 改进方向（后续版本，不破坏兼容）：增长因子 4^L → 2^L（过冲上界
-   x4 → x2），或按 span 粒度（如 4 MB）分块增长 + 空块归还。
+1. **增长因子 4^L → 2^L 已落地**：过冲上界 x4 → x2，20 万对象 heap
+   开销 x1.83 → x1.40（+44.6 → +34.1 MB）。修复配套 bug：分配慢路径
+   从不复扫 cur 以下级，churn 负载下释放槽位无法复用（2^L 时 RSS 一度
+   翻倍）——现全满时先复扫全部级再增长，churn 稳定在 34 MB。
+2. **空 span 回收已落地**（`kmm_v4_slab_shrink`，接入 `kmm5_flush` 与
+   `kmm_v4_idle_reclaim`）：位图全空的补充区级归还 OS。并发协议：
+   per-level state（active/retiring/dead）+ 分配侧 CAS 后守卫 + grow 锁内
+   双重验证。实测 20 万对象峰值 +33.8 MB，`kmm5_flush` 后 +1.7 MB——
+   V4 的"43 MB 常驻"问题解决。
+3. **region 仍是 O(1) 归还路径**：峰值即真实 live set（x1.00），
+   20 轮零增长。
+4. 遗留：heap 常驻元数据（fmark + bitmap + level 描述符）约 1-2 MB，
+   level 0 槽位永不回收（内联在桶描述符中，热路径）。
 
 ## 6. CLBG binary-trees 实战：V4 指针形态 vs V5 region 形态 vs C
 
@@ -185,3 +187,24 @@ region 所有权处理（不 promote、不 deep-free、不 per-object free）—
   维护，Phase 1 置 0；
 - region 不是线程安全容器（单线程 bump arena 语义）；
 - 陈旧指针的 free 与合法 free 仍无法区分（需要 Phase 2 generation）。
+
+## 8. typed handle 实验分支（`KMM5_TYPED_HANDLE`）
+
+陈旧指针 free 的最终解：64 位句柄替代裸指针（高 32 位 generation、
+低 32 位表下标），释放即 generation 自增，全部旧句柄立即失效。
+
+```c
+kmm5_handle_t kmm5_halloc(size_t size);
+void    *kmm5_handle_deref(kmm5_handle_t h);   /* 陈旧/野句柄返回 NULL */
+bool     kmm5_handle_release(kmm5_handle_t h); /* 重复释放/陈旧句柄拒绝 */
+size_t   kmm5_handle_size(kmm5_handle_t h);
+size_t   kmm5_handle_count(void);
+```
+
+- 仅在 `KMM5_TYPED_HANDLE` 编译时存在，默认 ABI（`void*` 裸指针）完全不变；
+- deref O(1)（表查询 + generation 校验，自旋锁保护表结构本身）；
+- 下标不复用（gen 单调），杜绝"释放后复用下标导致旧句柄指向新对象"；
+- 测试：`test/concurrency/test_kmm5_handle.c` 26 项断言，
+  release / debug / **TSan 三口径全绿**（4 线程 × 5000 句柄并发）；
+- 代价：句柄表 12 字节/对象 + 每次 deref 一次锁内查询——高频 deref
+  场景建议取指后局部缓存裸指针（作用域内 pin）。

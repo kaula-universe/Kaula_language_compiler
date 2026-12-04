@@ -114,6 +114,48 @@ typedef struct kmm5_stats {
 /* 粗粒度统计快照（V5 后续版本细化到 per-class）。 */
 void kmm5_stats(kmm5_stats_t *out);
 
+/* ============================================================
+ * V5 实验分支：typed handle（generation 句柄）
+ * ============================================================
+ * 背景：void* 裸指针 ABI 下，"陈旧指针 free"与"合法 free"数学上不可区分
+ * （无对象头 generation，指针本身不携带版本信息）——这是兼容版的硬边界。
+ *
+ * typed handle 用 64 位句柄替代裸指针：低 32 位 = 句柄表下标，
+ * 高 32 位 = generation。对象释放时 generation 自增，所有未过期的旧句柄
+ * 立即失效：陈旧指针 free / UAF 在 deref 层被直接拒绝，而非事后检测。
+ *
+ * 代价与定位：
+ *   - 每次 deref 一次表查询 + generation 校验（~几 ns，O(1)）；
+ *   - 句柄表本身 O(live objects) 内存（12 字节/对象）；
+ *   - **不改变默认 ABI**——仅在 KMM5_TYPED_HANDLE 编译时提供，
+ *     供新代码 / 高安全场景选用，现有源码零影响。
+ */
+#ifdef KMM5_TYPED_HANDLE
+
+#include <stdint.h>
+
+typedef uint64_t kmm5_handle_t;   /* 高 32 位=generation，低 32 位=表下标 */
+#define KMM5_HANDLE_NULL ((kmm5_handle_t)0)
+
+/* 分配（走 kmm5_alloc 后端）并登记句柄。失败返回 KMM5_HANDLE_NULL。 */
+kmm5_handle_t kmm5_halloc(size_t size);
+
+/* 校验句柄（generation 匹配且未释放）后返回裸指针。
+ * 陈旧句柄 / 已释放句柄返回 NULL——UAF 在 deref 层被拒绝。 */
+void *kmm5_handle_deref(kmm5_handle_t h);
+
+/* 精确释放并使全部旧句柄失效（generation 自增）。
+ * 返回 false = 句柄陈旧或重复释放（与 kmm5_release 同语义）。 */
+bool kmm5_handle_release(kmm5_handle_t h);
+
+/* 查询句柄指向对象的请求大小；陈旧句柄返回 0。 */
+size_t kmm5_handle_size(kmm5_handle_t h);
+
+/* 当前存活句柄数（统计/泄漏检测用）。 */
+size_t kmm5_handle_count(void);
+
+#endif /* KMM5_TYPED_HANDLE */
+
 #ifdef __cplusplus
 }
 #endif

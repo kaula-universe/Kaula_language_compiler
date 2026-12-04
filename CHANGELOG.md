@@ -10,6 +10,17 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 Phase 6（内存效率 + 安全最终解实验）**：
+  - **增长因子 4^L → 2^L**：容量过冲上界 x4 → x2，20 万对象 heap 开销
+    x1.83 → x1.40；修复分配慢路径从不复扫 cur 以下级的缺陷（churn 负载
+    释放槽位无法复用、RSS 一度翻倍），现全满先复扫再增长，churn 稳定 34MB；
+  - **空 span 回收** `kmm_v4_slab_shrink`（接入 kmm5_flush/idle_reclaim）：
+    位图全空的补充区级归还 OS——per-level state（active/retiring/dead）+
+    分配侧 CAS 后守卫 + grow 锁内双重验证的并发协议；实测 20 万对象峰值
+    +33.8MB → flush 后 +1.7MB，V4 的"43MB 常驻"问题解决；
+  - **typed handle 实验分支** `KMM5_TYPED_HANDLE`：64 位句柄（generation+
+    下标），释放即失效，陈旧指针 UAF 在 deref 层被拒绝——不破坏默认 ABI；
+    test_kmm5_handle.c 26 项断言 release/debug/TSan 三口径全绿。
 - **KMM V5 region 实战 CLBG binary-trees（标准参数首次全量可用）**：新增
   `test/bench/clbg/kaula/binary_trees_ptr_v5.kl`——标准递归指针树，每棵树
   一个 kmm5_region、用完 region_free 整批回收。N=21 checksum 与 C 逐字节

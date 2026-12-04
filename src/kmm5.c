@@ -213,9 +213,12 @@ size_t kmm5_region_usage(const kmm5_region_t *r) {
 
 void kmm5_flush(void) {
 #ifndef KMM_V4_STATIC_POOL
+    /* 先归还 TLS 垃圾箱槽位（位图清零），再收缩位图全空的补充区级：
+       顺序不能反——垃圾箱里的槽位如果还在位图上，对应级不会被判定为空 */
     kmm_v4_survivor_flush();
+    kmm_v4_slab_shrink();
 #else
-    /* 静态池：无 TLS 垃圾箱（延迟归还），free 即时生效，无需 flush */
+    /* 静态池：无 TLS 垃圾箱（延迟归还），free 即时生效，内存布局固定，无收缩 */
 #endif
 }
 
@@ -245,3 +248,111 @@ void kmm5_stats(kmm5_stats_t *out) {
     out->peak = 0;
     out->alloc_count = 0;
 }
+
+/* ============================================================
+ * V5 实验分支：typed handle（generation 句柄表）
+ * 设计见 kmm5.h 注释。表项 12 字节/对象；下标不复用（gen 单调），
+ * 释放后表项保留 gen+1 供陈旧句柄精确拒绝；kmm5_handle_compact()
+ * 可选压缩（把 gen 归零槽位重新利用，实验性，暂不暴露）。
+ * ============================================================ */
+#ifdef KMM5_TYPED_HANDLE
+
+#include <stdlib.h>
+
+typedef struct kmm5_hslot {
+    void    *ptr;   /* 对象指针（kmm5_alloc 后端） */
+    uint32_t size;  /* 请求大小 */
+    uint32_t gen;   /* 当前 generation；释放时 +1 */
+} kmm5_hslot_t;
+
+static kmm5_hslot_t *g_hslots      = NULL;
+static size_t        g_hslot_cap   = 0;
+static size_t        g_hslot_count = 0;   /* 已用下标数（含已释放） */
+static size_t        g_hlive       = 0;   /* 存活句柄数 */
+
+static KMM_ATOMIC_TYPE g_hlock = 0;
+
+static void hlock(void) {
+    while (__atomic_exchange_n(&g_hlock, 1, __ATOMIC_ACQUIRE) != 0) {
+        while (__atomic_load_n(&g_hlock, __ATOMIC_RELAXED) != 0) { }
+    }
+}
+static void hunlock(void) {
+    __atomic_store_n(&g_hlock, 0, __ATOMIC_RELEASE);
+}
+
+kmm5_handle_t kmm5_halloc(size_t size) {
+    if (size == 0) return KMM5_HANDLE_NULL;
+    void *p = kmm5_alloc(size);
+    if (p == NULL) return KMM5_HANDLE_NULL;
+
+    hlock();
+    if (g_hslot_count == g_hslot_cap) {
+        size_t ncap = g_hslot_cap == 0 ? 256 : g_hslot_cap * 2;
+        kmm5_hslot_t *ns = (kmm5_hslot_t *)realloc(g_hslots, ncap * sizeof(*ns));
+        if (ns == NULL) {
+            hunlock();
+            kmm5_release(p);
+            return KMM5_HANDLE_NULL;
+        }
+        /* 新扩的槽位 gen 必须清零（下标未复用，gen 恒从 0 起步） */
+        memset(ns + g_hslot_cap, 0, (ncap - g_hslot_cap) * sizeof(*ns));
+        g_hslots = ns;
+        g_hslot_cap = ncap;
+    }
+    size_t idx = g_hslot_count++;
+    g_hslots[idx].ptr  = p;
+    g_hslots[idx].size = (uint32_t)(size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size);
+    g_hslots[idx].gen  = 1;   /* 0 是"未使用"哨兵：handle==0 即 NULL */
+    g_hlive++;
+    hunlock();
+    return ((kmm5_handle_t)1 << 32) | (kmm5_handle_t)idx;
+}
+
+/* 句柄解码 + 活性校验。返回表项指针，无效返回 NULL（不出锁）。 */
+static kmm5_hslot_t *handle_slot(kmm5_handle_t h) {
+    size_t idx = (size_t)(h & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)(h >> 32);
+    if (idx >= g_hslot_count) return NULL;
+    kmm5_hslot_t *s = &g_hslots[idx];
+    if (s->gen == 0 || s->gen != gen || s->ptr == NULL) return NULL;
+    return s;
+}
+
+void *kmm5_handle_deref(kmm5_handle_t h) {
+    hlock();
+    kmm5_hslot_t *s = handle_slot(h);
+    void *p = s ? s->ptr : NULL;
+    hunlock();
+    return p;
+}
+
+bool kmm5_handle_release(kmm5_handle_t h) {
+    hlock();
+    kmm5_hslot_t *s = handle_slot(h);
+    if (s == NULL) {
+        hunlock();
+        return false;   /* 陈旧句柄 / 重复释放：直接拒绝 */
+    }
+    void *p = s->ptr;
+    s->ptr = NULL;
+    s->gen++;           /* 关键：generation 自增，所有旧句柄立即失效 */
+    s->size = 0;
+    g_hlive--;
+    hunlock();
+    return kmm5_release(p);
+}
+
+size_t kmm5_handle_size(kmm5_handle_t h) {
+    hlock();
+    kmm5_hslot_t *s = handle_slot(h);
+    size_t n = s ? (size_t)s->size : 0;
+    hunlock();
+    return n;
+}
+
+size_t kmm5_handle_count(void) {
+    return __atomic_load_n(&g_hlive, __ATOMIC_RELAXED);
+}
+
+#endif /* KMM5_TYPED_HANDLE */

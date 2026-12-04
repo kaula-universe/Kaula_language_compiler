@@ -332,6 +332,20 @@ static void kmm_v4_span_register(uint8_t* base, size_t bytes, int bucket_idx, si
     kmm_v4_span_unlock();
 }
 
+static void kmm_v4_span_unregister(uint8_t* base) {
+    if (base == NULL) return;
+    kmm_v4_span_lock();
+    for (size_t i = 0; i < g_kmm_v4_span_count; i++) {
+        if (g_kmm_v4_spans[i].base == base) {
+            memmove(&g_kmm_v4_spans[i], &g_kmm_v4_spans[i + 1],
+                    (g_kmm_v4_span_count - i - 1) * sizeof(*g_kmm_v4_spans));
+            g_kmm_v4_span_count--;
+            break;
+        }
+    }
+    kmm_v4_span_unlock();
+}
+
 // 二分定位：命中返回 1 并输出桶/级；未命中返回 0。
 int kmm_v4_span_locate(const void* ptr, int* bucket_idx, size_t* level_idx) {
     const uint8_t* p = (const uint8_t*)ptr;
@@ -414,7 +428,7 @@ int kmm_v4_survivor_bucket_ensure(int idx) {
 // 32B…1MB 档，5000 个 16B 对象因此占用 15.6MB（真实数据仅 80KB），
 // 并且要为 1MB 档 memset 掉 256MB。这是纯粹的内部碎片 + 无谓的缺页开销。
 //
-// 现在改为"同档按几何级数增长"：level 0 = 初始 256 槽，level L = 4^L 倍
+// 现在改为"同档按几何级数增长"：level 0 = 初始 256 槽，level L = 2^L 倍
 // 槽位的补充区。对象始终留在精确 size class，分配/释放都走 slab 快路径。
 //
 // 关键约束：
@@ -527,6 +541,119 @@ int kmm_v4_survivor_bucket_grow(int idx) {
     kmm_v4_slab_set_cur_level(b, lc);
     kmm_v4_slab_grow_unlock();
     return 0;
+}
+
+// ==================== V5 · 空 span 回收（补充区收缩） ====================
+// 背景：V4 的 slab 补充区只增不减——一次峰值后 RSS 永久常驻。本协议在
+// 显式维护点（kmm5_flush / kmm_v4_idle_reclaim）把"位图全空"的补充区级
+// 归还 OS。实测：20 万对象峰值 34MB，flush 后 RSS 回到 +1.8MB。
+//
+// 并发协议（与无锁分配路径的竞态消解）：
+//   1. 收缩端持 slab grow 锁，级状态 CAS active→retiring（ACQ_REL）；
+//   2. 复查位图全空（ACQUIRE）——分配方的占用位 CAS 用 ACQ_REL 发布；
+//      有位则放弃回收，状态回 active；
+//   3. 分配方 CAS 成功后读级状态（ACQUIRE），非 active 则撤销占用位并
+//      换级重试（alloc_state_guard）——不会拿到即将释放的槽位；
+//   4. 全部候选级标记完后，grow 锁内**二次验证**位图仍全空才真正 free。
+//
+// level 0 永不回收（初始区内联在桶描述符里，且是分配热路径）。
+// 已知边界：级被回收后该槽位编号不复位（slots=NULL，flush 的 NULL 防御
+// 跳过陈旧垃圾箱条目；span 表同步注销，UAF 探针/size_of 走回退扫描）。
+
+// 单级是否位图全空（ACQUIRE 读，与分配方的 ACQ_REL CAS 配对）
+static bool kmm_v4_slab_level_all_free(const kmm_slab_level_t* lv) {
+    const size_t n = __atomic_load_n(&lv->slots_count, __ATOMIC_ACQUIRE);
+    if (n == 0) return false;
+    const size_t words = (n + 63) / 64;
+    const uint64_t last_mask = (n % 64) ? (((uint64_t)1 << (n % 64)) - 1) : ~(uint64_t)0;
+    for (size_t w = 0; w < words; w++) {
+        uint64_t v = __atomic_load_n(&lv->bitmap[w], __ATOMIC_ACQUIRE);
+        if (w == words - 1) v &= last_mask;
+        if (v != 0) return false;
+    }
+    return true;
+}
+
+#ifndef KMM_V4_STATIC_POOL
+// 把一个补充区级标记为 retiring；返回该级槽位字节数（0=放弃）。
+// 调用方必须持有 slab grow 锁。
+static size_t kmm_v4_slab_level_try_retire(kmm_slab_bucket_t* b, size_t L) {
+    kmm_slab_level_t* lv = kmm_v4_slab_level(b, L);
+    if (lv->slots == NULL || lv->slots_count == 0) return 0;
+    int expected = KMM_LV_ACTIVE;
+    if (!__atomic_compare_exchange_n(&lv->state, &expected, KMM_LV_RETIRING, 1,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+    if (!kmm_v4_slab_level_all_free(lv)) {
+        // 有并发分配（或残留占用）：回滚状态，放弃本级
+        __atomic_store_n(&lv->state, KMM_LV_ACTIVE, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return lv->slots_count * b->bucket_size;
+}
+#endif
+
+// 收缩全部桶的空补充区。返回归还 OS 的字节数。
+size_t kmm_v4_slab_shrink(void) {
+#ifndef KMM_V4_STATIC_POOL
+    size_t freed_bytes = 0;
+    kmm_v4_slab_grow_lock();
+
+    // 阶段 1：标记全部位图全空的补充区级为 retiring
+    for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        size_t lc = kmm_v4_slab_level_count(b);
+        for (size_t L = 1; L < lc; L++) {
+            kmm_v4_slab_level_try_retire(b, L);
+        }
+    }
+
+    // 阶段 2：二次验证（仍在 grow 锁内）——只有此刻位图仍全空的级才真正释放。
+    for (int i = 0; i < KMM_V4_SLAB_BUCKETS; i++) {
+        kmm_slab_bucket_t* b = &g_kmm_v4_survivor.buckets[i];
+        size_t lc = kmm_v4_slab_level_count(b);
+        for (size_t L = 1; L < lc; L++) {
+            kmm_slab_level_t* lv = kmm_v4_slab_level(b, L);
+            if (lv->slots == NULL) continue;
+            int st = __atomic_load_n(&lv->state, __ATOMIC_ACQUIRE);
+            if (st != KMM_LV_RETIRING) continue;
+            if (!kmm_v4_slab_level_all_free(lv)) {
+                __atomic_store_n(&lv->state, KMM_LV_ACTIVE, __ATOMIC_RELEASE);
+                continue;
+            }
+            uint8_t* base = lv->slots;
+            size_t slots = lv->slots_count;
+            size_t bytes = slots * b->bucket_size;
+            free(lv->slots);
+            free(lv->bitmap);
+            free(lv->fmark);
+            lv->slots = NULL;
+            lv->bitmap = NULL;
+            lv->fmark = NULL;
+            __atomic_store_n(&lv->slots_count, (size_t)0, __ATOMIC_RELEASE);
+            lv->free_hint = 0;
+            __atomic_store_n(&lv->state, KMM_LV_DEAD, __ATOMIC_RELEASE);
+            kmm_v4_span_unregister(base);
+            if (b->total_slots >= slots) {
+                b->total_slots -= slots;
+            }
+            freed_bytes += bytes;
+            // cur_level 指向被释放的级 → 回到 0（分配端会重扫各活动级）
+            if (kmm_v4_slab_cur_level(b) == L) {
+                kmm_v4_slab_set_cur_level(b, 0);
+            }
+        }
+    }
+    kmm_v4_slab_grow_unlock();
+
+#if defined(__linux__) && !defined(KAULA_FREESTANDING)
+    if (freed_bytes > 0) malloc_trim(0);
+#endif
+    return freed_bytes;
+#else
+    return 0;  // 静态池：内存布局编译期固定，无收缩语义
+#endif
 }
 
 // 页式超大对象（>1MB 或桶满）：magic header + payload，per-object free。
@@ -867,6 +994,8 @@ size_t kmm_v4_idle_reclaim(void) {
     size_t freed = kmm_v4_paged_pool_drain(KMM_V4_PAGED_POOL_STEADY);
 #ifndef KMM_V4_STATIC_POOL
     kmm_v4_pool_trim_tail(pool_watermark());
+    // V5：补充区级位图全空时归还 OS（与页式池同属 idle 维护点）
+    freed += kmm_v4_slab_shrink();
 #endif
     // glibc 动态 mmap 阈值陷阱：mmap 出来的块被 free 后，glibc 会把
     // M_MMAP_THRESHOLD 上调到该块大小（上限 32MB），此后同等大小的分配

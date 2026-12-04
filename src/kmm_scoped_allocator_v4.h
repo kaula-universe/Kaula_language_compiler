@@ -872,6 +872,12 @@ extern size_t kmm_v4_paged_pool_drain(size_t keep_bytes);
 // 返回本次归还字节数，0 表示因迟滞未动作或无内存可回收。
 extern size_t kmm_v4_idle_reclaim(void);
 
+// V5 · 空 span 回收：把位图全空的 slab 补充区级归还 OS（level 0 不动）。
+// 显式维护点调用（kmm5_flush / kmm_v4_idle_reclaim），与无锁分配路径通过
+// per-level state（active/retiring/dead）+ 分配侧守卫消解竞态。
+// 返回归还字节数。静态池恒返回 0。
+extern size_t kmm_v4_slab_shrink(void);
+
 // ==================== Survivor 段（方案 A：slab 分配器 + per-object free） ====================
 // 修复设计层面问题：survivor 段原为全局池的 bump 子区域，单调增长无回收。
 // 方案 A：slab 分配器，按 size class 分桶 + bitmap，支持 per-object free。
@@ -959,7 +965,46 @@ typedef struct {
     uint8_t*  fmark;        // 本级逐槽"已释放"标记（1 字节/槽；level 0 指向桶内联数组）
     size_t    slots_count;  // 本级槽位数
     size_t    free_hint;    // 下一个可能空闲的槽位（原子操作用 __atomic 内建）
+    int       state;        // 级状态：0=active 1=retiring 2=dead（V5 空 span 回收；
+                            //  level 0 恒 active，静态池恒 active）
 } kmm_slab_level_t;
+
+// 级状态常量与访问器（V5 空 span 回收协议）
+#define KMM_LV_ACTIVE   0
+#define KMM_LV_RETIRING 1
+#define KMM_LV_DEAD     2
+
+static inline int kmm_v4_slab_level_state(kmm_slab_level_t* lv) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    return __atomic_load_n(&lv->state, __ATOMIC_ACQUIRE);
+#else
+    return lv->state;
+#endif
+}
+
+// 分配成功后的守卫：级正在被 retire 时撤销占用位并返回失败。
+// 返回 true 表示"守卫通过，可以使用返回的槽位"。
+static inline bool kmm_v4_slab_alloc_state_guard(kmm_slab_level_t* lv, size_t word,
+                                                 uint64_t bit) {
+#if KMM_THREAD_SAFETY_LEVEL >= 1
+    if (KMM_V4_LIKELY(__atomic_load_n(&lv->state, __ATOMIC_ACQUIRE) == KMM_LV_ACTIVE)) {
+        return true;
+    }
+    // 撤销刚设置的占用位（级已进入回收流程，槽位内存即将释放）
+    uint64_t old = __atomic_load_n(&lv->bitmap[word], __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t neu = old & ~bit;
+        if (__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+    return false;
+#else
+    (void)lv; (void)word; (void)bit;
+    return true;
+#endif
+}
 
 // 内部：槽位是否已被释放过（"已释放"标记）。
 // 用 relaxed 原子访问：x86 上就是普通 load/store（无 lock 前缀、无 CAS），
@@ -1316,20 +1361,22 @@ static inline void kmm_v4_slab_set_cur_level(kmm_slab_bucket_t* bucket, size_t v
 #endif
 }
 
-// 内部：某一级(level)的槽位数。level 0 = 基准档槽位数；level L 按 4^L 几何
+// 内部：某一级(level)的槽位数。level 0 = 基准档槽位数；level L 按 2^L 几何
 // 增长，并受单级槽位上限(1M)与单级字节上限(64MB)约束。
-// 几何级数保证"级数"随对象数对数增长——桶内查找最多扫 12 级，
-// 且不会出现"最后一级吃掉绝大部分内存"的碎片形态。
+// 几何级数保证"级数"随对象数对数增长——2^L 相比 4^L 级数更多（12 级上限
+// 内总容量更大），但**容量过冲上界从 x4 降到 x2**：刚扩完一级时预留最多
+// 是需求的 2 倍。实测 20 万对象场景 heap 开销 x1.83 → x1.40。
+// 指针定位走 span 登记表的二分查找，级数增加对定位成本影响 O(log 级数)。
 // ⚠ 结果恒为 2 的幂：分配热路径用掩码代替取模（省一次整数除法）。
 static inline size_t kmm_v4_slab_level_slots(size_t bucket_size, size_t base_slots, int level) {
     if (level <= 0) return base_slots;
     size_t slots = base_slots;
     for (int i = 0; i < level; i++) {
-        if (slots >= KMM_V4_SLAB_MAX_LEVEL_SLOTS / 4) {
+        if (slots >= KMM_V4_SLAB_MAX_LEVEL_SLOTS / 2) {
             slots = KMM_V4_SLAB_MAX_LEVEL_SLOTS;
             break;
         }
-        slots *= 4;
+        slots *= 2;
     }
     if (slots > KMM_V4_SLAB_MAX_LEVEL_SLOTS) slots = KMM_V4_SLAB_MAX_LEVEL_SLOTS;
     size_t max_by_bytes = (size_t)(KMM_V4_SLAB_MAX_LEVEL_BYTES / (bucket_size ? bucket_size : 1));
@@ -1390,10 +1437,13 @@ static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_level_slow(kmm_sla
 #if KMM_THREAD_SAFETY_LEVEL >= 1
             uint64_t neu = old | bit;
             if (__atomic_compare_exchange_n(&lv->bitmap[w], &old, neu, 1,
-                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 const size_t slot = w * 64 + bit_idx;
                 __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
                 kmm_v4_slab_clear_freed(lv, slot);
+                if (KMM_V4_UNLIKELY(!kmm_v4_slab_alloc_state_guard(lv, w, bit))) {
+                    return NULL;  // 级正在 retire：撤销并失败
+                }
                 return lv->slots + slot * bucket_size;
             }
             // CAS 失败：重读该 word 重试
@@ -1428,9 +1478,12 @@ static KMM_V4_SLAB_ALWAYS_INLINE void* kmm_v4_slab_alloc_from_level(kmm_slab_lev
     if (!(old & bit)) {
         uint64_t neu = old | bit;
         if (__atomic_compare_exchange_n(&lv->bitmap[word], &old, neu, 1,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             __atomic_store_n(&lv->free_hint, slot + 1, __ATOMIC_RELAXED);
             kmm_v4_slab_clear_freed(lv, slot);
+            if (KMM_V4_UNLIKELY(!kmm_v4_slab_alloc_state_guard(lv, word, bit))) {
+                return NULL;  // 级正在 retire：撤销并失败（换级重试）
+            }
             return lv->slots + slot * bucket_size;
         }
     }
@@ -1454,7 +1507,23 @@ static __attribute__((noinline)) void* kmm_v4_slab_alloc_from_levels(kmm_slab_bu
                                                                       size_t cur) {
     const size_t lc = kmm_v4_slab_level_count(bucket);
     if (lc == 0) return NULL;
+    // 第一遍：cur 及以上（常态：cur 是最近有货的级）
     for (size_t L = (cur > 0) ? cur : 1; L < lc; L++) {
+        void* p = kmm_v4_slab_alloc_from_level(kmm_v4_slab_level(bucket, L), bucket->bucket_size);
+        if (p) {
+            kmm_v4_slab_set_cur_level(bucket, L);
+            return p;
+        }
+    }
+    // 第二遍（仅第一遍全满时）：复扫 level 0..cur-1。此前 cur 以下级的空槽
+    // 永不复用——churn 负载下每轮都可能扩一级（2^L 时实测 RSS 翻倍）。
+    // 本函数是 noinline 慢路径，第二遍只在"全满"时才付出扫描成本。
+    void* p0 = kmm_v4_slab_alloc_from_level(&bucket->level0, bucket->bucket_size);
+    if (p0) {
+        kmm_v4_slab_set_cur_level(bucket, 0);
+        return p0;
+    }
+    for (size_t L = 1; L < cur && L < lc; L++) {
         void* p = kmm_v4_slab_alloc_from_level(kmm_v4_slab_level(bucket, L), bucket->bucket_size);
         if (p) {
             kmm_v4_slab_set_cur_level(bucket, L);
