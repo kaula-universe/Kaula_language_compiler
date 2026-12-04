@@ -17,6 +17,7 @@ clbg/
 ├── run_bench.py            # 统一 runner：编译 → checksum 校验 → 采样 → 生成报告
 ├── README.md               # 本文件（套件契约）
 ├── REPORT.md               # runner 生成的对比报告（机器相关数据）
+├── REPORT_KMM5_VS_V4.md    # V5 vs V4 同源全量对比（7 题 + region 形态）
 ├── ref/                    # CLBG 官方参考实现（C + Go，未改动）
 │   ├── binarytrees.gcc.c / binarytrees.go
 │   ├── nbody.gcc.c / nbody.go

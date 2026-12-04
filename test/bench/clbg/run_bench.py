@@ -170,7 +170,7 @@ def tool_versions() -> dict:
         "mem": mem_total(),
         "cores": os.cpu_count(),
         "gcc": first_line(["gcc", "--version"]),
-        "clang": first_line(["clang", "--version"]),
+        "clang": first_line(["clang", "--version"]) if shutil.which("clang") else "not found",
         "go": first_line(["go", "version"]),
         "commit": commit + dirty,
     }
@@ -210,7 +210,7 @@ def build_impls(bench: dict, kaulac: Path) -> dict:
 
     # C：gcc -O3（CLBG 官方 C 边优化口径）
     c_exe = bdir / f"{name}_c"
-    r = run(["gcc", "-O3", "-pipe", "-o", str(c_exe), str(ROOT / bench["c_src"]), "-lm"])
+    r = run(["gcc", "-O3", "-pipe", "-D_GNU_SOURCE", "-include", "string.h", "-o", str(c_exe), str(ROOT / bench["c_src"]), "-lm"])
     if r.returncode != 0:
         sys.exit(f"[{name}] C 编译失败:\n{r.stderr}")
     exes["c"] = c_exe
@@ -229,7 +229,11 @@ def build_impls(bench: dict, kaulac: Path) -> dict:
         src = src.replace(bench["kaula_placeholder"], str(bench["param"]))
     kl_src.write_text(src)
     kl_out = bdir / f"{name}_kl"
-    r = run([str(kaulac), "-release", "-output-dir", str(kl_out), str(kl_src)],
+    kl_cmd = [str(kaulac), "-release"]
+    if os.environ.get("KAULA_CC"):
+        kl_cmd += ["-cc", os.environ["KAULA_CC"]]
+    kl_cmd += ["-output-dir", str(kl_out), str(kl_src)]
+    r = run(kl_cmd,
             cwd=REPO, env={**os.environ, "KAULA_HOME": str(REPO)})
     if r.returncode != 0:
         sys.exit(f"[{name}] Kaula 编译失败:\n{r.stdout}\n{r.stderr}")
@@ -241,7 +245,11 @@ def build_impls(bench: dict, kaulac: Path) -> dict:
         psrc = (ROOT / bench["kaula_ptr_src"]).read_text()
         ptr_src.write_text(psrc.replace("N_PLACEHOLDER", str(bench["kaula_ptr_param"])))
         ptr_out = bdir / f"{name}_ptr_kl"
-        r = run([str(kaulac), "-release", "-output-dir", str(ptr_out), str(ptr_src)],
+        ptr_cmd = [str(kaulac), "-release"]
+        if os.environ.get("KAULA_CC"):
+            ptr_cmd += ["-cc", os.environ["KAULA_CC"]]
+        ptr_cmd += ["-output-dir", str(ptr_out), str(ptr_src)]
+        r = run(ptr_cmd,
                 cwd=REPO, env={**os.environ, "KAULA_HOME": str(REPO)})
         if r.returncode != 0:
             log(f"[{name}] Kaula 指针版编译失败（跳过形态验证）:\n{r.stdout}")

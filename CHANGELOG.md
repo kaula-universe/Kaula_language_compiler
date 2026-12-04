@@ -21,6 +21,14 @@
   - **typed handle 实验分支** `KMM5_TYPED_HANDLE`：64 位句柄（generation+
     下标），释放即失效，陈旧指针 UAF 在 deref 层被拒绝——不破坏默认 ABI；
     test_kmm5_handle.c 26 项断言 release/debug/TSan 三口径全绿。
+- **CLBG 全量 V5 vs V4 对比**（V5 `a5dca6e` Phase 6 / V4 `2135e0e`）：7 道标准题同源、
+  同参数、3 轮中位，checksum 全 PASS；时间比 0.977–1.025、内存逐题相同
+  （V5 是零源码改动的路由层，heap 同后端）。binary-trees 指针/region 形态 N=20：
+  2.412 s/1984 MB vs 2.694 s/66 MB（内存约 1/30，时间未占优）。
+  报告见 `test/bench/clbg/REPORT_KMM5_VS_V4.md`。
+- **CLBG runner 兼容 gcc-only 环境**：新增 `KAULA_CC` 透传（`-cc gcc`）、
+  缺失 clang 不再阻断版本采集；C 参考补 `-D_GNU_SOURCE` 与 `-include string.h`
+  以适配 GCC 14 的隐式声明错误。
 - **KMM V5 region 实战 CLBG binary-trees（标准参数首次全量可用）**：新增
   `test/bench/clbg/kaula/binary_trees_ptr_v5.kl`——标准递归指针树，每棵树
   一个 kmm5_region、用完 region_free 整批回收。N=21 checksum 与 C 逐字节
