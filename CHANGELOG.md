@@ -209,6 +209,13 @@
   `KAULA_CONC_DEBUG=1` 时输出，诊断能力保留。`docs/core-runtime.md` §1.12 同步说明。
 
 ### Documentation
+- **KMM V4 改进路线图对齐 KMM V5 实验分支**：路线图写于 `4dfa278`，其后上游并入
+  V5 分支（`9a381b9..2f3505e`，`src/kmm5.{h,c}`）——运行时与 API 侧多数条目已由
+  V5 覆盖并落地（span 登记表 O(log R) 探针 / debug 毒化 / `size_of` / OOM handler /
+  region 批量回收 / 空 span 回收 / typed handle），路线图已逐条标注覆盖状态与实测；
+  **代码生成侧三条（分配判空、释放置 NULL、promote-free 对称）V5 未涉及，仍待做**。
+  CLBG binary-trees 指针树接入 V5 region 后：N=21 从 5.97 s / 4.06 GB 降到
+  3.16 s / 133 MB（内存 30×，见 `test/bench/clbg/REPORT_KMM5_VS_V4.md`）。
 - **KMM V4 改进路线图**（`docs/perf/KMM-v4-roadmap.md`）：把运行时、代码生成、
   API 三条线尚未解决的问题收敛成一份带证据的待办清单（22 条，按影响×成本
   排序，分 3 个 sprint 落地）。重点：分配失败无判空→池耗尽即 SIGSEGV；

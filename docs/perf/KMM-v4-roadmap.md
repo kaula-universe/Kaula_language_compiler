@@ -26,6 +26,7 @@
 ## 1. 运行时（`src/kmm_scoped_allocator_v4.{h,c}`）
 
 ### R1 ★★★ 分配失败没有可见语义 → 池耗尽即 SIGSEGV
+- **状态**：✅ V5 已提供 `kmm5_set_oom_handler`（`src/kmm5.h:41-44`）；⚠ **代码生成侧仍未发射判空**（见 C2）→ 池耗尽依旧 SIGSEGV，只是终于有 handler 可挂。
 
 - 证据：`kmm_v4_alloc_global` / `kmm_v4_alloc_auto` 失败时返回 `NULL`
   （`src/kmm_scoped_allocator_v4.h` 的 `kmm_v4_alloc_auto` 慢路径、
@@ -39,6 +40,7 @@
   3. `kmm_v4_alloc_auto` 的 `size==0 → 1 字节` 语义保留，不把"0 字节"当失败。
 
 ### R2 ★★★ slab 补充区（level>0）永不回收 → 峰值即常驻
+- **状态**：✅ V5 Phase 6 已有「空 span 回收」（`a5dca6e`）；V4 侧的 level>0 补充区仍不回收（V5 是独立实验分支，默认路由仍是 V4）。
 
 - 证据：`kmm_v4_idle_reclaim()`（`src/kmm_scoped_allocator_v4.c`）只回收
   **页式对象池**（`kmm_v4_paged_pool_drain`）与**主池尾部**（`kmm_v4_pool_trim_tail`）；
@@ -52,6 +54,7 @@
   （复用增长用的那把锁即可）。
 
 ### R3 ★★★ UAF 存活探针 O(桶数) → debug 构建慢 33×
+- **状态**：✅ V5 Phase 2/5 引入 `kmm_v4_span_locate`（span 按基址有序登记，定位降到 O(log R)），实测探针 slab2048 **20.1 → 9.0 ns**、TLAB **43.8 → 32.5 ns**；⚠ 小 slab 反而变慢（slab16 **3.3 → 9.2 ns**，span 表自旋锁代价）→ 若要全面替代，探针还需要免锁路径（见 §4 Sprint 1 第 4 条）。
 
 - 证据：`kmm_v4_survivor_debug_is_live()` 逐桶扫 50 个 slab 桶
   （`src/kmm_scoped_allocator_v4.h`）。实测单次探针成本：
@@ -69,6 +72,7 @@
   更彻底的方案是 per-object header（见 R5），但那会推翻"不加 header"的设计前提。
 
 ### R4 ★★ `realloc` 有三条语义坑，其中一条是静默丢数据
+- **状态**：✅ V5 `kmm5_realloc` 已按本条设计落地：「大小未知的指针（主池/TLAB bump）**返回 NULL 并打诊断**，绝不『成功但不复制』」（`src/kmm5.h:18-19`）。
 
 - 证据：`kmm_v4_realloc()`（`src/kmm_scoped_allocator_v4.c`）：
   - **主池 / 扩展段指针** → 只 `malloc` 新块、**不复制旧数据**（注释：
@@ -84,6 +88,7 @@
   3. 明确 realloc 的跨区域契约（KMM 指针 / libc 指针分别怎么处理），写进 API 文档。
 
 ### R5 ★★ 释放后写入无毒化（canary）→ UAF 写静默腐化
+- **状态**：✅ V5 Phase 5 已在 debug 构建做 slab free 毒化 0xDD（`6bd7e16`），release 零成本。
 
 - 证据：slab 槽位无 per-object header（`docs/core-runtime.md` §2.9 的设计前提
   "所有分配路径统一不加 header"）；页式对象有双 magic + alive CAS
@@ -94,6 +99,7 @@
   代价：每次分配多一次 memset（16B 槽 → 16 字节，可接受）。
 
 ### R6 ★★ 对象大小查询缺失 → realloc / 复制 / 序列化都做不精确
+- **状态**：✅ V4 侧已新增 `kmm_v4_size_of`（`src/kmm_scoped_allocator_v4.c:1735`）→ V5 `kmm5_size_of` 直接复用。
 
 - 证据：分配器不保存"请求大小"（只有 size class），也没有
   `kmm_v4_size_of(ptr)`；`std.memory` 导出的 API 里没有它
@@ -104,6 +110,7 @@
   大小类（>64 KB）槽位少，侧表成本可忽略。
 
 ### R7 ★★ 没有子树/arena 回收 → 指针树类 workload 直接 OOM
+- **状态**：✅ V5 已有可用原型（region 生命周期模型）：`kmm5_region_new / kmm5_alloc_in / kmm5_region_free`（`src/kmm5.h:83-95`）。**实测**（`test/bench/clbg/REPORT_KMM5_VS_V4.md`）：binary-trees 指针树 N=21 从 **5.97 s / 4.06 GB** 降到 **3.16 s / 133 MB**（内存 **30×**、时间 1.9×；N=20 未复现时间收益，只稳定复现内存差）。
 
 - 证据：`docs/core-runtime.md` §2.10："提升进 survivor 段的对象没有任何自动
   回收路径：`scope_pop` 只回卷 bump 段、`survivor_free` 只按单对象标记空闲
@@ -134,6 +141,7 @@
 ## 2. 代码生成（`compiler/internal/codegen/`）
 
 ### C1 ★★★ 释放后不置 NULL → 编译器无法发现二次释放 / 释放后使用
+- **状态**：❌ **仍未做**（V5 只扩展了新 API 的 codegen 路由，未改释放发射形态）→ 仍是本文最值得先做的一条。
 
 - 证据：生成代码发射 `kmm_v4_survivor_free(var);`
   （`compiler/internal/codegen/stmtgen.go:4916`、`codegen.go:1019`），
@@ -147,12 +155,14 @@
   （配合现有的 borrow 登记机制，见 `recordPointerBorrowFromAST`）。
 
 ### C2 ★★★ 分配结果不判空（与 R1 同源）
+- **状态**：❌ **仍未做**（V5 有 OOM handler，但生成码不判空 → handler 不会被触发）。
 
 - 证据：全仓无分配后判空；`kmm_v4_alloc_auto` 失败返回 `NULL`。
 - 设计：与 C1 同批发射 `if (!p) kaula_oom("size=%zu");`（`kaula_fatal` 已有
   freestanding 变体）。
 
 ### C3 ★★ promote / free 的类型集合不对称 → struct 悬垂
+- **状态**：❌ **仍未做**（V5 未触碰 promote/free 判定）。
 
 - 证据：`isPromotableAggregate`（`compiler/internal/codegen/stmtgen.go:5465-5477`）
   **只认 `classTypes`**；而 `EnsureDeepFreeCB`（`codegen.go:944-954`）
@@ -198,23 +208,28 @@
 - 修法：改为 `"void*"`（本轮已随路线图一并修）。
 
 ### A2 ★★★ 缺"对象大小"查询（与 R6 同源）
+- **状态**：✅ V5 `kmm5_size_of` 已登记进 `std.memory`（`compiler/stdlib.json`）。
 
 `kmm_v4_size_of(ptr) -> i64`（0 = 不是本分配器的指针）。
 
 ### A3 ★★★ 缺子树/arena 释放（与 R7 同源）
+- **状态**：✅ V5 `kmm5_region_new / kmm5_alloc_in / kmm5_region_free` 已登记进 `std.memory`。
 
 `kmm_v4_arena_new() / kmm_v4_arena_free(arena) / kmm_v4_arena_attach(ptr)`。
 
 ### A4 ★★ 缺 OOM 策略
+- **状态**：✅ V5 `kmm5_set_oom_handler` 已提供（回调签名 `void(*)(size_t)`）。
 
 `kmm_v4_set_oom_handler(fn)` / `kmm_v4_oom_policy(abort|return_null)`。
 
 ### A5 ★★ 缺"强制归还"
+- **状态**：✅ V5 `kmm5_flush` 已提供。
 
 `kmm_v4_flush()`：立即归还本线程垃圾箱里的全部槽位（长循环里可显式调用；
 现在是靠"函数出口 rewind"隐式触发）。
 
 ### A6 ★★ 统计粒度太粗
+- **状态**：✅ V5 `kmm5_stats(kmm5_stats_t*)` 已提供结构化统计。
 
 现状：`kmm_v4_usage / available / capacity` 三个数 + 内部的 alloc_count/peak。
 看不到：各 size class 占用、页式对象数、垃圾箱水位、每线程线程堆用量、
@@ -235,21 +250,22 @@
 ## 4. 建议落地顺序
 
 **Sprint 1（低风险、高回报，全部是"加检查不改语义"）**
-1. C1 释放后置 NULL → 编译期暴露二次释放/释放后使用
-2. C2 + R1 分配判空 → OOM 可诊断
-3. A1 stdlib 参数类型修正
-4. R3 探针 O(1) 化 → debug 基准恢复可用
+1. C1 释放后置 NULL → 编译期暴露二次释放/释放后使用　**（V5 未做，仍待做）**
+2. C2 + R1 分配判空 → OOM 可诊断（V5 已有 handler，只差发射判空）　**（部分覆盖）**
+3. A1 stdlib 参数类型修正　**（本轮已修）**
+4. R3 探针 O(1) 化 → debug 基准恢复可用　**（V5 Phase 2/5 已做 O(log R) 版；**
+   **还差"免锁 + 小 slab 不变慢"这一步）**
 
 **Sprint 2（结构性，需要设计评审）**
-5. R4 + R6：size 侧表 + realloc 语义收敛
-6. R2：补充区可回收（峰值内存回落）
-7. C3：promote/free 对称性
+5. R4 + R6：size 侧表 + realloc 语义收敛　**（V5 已落地）**
+6. R2：补充区可回收（峰值内存回落）　**（V5 Phase 6 空 span 回收已落地）**
+7. C3：promote/free 对称性　**（V5 未做）**
 
 **Sprint 3（能力级，工作量大）**
-8. R5 毒化 / canary
-9. R7 + A3：子树/arena 回收
-10. R9 多线程 scope_pop 语义
-11. R8 双实现合并
+8. R5 毒化 / canary　**（V5 Phase 5 已做 debug 毒化）**
+9. R7 + A3：子树/arena 回收　**（V5 region 已落地并实测 30× 内存收益）**
+10. R9 多线程 scope_pop 语义　**（V5 未做）**
+11. R8 双实现合并　**（V5 未做）**
 
 ---
 
@@ -271,3 +287,4 @@
 | slab 桶满改为同档按几何级数增长 | `2280890` | 消除 size class 回退的内部碎片；nodes 49.9 ms → 5.70 ms，188 MB → 3.2 MB |
 | 重复释放被拒绝 | `1997f3e` | 逐槽"已释放"标记（relaxed 读写，无 CAS）；同一槽位不再发给两个对象；调试期 abort |
 | 桶懒分配 CAS 独占 / 初始化标志 release-acquire | `2280890` | 修掉 3 处 TSan 可复现的数据竞争 |
+| KMM V5 实验分支（Phase 1–6） | `9a381b9..2f3505e` | 上游并入：语义化 API + size_of/OOM/region（Phase 1）、span 登记表 + O(log R) 探针 + debug 毒化 + V5 路由（Phase 2–5）、2^L 增长 + 空 span 回收 + typed handle（Phase 6）；CLBG binary-trees 指针树 N=21 内存 4.06 GB → 133 MB |
