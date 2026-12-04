@@ -520,8 +520,17 @@ class CBuilder:
             if result.returncode != 0:
                 err = result.stderr if result.stderr else result.stdout
                 print(chr(10) + "  [-] 失败: " + src_file.name)
-                for line in err.strip().split("\n")[:5]:
+                # 错误行优先：编译器把 warning 排在 error 之前，只取前 N 行会
+                # 让"失败"却只看到一堆 warning，真正的 error 被截断（排障时
+                # 完全看不到原因）。这里把含 error 的行提到前面，再补上下文。
+                lines = [ln for ln in err.strip().split("\n") if ln.strip()]
+                err_lines = [ln for ln in lines if "error" in ln.lower()]
+                other = [ln for ln in lines if ln not in err_lines]
+                shown = (err_lines + other)[:15]
+                for line in shown:
                     print("      " + line)
+                if len(lines) > len(shown):
+                    print(f"      ... 其余 {len(lines) - len(shown)} 行省略")
                 return False
             with self._obj_lock:
                 self.obj_files.append(out_obj)
