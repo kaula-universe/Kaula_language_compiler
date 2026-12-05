@@ -118,10 +118,14 @@ jobs:
           while IFS=$'\t' read -r name url; do
             [ -z "$name" ] && continue
             curl -sL -o "/tmp/$name" "$url"
-            if ! curl -sf -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name"; then
+            RESP=$(curl -sf -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name" || true)
+            if echo "$RESP" | grep -q "已存在\|already exists"; then
+              echo "uploaded(exists): $name"
+            elif [ -z "$RESP" ]; then
               echo "::error::上传到 Gitee 失败：$name"
               exit 1
+            else
+              echo "uploaded: $name"
             fi
-            echo "uploaded: $name"
           done < /tmp/assets.tsv
