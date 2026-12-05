@@ -15,6 +15,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: windows-latest
+    env:
+      # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+      # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+      # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+      # 与 --version 全错。tag 名不受回写影响。
+      #
+      # ⚠ 必须是 **job 级** env：toolkit_build.py --release 内部还会再跑一次
+      # `version.py --update`（覆盖版本文件），只设 step 级 env 会被它盖掉。
+      KAULA_RELEASE_VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,6 +125,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: ubuntu-latest
+    env:
+      # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+      # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+      # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+      # 与 --version 全错。tag 名不受回写影响。
+      #
+      # ⚠ 必须是 **job 级** env：toolkit_build.py --release 内部还会再跑一次
+      # `version.py --update`（覆盖版本文件），只设 step 级 env 会被它盖掉。
+      KAULA_RELEASE_VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,6 +206,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: macos-latest
+    env:
+      # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+      # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+      # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+      # 与 --version 全错。tag 名不受回写影响。
+      #
+      # ⚠ 必须是 **job 级** env：toolkit_build.py --release 内部还会再跑一次
+      # `version.py --update`（覆盖版本文件），只设 step 级 env 会被它盖掉。
+      KAULA_RELEASE_VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
