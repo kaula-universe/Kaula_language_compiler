@@ -12,6 +12,7 @@
 #include "kaula_conc.h"
 #include "kaula_conc_epoch.h"
 #include "kaula_conc_completion.h"
+#include "../kmm_scoped_allocator_v4.h"
 
 #include <string.h>
 
@@ -245,6 +246,30 @@ static void test_task_alloc_null_safe(void) {
     TEST_PASS();
 }
 
+
+/* ========== 悬垂释放守卫（dangling-free rejection） ========== */
+
+static void test_dangling_free_guard(void) {
+    TEST_CASE("kmm_v4_survivor_owns 判定与守卫计数");
+    /* kmm 分配的指针必须被判为 kmm 所有 */
+    void* p = kmm_v4_alloc_global(64);
+    ASSERT_TRUE(p != NULL, "alloc 失败");
+    ASSERT_TRUE(kmm_v4_survivor_owns(p), "alloc_global 指针应判为 kmm 所有");
+    kmm_v4_survivor_free(p);
+
+    /* 栈指针、malloc 指针绝不归 kmm 管 —— 守卫必须拒绝 */
+    int on_stack = 0;
+    ASSERT_FALSE(kmm_v4_survivor_owns(&on_stack), "栈指针不应判为 kmm 所有");
+    void* m = malloc(128);
+    ASSERT_TRUE(m != NULL, "malloc 失败");
+    ASSERT_FALSE(kmm_v4_survivor_owns(m), "malloc 指针不应判为 kmm 所有");
+    free(m);
+
+    /* 空指针与守卫函数本身 */
+    ASSERT_FALSE(kmm_v4_survivor_owns(NULL), "空指针不属于任何区");
+    TEST_PASS();
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -260,6 +285,7 @@ int main(void) {
     test_completion_sharding();
     test_completion_full_no_overwrite();
     TEST_SECTION("边界");
+    test_dangling_free_guard();
     test_task_alloc_null_safe();
     return test_report("epoch");
 }

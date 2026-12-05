@@ -2058,6 +2058,32 @@ static KMM_TLS int g_survivor_last_bucket = -1;
 static KMM_TLS size_t g_survivor_last_level = 0;
 #endif
 
+// ---- Survivor 所有权判定（悬垂释放守卫） ----
+// 背景：epoch 回收等上层路径会把退休指针交给 survivor_free。一旦上游存在
+// 悬垂/被腐化的指针（实测：worker 结构内部地址混进退休列表），free 路径
+// 的桶扫描虽是区间判定，但野指针仍可能落入某个 span 的地址范围、算出伪
+// 槽位并 OOB 写 fmark/位图——轻则腐蚀分配器元数据，重则 SIGSEGV。
+// 因此给上层提供一个廉价的"这个指针真的归 kmm 管吗"判定：
+//   静态池：所有对象都在 storage 数组内 → 一次区间比较。
+//   动态池：桶 span 全部登记在 span 表（level0/grow 均登记）→ 二分查找；
+//           页式对象由登记表 magic 识别。调用频率低（回收批量摊销），
+//           span 自旋锁开销可接受。
+// 返回 false ⇒ ptr 不归 kmm 管，调用方必须拒绝释放（悬垂守卫）。
+static inline bool kmm_v4_survivor_owns(const void* ptr) {
+    if (ptr == NULL) return false;
+#ifdef KMM_V4_STATIC_POOL
+    const uint8_t* p = (const uint8_t*)ptr;
+    return p >= g_kmm_v4_survivor_storage &&
+           p <  g_kmm_v4_survivor_storage + KMM_V4_SURVIVOR_REGION_SIZE;
+#else
+    int bi = -1;
+    size_t li = 0;
+    if (kmm_v4_span_locate(ptr, &bi, &li)) return true;
+    if (kmm_v4_survivor_paged_contains(ptr)) return true;
+    return false;
+#endif
+}
+
 #ifdef KMM_V4_STATIC_POOL
 static inline bool kmm_v4_survivor_free(void* ptr) {
     if (ptr == NULL) return false;
@@ -2217,6 +2243,10 @@ static inline void kmm_v4_survivor_rewind(kmm_survivor_checkpoint_t cp) {
                 kmm_slab_level_t* lv = kmm_v4_slab_level(bk, level);
                 if (KMM_V4_UNLIKELY(lv->slots == NULL)) continue;  // 防御
                 size_t slot = g_kmm_garbage[i].slot;
+                // 悬垂守卫：陈旧/腐化的垃圾箱条目可能带出越界槽位号，
+                // 直接清位会 OOB 写位图/fmark（腐蚀元数据或 SIGSEGV）。
+                // 越界条目直接丢弃——槽位本就不再属于任何存活对象。
+                if (KMM_V4_UNLIKELY(slot >= __atomic_load_n(&lv->slots_count, __ATOMIC_ACQUIRE))) continue;
                 size_t word = slot / 64;
                 uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1

@@ -105,6 +105,15 @@ void kaula_epoch_reclaim_all(void);
 uint64_t kaula_epoch_retired_total(void);
 uint64_t kaula_epoch_reclaimed_total(void);
 
+/*
+ * 悬垂释放守卫计数：被 epoch 回收拒绝释放的"不归 kmm 管"指针数。
+ *
+ * 正常运行恒为 0。非 0 说明上游有指针腐化/悬垂把野地址塞进了退休
+ * 列表——守卫把它拦下（不释放、不崩溃），此计数即问题的直接证据。
+ * 测试/诊断经 extern 读取（atomic uint64）。
+ */
+extern _Atomic(uint64_t) kaula_dbg_dangling_free_rejected;
+
 
 #ifdef __cplusplus
 }

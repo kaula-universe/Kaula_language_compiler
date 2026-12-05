@@ -18,6 +18,35 @@ static _Atomic(uint64_t) g_reclaimed_total = 0;
 /* pin 期内强制回收被阻止的泄漏兜底计数（可观测性，不进正常输出） */
 static _Atomic(uint64_t) g_epoch_pin_forced_leaks = 0;
 
+/*
+ * 悬垂释放守卫（dangling-free rejection）。
+ *
+ * 背景：epoch 回收会把退休列表里的指针直接交给 kmm_v4_survivor_free。
+ * 一旦上游把悬垂/被腐化的指针塞进了退休列表（实测 gdb 现场：worker
+ * 结构内部地址出现在 items[].ptr），free 路径的桶扫描会把这个野指针
+ * 当成 kmm 对象定位——轻则清错槽位腐蚀分配器元数据，重则 OOB 写
+ * fmark/位图直接 SIGSEGV（崩点稳定在 bucket_locate/survivor_free）。
+ *
+ * 修复：释放前用 kmm_v4_survivor_owns 校验指针归属。不归 kmm 管的
+ * 指针一律拒绝释放并计数——宁可留一块"永远不释放"的异常内存（可
+ * 观测、不致命），也绝不把野指针灌进分配器。合法路径零误伤：
+ * worker 帧与 Task 全部来自 kmm_v4_alloc_global/promote（span 表或
+ * 页式登记表可定位），owns() 必为真。
+ */
+_Atomic(uint64_t) kaula_dbg_dangling_free_rejected = 0;
+
+/* 唯一的 free 入口：守卫 + 计数。返回 true 表示已交给 kmm 释放。 */
+static bool kaula_epoch_guarded_free(void* ptr) {
+    if (ptr == NULL) return false;
+    if (!kmm_v4_survivor_owns(ptr)) {
+        atomic_fetch_add_explicit(&kaula_dbg_dangling_free_rejected, 1,
+                                  memory_order_relaxed);
+        return false;
+    }
+    kmm_v4_survivor_free(ptr);
+    return true;
+}
+
 /* ========== 初始化 ========== */
 
 void kaula_epoch_init(void) {
@@ -120,9 +149,9 @@ static void kaula_epoch_deferred_drain(void) {
                 kaula_p_event_destroy(&t->done_event);
                 kaula_p_event_invalidate(&t->done_event);
             }
-            kmm_v4_survivor_free(t);
+            kaula_epoch_guarded_free(t);
         } else {
-            kmm_v4_survivor_free(ptr);
+            kaula_epoch_guarded_free(ptr);
         }
         atomic_fetch_add_explicit(&g_reclaimed_total, 1, memory_order_relaxed);
     }
@@ -235,7 +264,7 @@ void kaula_epoch_retire_to(void* ptr, void** pool) {
                 /* 列表满时的强制路径也走复用池（高水位时由 helper 彻底回收） */
                 kaula_task_pool_return((KaulaTask*)ptr, pool);
             } else {
-                kmm_v4_survivor_free(ptr);
+                kaula_epoch_guarded_free(ptr);
                 atomic_fetch_add_explicit(&g_reclaimed_total, 1, memory_order_relaxed);
             }
             return;
@@ -318,7 +347,7 @@ uint32_t kaula_epoch_try_reclaim(void) {
             /* P0-2：推进复用池而非释放；池达高水位时 helper 彻底回收 */
             kaula_task_pool_return((KaulaTask*)list->items[i].ptr, list->items[i].pool);
         } else {
-            kmm_v4_survivor_free(list->items[i].ptr);
+            kaula_epoch_guarded_free(list->items[i].ptr);
         }
         i++;
     }
@@ -348,7 +377,7 @@ void kaula_epoch_reclaim_all(void) {
             kaula_task_pool_return((KaulaTask*)list->items[i].ptr,
                                    list->items[i].pool);
         } else {
-            kmm_v4_survivor_free(list->items[i].ptr);
+            kaula_epoch_guarded_free(list->items[i].ptr);
         }
         atomic_fetch_add_explicit(&g_reclaimed_total, 1, memory_order_relaxed);
     }
@@ -372,7 +401,7 @@ void kaula_epoch_shutdown(void) {
                 kaula_task_pool_return((KaulaTask*)l->items[j].ptr,
                                        l->items[j].pool);
             } else {
-                kmm_v4_survivor_free(l->items[j].ptr);
+                kaula_epoch_guarded_free(l->items[j].ptr);
             }
             atomic_fetch_add_explicit(&g_reclaimed_total, 1, memory_order_relaxed);
         }

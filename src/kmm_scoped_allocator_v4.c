@@ -1046,6 +1046,9 @@ void kmm_v4_survivor_flush(void) {
             kmm_slab_level_t* lv = kmm_v4_slab_level(bk, level);
             if (KMM_V4_UNLIKELY(lv->slots == NULL)) continue;  // 防御
             size_t slot = g_kmm_garbage[i].slot;
+            // 悬垂守卫：陈旧/腐化条目可能带出越界槽位号，直接清位会
+            // OOB 写位图/fmark——越界条目直接丢弃（同 header 内 rewind）。
+            if (KMM_V4_UNLIKELY(slot >= __atomic_load_n(&lv->slots_count, __ATOMIC_ACQUIRE))) continue;
             size_t word = slot / 64;
             uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
@@ -1116,6 +1119,8 @@ void kmm_v4_survivor_flush(void) {
             kmm_slab_level_t* lv = kmm_v4_slab_level(bk, level);
             if (KMM_V4_UNLIKELY(lv->slots == NULL)) continue;
             size_t slot = g_kmm_garbage[i].slot;
+            // 悬垂守卫（同小批量路径）：越界槽位直接丢弃
+            if (KMM_V4_UNLIKELY(slot >= __atomic_load_n(&lv->slots_count, __ATOMIC_ACQUIRE))) continue;
             size_t word = slot / 64;
             uint64_t bit = (uint64_t)1 << (slot % 64);
 #if KMM_THREAD_SAFETY_LEVEL >= 1
