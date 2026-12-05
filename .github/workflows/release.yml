@@ -48,9 +48,6 @@ jobs:
 
       - name: Get version from generated file
         id: version
-        outputs:
-          version: ${{ steps.version.outputs.version }}
-          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           $version = python scripts/version.py --release --from-file
           $snapshot = python scripts/version.py --snapshot --from-file
@@ -141,9 +138,6 @@ jobs:
 
       - name: Get version from generated file
         id: version
-        outputs:
-          version: ${{ steps.version.outputs.version }}
-          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           echo "version=$(python scripts/version.py --release --from-file)" >> $GITHUB_OUTPUT
           echo "snapshot=$(python scripts/version.py --snapshot --from-file)" >> $GITHUB_OUTPUT
@@ -209,9 +203,6 @@ jobs:
 
       - name: Get version from generated file
         id: version
-        outputs:
-          version: ${{ steps.version.outputs.version }}
-          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           echo "version=$(python scripts/version.py --release --from-file)" >> $GITHUB_OUTPUT
           echo "snapshot=$(python scripts/version.py --snapshot --from-file)" >> $GITHUB_OUTPUT
