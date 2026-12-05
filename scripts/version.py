@@ -38,6 +38,7 @@ Output / 输出:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -242,6 +243,15 @@ def generate_release_version(cwd: Path = None) -> tuple:
             "CI 请使用 actions/checkout 的 fetch-depth: 0，或改用 --from-file 读取版本文件。",
             file=sys.stderr
         )
+
+    # 发布流水线覆盖：tag 名本身就是版本号（仓库约定 v<minor>.<patch>）。
+    # 为什么需要它：镜像同步会把 Gitee 的"快照型" tag（orphan 提交，无父提交）
+    # 回写到 GitHub，tag 因此不再指向真实发布提交 → 减法算出的版本变成 v1.1.0
+    # （提交数=1），产物文件名与版本全错。发布流水线用 tag 名兜底，
+    # 不再依赖 tag 指向的提交。
+    override = os.environ.get("KAULA_RELEASE_VERSION", "").strip()
+    if override and re.fullmatch(r"v\d+\.\d+\.\d+", override):
+        return override, get_local_ahead(cwd)
 
     total = get_total_commit_count(cwd)
     patch = total - base_total

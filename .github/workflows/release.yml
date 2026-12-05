@@ -45,6 +45,11 @@ jobs:
         run: python scripts/version.py --update
         env:
           PYTHONIOENCODING: utf-8
+          # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+          # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+          # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+          # 与 --version 全错。tag 名不受回写影响。
+          KAULA_RELEASE_VERSION: ${{ github.ref_name }}
 
       - name: Get version from generated file
         id: version
@@ -135,6 +140,11 @@ jobs:
         run: python scripts/version.py --update
         env:
           PYTHONIOENCODING: utf-8
+          # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+          # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+          # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+          # 与 --version 全错。tag 名不受回写影响。
+          KAULA_RELEASE_VERSION: ${{ github.ref_name }}
 
       - name: Get version from generated file
         id: version
@@ -200,6 +210,11 @@ jobs:
         run: python scripts/version.py --update
         env:
           PYTHONIOENCODING: utf-8
+          # 发布版本以 **tag 名为准**（仓库约定 v<minor>.<patch>）。
+          # 不用减法算：镜像同步会把 Gitee 的"快照型" tag（orphan 提交）回写
+          # GitHub，tag 不再指向真实发布提交 → 减法算出版本 v1.1.0，产物文件名
+          # 与 --version 全错。tag 名不受回写影响。
+          KAULA_RELEASE_VERSION: ${{ github.ref_name }}
 
       - name: Get version from generated file
         id: version
@@ -283,6 +298,14 @@ jobs:
           FILE_VERSION="${{ needs.build-windows.outputs.version }}"
           echo "tag 名:       $TAG"
           echo "构建版本:     $FILE_VERSION"
+          # tag 指向"快照型"提交（镜像同步回写的 orphan 提交，无父提交）时，
+          # 减法算不出真实版本（会得到 v1.1.0）→ 版本已由 tag 名兜底
+          # （KAULA_RELEASE_VERSION），此时跳过减法校验并记一笔。
+          PARENTS=$(git rev-list --parents -n 1 HEAD | wc -w)
+          if [ "$PARENTS" -le 1 ]; then
+            echo "::warning::tag 指向快照型提交（无父提交），发布版本以 tag 名为准，跳过减法校验"
+            exit 0
+          fi
           if [ "$TAG" != "$FILE_VERSION" ]; then
             echo "::error::tag 名($TAG) 与构建版本($FILE_VERSION) 不一致，拒绝发布错误版本号的 Release"
             exit 1
