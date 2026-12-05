@@ -66,6 +66,10 @@ jobs:
         run: |
           git push --force "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
             "refs/tags/${TAG}:refs/tags/${TAG}"
+          # 同时推快照分支：tag 指向的 orphan 提交若只经 tag 可达，Gitee 的
+          # release 页面无法渲染（302 回源码归档）；分支可达后页面正常。
+          git push --force "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            "HEAD:refs/heads/kaula-snapshot/${TAG}"
 
       - name: Wait for GitHub release to be published
         env:
