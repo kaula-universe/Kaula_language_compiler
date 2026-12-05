@@ -91,9 +91,12 @@ jobs:
         run: |
           RELEASE=$(cat /tmp/github_release.json)
           # 在 Gitee 创建 release（tag 已强制推送，tag 必须先存在）
+          # target_commitish 是 Gitee release API 的**必填**项（缺了返回
+          # {"messages":["target_commitish is missing"]}）→ 传快照提交的 SHA。
+          SNAPSHOT_SHA="$(git rev-parse "$TAG")"
           GITEE_RELEASE=$(curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
             -H "Content-Type: application/json" \
-            -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Released from ${GITHUB_REPOSITORY}\",\"access_token\":\"${GITEE_TOKEN}\"}")
+            -d "{\"tag_name\":\"${TAG}\",\"target_commitish\":\"${SNAPSHOT_SHA}\",\"name\":\"${TAG}\",\"body\":\"Released from ${GITHUB_REPOSITORY}\",\"access_token\":\"${GITEE_TOKEN}\"}")
           REL_ID=$(echo "$GITEE_RELEASE" | jq -r '.id')
           # Gitee 侧 release 必须真的建成：REL_ID 为空说明 API 调用失败（token
           # 权限 / tag 不存在等）。此前不校验 → 后续 attach_files 全部 404，
