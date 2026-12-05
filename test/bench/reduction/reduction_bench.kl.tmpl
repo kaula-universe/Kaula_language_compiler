@@ -1,0 +1,207 @@
+// reduction 归约 · 计算/内存混合负载基准（Kaula 单线程边）
+//
+// 由 run_reduction_bench.py 渲染 @@...@@ 占位符后编译。
+//
+// 六个模式在**同一个线程**里完成归约/动态负载，不使用 spawn/线程：
+//   mode 0 compute : 逐元素现算 LCG（计算密集），累加归约
+//   mode 1 memory  : 顺序扫描预建数组（内存/带宽密集），累加归约
+//   mode 2 mixed   : 每元素先读数组，再做 STEPS 轮 LCG（计算+内存混合）
+//   mode 3 alloc   : 按 chunk 反复 alloc → 填充 → 归约 → free（分配+内存）
+//   mode 4 churn   : 2KB..8KB 变尺寸 alloc/free 抖动（动态分配）
+//   mode 5 nodes   : 逐节点分配 → 链式遍历 → 逐节点释放（动态对象）
+//
+// 计时只覆盖一次完整归约内核；数组构建与串行参考值都在区外。
+// 输出（run_reduction_bench.py 解析）：
+//   REF checksum=<i64>
+//   RESULT lang=kaula mode=<m> round=<r> ns=<n> work=<n> checksum=<i64> errors=<n>
+//   BENCH_ERROR <msg>
+
+import std.io
+import std.time
+import std.memory
+
+fn mix64(x: i64) -> i64 {
+    i64 y = x % 1048576
+    y = (y * 1103515245 + 12345) % 2147483647
+    return y % 4096
+}
+
+// 与 C 逐位一致：对同一 seed 迭代 steps 轮。
+fn mix_steps(seed: i64, steps: i64) -> i64 {
+    i64 x = seed
+    for s in range(0, steps) {
+        x = (x % 1048576 * 1103515245 + 12345) % 2147483647
+    }
+    return x % 4096
+}
+
+// ---------- 四个归约内核（单线程） ----------
+
+fn kernel_compute(n: i64, steps: i64) -> i64 {
+    i64 acc = 0
+    for i in range(0, n) {
+        acc = (acc + mix_steps(i, steps)) % 1000000007
+    }
+    return acc
+}
+
+fn kernel_memory(data: void*, n: i64) -> i64 {
+    i64* arr = as<i64*>(data)
+    i64 acc = 0
+    for i in range(0, n) {
+        acc = (acc + arr[i]) % 1000000007
+    }
+    return acc
+}
+
+fn kernel_mixed(data: void*, n: i64, steps: i64) -> i64 {
+    i64* arr = as<i64*>(data)
+    i64 acc = 0
+    for i in range(0, n) {
+        i64 x = mix_steps(arr[i], steps)
+        acc = (acc + x) % 1000000007
+    }
+    return acc
+}
+
+fn kernel_alloc(n: i64, chunk: i64) -> i64 {
+    i64 acc = 0
+    i64 off = 0
+    while off < n {
+        i64 m = chunk
+        if n - off < m {
+            m = n - off
+        }
+        i64* buf = as<i64*>(std.memory.kmm_v4_global_alloc(m * 8))
+        for k in range(0, m) {
+            buf[k] = mix64(off + k)
+        }
+        for k in range(0, m) {
+            acc = (acc + buf[k]) % 1000000007
+        }
+        std.memory.kmm_v4_global_free(buf)
+        off = off + m
+    }
+    return acc
+}
+
+// ---------- 动态负载（mode 4 churn / mode 5 nodes） ----------
+
+// 逐节点分配 + 链式遍历 + 逐节点释放：分配器 + 指针追逐
+struct DNode {
+    value: i64
+    next: DNode*
+}
+
+fn kernel_nodes(n: i64) -> i64 {
+    DNode* head = null
+    for i in range(0, n) {
+        DNode* nd = as<DNode*>(std.memory.kmm_v4_global_alloc(16))
+        nd.value = mix64(i) % 1024
+        nd.next = head
+        head = nd
+    }
+    i64 acc = 0
+    DNode* cur = head
+    while cur != null {
+        acc = (acc + cur.value) % 1000000007
+        cur = cur.next
+    }
+    cur = head
+    while cur != null {
+        DNode* nx = cur.next
+        std.memory.kmm_v4_global_free(cur)
+        cur = nx
+    }
+    return acc
+}
+
+// ---------- 动态负载（mode 4） ----------
+
+// 变尺寸分配抖动：2KB..8KB 循环 alloc → 首尾写读 → free
+fn kernel_churn(n: i64) -> i64 {
+    i64 acc = 0
+    for i in range(0, n) {
+        i64 sz = (2 + i % 7) * 1024
+        i64* p = as<i64*>(std.memory.kmm_v4_global_alloc(sz))
+        i64 words = sz / 8
+        p[0] = mix64(i)
+        p[words - 1] = mix64(i + 1)
+        acc = (acc + p[0] + p[words - 1]) % 1000000007
+        std.memory.kmm_v4_global_free(p)
+    }
+    return acc
+}
+
+fn run_kernel(mode: i64, data: void*, n: i64, steps: i64, chunk: i64) -> i64 {
+    if mode == 0 {
+        return kernel_compute(n, steps)
+    }
+    if mode == 1 {
+        return kernel_memory(data, n)
+    }
+    if mode == 2 {
+        return kernel_mixed(data, n, steps)
+    }
+    if mode == 4 {
+        return kernel_churn(n)
+    }
+    if mode == 5 {
+        return kernel_nodes(n)
+    }
+    return kernel_alloc(n, chunk)
+}
+
+fn main() -> i32 {
+    i64 mode = @@MODE@@
+    i64 n = @@N@@
+    i64 rounds = @@ROUNDS@@
+    i64 steps = @@STEPS@@
+    i64 chunk = @@CHUNK@@
+
+    if mode < 0 || mode > 5 || n <= 0 || rounds <= 0 || steps < 0 || chunk <= 0 {
+        std.io.println("BENCH_ERROR bad args mode=", mode, " n=", n, " rounds=", rounds)
+        return 2
+    }
+
+    // compute 不读数组，但仍分配同样大小，保持两边内存映射一致。
+    i64* arr = as<i64*>(std.memory.kmm_v4_alloc(n * 8))
+    if mode != 0 {
+        for i in range(0, n) {
+            arr[i] = mix64(i)
+        }
+    }
+
+    // 串行参考值（区外，同一内核跑一遍）
+    i64 expect = run_kernel(mode, arr, n, steps, chunk)
+    std.io.println("REF checksum=", expect)
+
+    i64 errors = 0
+    i64 round = 0
+    while round <= rounds {
+        i64 t0 = 0
+        if round > 0 {
+            t0 = std.time.time_now_ns()
+        }
+        i64 checksum = run_kernel(mode, arr, n, steps, chunk)
+        if round > 0 {
+            i64 elapsed = std.time.time_now_ns() - t0
+            if checksum != expect {
+                errors = errors + 1
+                std.io.println("BENCH_ERROR checksum mismatch mode=", mode, " round=", round, " got=", checksum, " expect=", expect)
+            }
+            std.io.println("RESULT lang=kaula mode=", mode, " round=", round, " ns=", elapsed, " work=", n, " checksum=", checksum, " errors=", errors)
+        } else {
+            if checksum != expect {
+                std.io.println("BENCH_ERROR warmup mismatch mode=", mode, " got=", checksum)
+                return 2
+            }
+        }
+        round = round + 1
+    }
+
+    if errors != 0 {
+        return 1
+    }
+    return 0
+}
