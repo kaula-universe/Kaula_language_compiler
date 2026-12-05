@@ -105,8 +105,11 @@ jobs:
           if [ -z "$REL_ID" ]; then
             # 可能已存在（同一 tag 重跑 / push 事件与 dispatch 并发触发）：
             # 按 tag 取既有发行版继续（幂等），而不是直接判失败。
-            GITEE_RELEASE=$(curl -s "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}")
-            REL_ID=$(echo "$GITEE_RELEASE" | jq -r '.id // empty')
+            # 注意：Gitee 的 GET /releases/tags/:tag 对"已存在"的 tag 也返回
+            # "该标签已经存在发行版"（不是发行版对象）→ 只能从发行版**列表**里按
+            # tag_name 找 id。
+            REL_ID=$(curl -s "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases?access_token=${GITEE_TOKEN}&per_page=100" \
+              | jq -r --arg t "$TAG" '.[]? | select(.tag_name == $t) | .id' | head -1)
           fi
           # Gitee 侧 release 必须真的建成：REL_ID 为空说明 API 调用失败（token
           # 权限 / tag 不存在等）。此前不校验 → 后续 attach_files 全部 404，
