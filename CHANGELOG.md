@@ -142,6 +142,27 @@
   （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
 
 ### Fixed
+- **发布链路（release → Gitee 镜像）多处静默失败 / 竞态**：
+  1. `sync-gitee` 的 Gitee release 创建缺 `target_commitish`（Gitee API 必填项）
+     → 返回 `{"messages":["target_commitish is missing"]}` → release id 为空 →
+     后续资产上传全部 404，但脚本照样打印 "uploaded: ..."，**CI 显示成功而
+     Gitee 上一个产物都没有**（v1.1.430 就是这样丢的）。现补齐该字段，并对
+     创建/上传失败**显式判红**。
+  2. 镜像同步会把 Gitee 的"快照型 tag"（sync-gitee 造的 orphan 提交）回写
+     GitHub，tag 因此不再指向真实发布提交 → 提交数减法算出的版本变成 v1.1.0
+     → 产物文件名与 `kaulac --version` 全错，release 的版本校验也必红。
+     现：(a) 双向同步跳过快照型 tag；(b) **发布版本以 tag 名为准**
+     （`KAULA_RELEASE_VERSION`，仓库约定 v<minor>.<patch>，不受回写影响），
+     且必须设在 job 级（`toolkit_build.py --release` 内部会再跑一次
+     `version.py --update`）；(c) 版本校验在 tag 指向快照提交时跳过减法校验。
+  3. `release.yml` 的 step 级 `outputs` 自引用 `steps.version.outputs.version`
+     → GitHub 判定工作流非法 → 工作流名退化成文件路径、触发条件退化成
+     "任何 push"、所有 run 无 job 立即失败。改为只在 job 级声明 outputs。
+  4. Gitee 资产同步改为**幂等**：同一 tag 被触发多次（push 事件 + dispatch +
+     重跑）时，创建返回"该标签已经存在发行版"、同名资产重复上传 → 此前直接
+     判失败。现按 tag 从发行版列表取既有 id 继续，上传返回"已存在"视为成功。
+  5. `sync-gitee` 同时推快照分支：tag 指向的 orphan 提交若只经 tag 可达，
+     Gitee 的 release 页面无法渲染（302 回源码归档）。
 - **重复释放（double free）不再把同一槽位发给两个对象**
   （security-review §2.5 / P3 独立项）：
   slab 的 free 是**延迟归还**（进 TLS 垃圾箱，flush 时才批量归还占用位）。
