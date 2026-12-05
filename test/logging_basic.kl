@@ -1,0 +1,84 @@
+# logging_basic.kl —— std.logging 实现回归语料
+#
+# 回归背景（Bug4）：logging.c 此前是 0 字节空文件，stdlib.json 只登记了
+# LogLevel 等类型，语言层 import 成功但无任何可调用函数。
+# 本实现补齐 19 个函数（定长签名，无 varargs——Kaula 前端无法调用 C 变参），
+# 本语料锁定：级别过滤、console/文件双输出、颜色开关、全局 logger 生命周期、
+# 级别字符串互转、幂等 init/shutdown。
+
+import std.io
+import std.string
+import std.fs
+import std.logging
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    # —— 级别字符串互转 ——
+    check(std.string.string_equals(std.string.create(std.logging.log_level_to_string(2)), std.string.create("WARN")), "level to_string")
+    check(as<i64>(std.logging.log_level_from_string("ERROR")) == 3, "level from_string")
+    check(as<i64>(std.logging.log_level_from_string("no-such")) == 1, "from_string unknown fallback")
+
+    # —— 独立 logger：文件输出 + 级别过滤 ——
+    Logger* logger = std.logging.logger_create()
+    check(logger != null, "logger_create")
+    std.logging.logger_set_level(logger, 1)
+    # 临时日志文件用**相对路径**（工作目录 = 仓库根），不硬编码 POSIX 的
+    # "/tmp/..."：Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在
+    # Windows CI 上一直是红的（"log file readable"）。
+    std.logging.logger_set_file(logger, "kaula_logging_test.log")
+    std.logging.logger_enable_color(logger, true)
+    std.logging.logger_enable_console(logger, false)
+    std.logging.logger_debug(logger, "net", "this debug line must be filtered out")
+    std.logging.logger_info(logger, "net", "server started")
+    std.logging.logger_warn(logger, "net", "slow query")
+    std.logging.logger_error(logger, "net", "connection refused")
+    std.logging.logger_log(logger, 4, "net", "giving up")
+    std.logging.logger_log_at(logger, 1, "net", "main.kl", 42, "with source position")
+
+    # 读回文件验证：被过滤的 DEBUG 不应出现，其余逐条在案
+    u64 size = 0
+    char* data = std.fs.fs_read_file(std.string.create("kaula_logging_test.log"), &size)
+    bool dataOk = data != null
+    check(dataOk, "log file readable")
+    if dataOk {
+        String content = std.string.create(data)
+        check(std.string.contains_string(content, std.string.create("[INFO ] [net] server started")), "info line format")
+        check(std.string.contains_string(content, std.string.create("[WARN ] [net] slow query")), "warn line")
+        check(std.string.contains_string(content, std.string.create("[ERROR] [net] connection refused")), "error line")
+        check(std.string.contains_string(content, std.string.create("[FATAL] [net] giving up")), "fatal line")
+        check(std.string.contains_string(content, std.string.create("(main.kl:42)")), "source position")
+        check(!std.string.contains_string(content, std.string.create("must be filtered out")), "debug filtered by min_level")
+        # logger_set_file 打开文件后 file_output 自动置位
+        check(std.string.contains_string(content, std.string.create("[2")), "timestamp prefix present")
+    }
+
+    # destroy 后仍可重建（KMM 作用域分配）
+    std.logging.logger_destroy(logger)
+    Logger* logger2 = std.logging.logger_create()
+    bool logger2Ok = logger2 != null
+    check(logger2Ok, "logger re-create after destroy")
+    std.logging.logger_destroy(logger2)
+
+    # —— 全局 logger：幂等 init / shutdown ——
+    std.logging.log_init()
+    std.logging.log_init()
+    Logger* g1 = std.logging.log_global_logger()
+    std.logging.logger_info(g1, "app", "global logger works")
+    std.logging.log_shutdown()
+    std.logging.log_init()
+    Logger* g2 = std.logging.log_global_logger()
+    check(g2 != null, "global logger re-created after shutdown+init")
+    std.logging.log_shutdown()
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+    std.fs.fs_remove(std.string.create("kaula_logging_test.log"))
+
+    std.io.println("done")
+}
