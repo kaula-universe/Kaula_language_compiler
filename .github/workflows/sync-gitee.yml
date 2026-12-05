@@ -1,0 +1,127 @@
+name: Sync release snapshot to Gitee
+
+# 目标：GitHub 发布 release / 新打 tag 时，自动把该 tag 的仓库快照 + release 产物同步到 Gitee。
+# 提交路径：把本文件放到 GitHub 主仓 .github/workflows/sync-gitee.yml
+# 说明：GitHub 的 release.yml 用 GITHUB_TOKEN 创建 release 不会触发本工作流的 release:published 事件，
+#       因此本工作流以 push:tags 为主要触发器，并轮询等待 GitHub release（含产物）就绪后再同步。
+
+on:
+  release:
+    types: [published]
+  push:
+    tags: ['v*']
+  # 手动补同步：填 tag 名称，用于回填历史版本
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to sync (e.g. v1.0.195)'
+        required: false
+        default: ''
+
+# 同一 tag 并发去重：release 和 push 事件可能同时触发
+concurrency:
+  group: gitee-sync-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # Gitee 侧：组织 / 仓库名（按实际改）
+  GITEE_OWNER: kaula-universe
+  GITEE_REPO: kaula
+  # Gitee 账号名（用于 HTTPS 认证：用户名:token，不能用 x-access-token）
+  GITEE_USER: zhe116
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          if [ -z "$TAG" ]; then TAG="${{ inputs.tag }}"; fi
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          if [ -z "$TAG" ]; then echo "No tag resolved"; exit 1; fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Syncing tag: $TAG"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 1
+
+      - name: Build snapshot commit (no parent, full source tree)
+        run: |
+          git checkout --orphan kaula-snapshot
+          git add -A
+          git config user.name "kaula-sync-bot"
+          git config user.email "bot@kaula.local"
+          git commit -m "release $TAG (snapshot)"
+          git tag -f "$TAG"
+
+      - name: Push tag + snapshot to Gitee (force to drop full history)
+        env:
+          GITEE_USER: ${{ env.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          git push --force "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            "refs/tags/${TAG}:refs/tags/${TAG}"
+          # 同时推快照分支：tag 指向的 orphan 提交若只经 tag 可达，Gitee 的
+          # release 页面无法渲染（302 回源码归档）；分支可达后页面正常。
+          git push --force "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            "HEAD:refs/heads/kaula-snapshot/${TAG}"
+
+      - name: Wait for GitHub release to be published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # release.yml 仍在构建产物时 release 尚未发布；最多等待 40 分钟
+          for i in $(seq 1 80); do
+            RELEASE=$(curl -sf -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" || true)
+            if [ -n "$RELEASE" ]; then
+              echo "$RELEASE" > /tmp/github_release.json
+              echo "GitHub release ready for $TAG"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "Timeout waiting for GitHub release $TAG" >&2
+          exit 1
+
+      - name: Sync GitHub release assets to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          RELEASE=$(cat /tmp/github_release.json)
+          # 在 Gitee 创建 release（tag 已强制推送，tag 必须先存在）
+          # target_commitish 是 Gitee release API 的**必填**项（缺了返回
+          # {"messages":["target_commitish is missing"]}）→ 传快照提交的 SHA。
+          SNAPSHOT_SHA="$(git rev-parse "$TAG")"
+          GITEE_RELEASE=$(curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"${TAG}\",\"target_commitish\":\"${SNAPSHOT_SHA}\",\"name\":\"${TAG}\",\"body\":\"Released from ${GITHUB_REPOSITORY}\",\"access_token\":\"${GITEE_TOKEN}\"}")
+          REL_ID=$(echo "$GITEE_RELEASE" | jq -r '.id')
+          # Gitee 侧 release 必须真的建成：REL_ID 为空说明 API 调用失败（token
+          # 权限 / tag 不存在等）。此前不校验 → 后续 attach_files 全部 404，
+          # 脚本却照样打印 "uploaded: ..."，**静默失败**：Gitee 上没有产物，
+          # CI 却显示成功（v1.1.430 就是这样丢的产物）。这里显式判失败。
+          if [ -z "$REL_ID" ] || [ "$REL_ID" = "null" ]; then
+            echo "::error::Gitee release 创建失败（响应：$GITEE_RELEASE）"
+            exit 1
+          fi
+
+          # 逐个下载 GitHub 附件并上传到 Gitee
+          # 用文件重定向而不是管道：管道会让 while 跑在子 shell 里，exit 1
+          # 传不出去（失败无法让 job 变红）。
+          echo "$RELEASE" | jq -r '.assets[] | "\(.name)\t\(.browser_download_url)"' > /tmp/assets.tsv
+          while IFS=$'\t' read -r name url; do
+            [ -z "$name" ] && continue
+            curl -sL -o "/tmp/$name" "$url"
+            if ! curl -sf -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name"; then
+              echo "::error::上传到 Gitee 失败：$name"
+              exit 1
+            fi
+            echo "uploaded: $name"
+          done < /tmp/assets.tsv
