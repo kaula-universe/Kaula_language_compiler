@@ -1,0 +1,155 @@
+# modern_syntax.kl —— Kaula 现代语法综合回归语料
+#
+# 覆盖：class（含定长数组字段/方法互调/self）、interface + implements 多态、
+# 带载荷 enum + match（语句与表达式、class 方法内匹配）、lambda 捕获与
+# closure<...> 形参传递、字符串方法链（s.trim().to_upper().substring(...)）、
+# range(start, end, step) 递减迭代、auto 类型推导。
+#
+# 每一项都对应一次真实缺陷修复：
+#   1. lambda 体内错误发射外层变量的 deepfree → C 引用未声明标识符；
+#   2. closure<i64,i64,i64> 与 closure<i64, i64, i64> 被判为不同类型；
+#   3. class 方法内 match self.dir 生成裸 case Up（未限定 Dir_Kind_Up）；
+#   4. s.trim()/s.to_upper() 链式方法退化成不存在的 Object_trim。
+
+import std.io
+import std.string
+
+enum Dir { Up, Right, Down, Left }
+enum Phase { Idle, Run, Done }
+enum Event { Tick, Hit(i64), Quit }
+
+interface Named {
+    fn name() String
+}
+
+class Grid implements Named {
+    cells: [16]i32
+    dir: Dir
+    phase: Phase
+    title: String
+
+    constructor(String name) {
+        self.dir = Dir.Up
+        self.phase = Phase.Idle
+        self.title = name
+        for i in range(16) {
+            self.cells[i] = 0
+        }
+    }
+
+    fn name() String {
+        return self.title
+    }
+
+    fn set(i64 idx, i32 v) {
+        self.cells[idx] = v
+    }
+
+    fn total() i64 {
+        i64 sum = 0
+        for i in range(16) {
+            sum = sum + as<i64>(self.cells[i])
+        }
+        return sum
+    }
+
+    fn turn() {
+        match self.dir {
+            Up => { self.dir = Dir.Right },
+            Right => { self.dir = Dir.Down },
+            Down => { self.dir = Dir.Left },
+            Left => { self.dir = Dir.Up }
+        }
+        self.phase = Phase.Run
+    }
+
+    fn phaseName() String {
+        String out = ""
+        match self.phase {
+            Idle => { out = std.string.create("idle") },
+            Run => { out = std.string.create("run") },
+            Done => { out = std.string.create("done") }
+        }
+        return out
+    }
+}
+
+class Circle implements Named {
+    r: f64
+    constructor(f64 radius) {
+        self.r = radius
+    }
+    fn name() String {
+        return std.string.create("circle")
+    }
+    fn area() f64 {
+        return 3.0 * self.r * self.r
+    }
+}
+
+fn apply(closure<i64, i64, i64> f, i64 a, i64 b) i64 {
+    return f(a, b)
+}
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    Grid g = Grid(std.string.create("grid"))
+    g.set(0, 3)
+    g.set(5, 9)
+    g.turn()
+    check(g.total() == 12, "class array field + method")
+    check(g.dir == Dir.Right, "match in class method (enum)")
+
+    Named n = g
+    String nm = n.name()
+    check(std.string.string_equals(nm, std.string.create("grid")), "interface dispatch")
+
+    Circle c = Circle(2.0)
+    Named cn = c
+    String cname = cn.name()
+    check(std.string.string_equals(cname, std.string.create("circle")), "interface second impl")
+    check(c.area() > 11.9 && c.area() < 12.1, "class numeric method")
+
+    auto mul = fn(x: i64, y: i64) i64 { return x * y }
+    check(apply(mul, 6, 7) == 42, "closure param")
+
+    i64 base = 10
+    auto addBase = fn(x: i64) i64 { return base + x }
+    check(addBase(5) == 15, "lambda capture")
+
+    Event e = Event.Hit(7)
+    i64 dmg = 0
+    match e {
+        Tick => { dmg = 0 },
+        Hit(v) => { dmg = v },
+        Quit => { dmg = -1 }
+    }
+    check(dmg == 7, "enum payload match")
+
+    auto word = match(2) {
+        1 => "one",
+        2 => "two",
+        _ => "many"
+    }
+    check(std.string.string_equals(word, std.string.create("two")), "match expression")
+
+    String s = std.string.create("  kaula  ")
+    String chain = s.trim().to_upper().substring(0, 2)
+    check(std.string.string_equals(chain, std.string.create("KA")), "string method chain")
+    check(s.trim().length() == 5, "chain length")
+
+    i64 rev = 0
+    for i in range(5, 0, -1) {
+        rev = rev * 10 + i
+    }
+    check(rev == 54321, "range step -1")
+
+    check(g.phase == Phase.Run, "enum field state")
+}
