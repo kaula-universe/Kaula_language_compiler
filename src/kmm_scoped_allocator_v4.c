@@ -518,7 +518,10 @@ int kmm_v4_survivor_bucket_grow(int idx) {
     }
     memset(mem, 0, bytes);
     size_t words = (slots + 63) / 64;
-    uint64_t* bm = (uint64_t*)calloc(words, sizeof(uint64_t));
+    // kmm_slab_word_t（8 字节对齐类型）：calloc 返回的指针天然 8 字节对齐，
+    // 与指针类型携带的对齐信息一致 → 编译器能证明 &bm[word] 对齐，
+    // 32 位目标上 8 字节 CAS 内联为 cmpxchg8b（不退化成 libcall）。
+    kmm_slab_word_t* bm = (kmm_slab_word_t*)calloc(words, sizeof(kmm_slab_word_t));
     if (KMM_V4_UNLIKELY(bm == NULL)) {
         free(mem);
         kmm_v4_slab_grow_unlock();

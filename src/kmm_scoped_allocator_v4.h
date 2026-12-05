@@ -948,6 +948,14 @@ extern size_t kmm_v4_slab_shrink(void);
 #define KMM_V4_SLAB_ALWAYS_INLINE inline
 #endif
 
+// slab 位图的一个字。**类型自带 8 字节对齐**：位图指针的类型即携带对齐
+// 信息，编译器才能证明 &bitmap[word] 是 8 字节对齐的 —— 32 位目标（i386
+// 裸机）上未证明对齐的 uint64_t 原子操作会被 clang 降级成
+// __atomic_* libcall，而裸机没有 libatomic → 链接期 undefined symbol
+// （docs/core-runtime.md §2.7）。补充区级（堆上）的位图由 calloc 分配，
+// 运行时同样是 8 字节对齐 ✓。
+typedef uint64_t KMM_V4_ALIGN64 kmm_slab_word_t;
+
 // Slab 级别（level）：一个 size class 的槽位按级组织。
 // level 0 = 初始区（热区：扫描/分配/释放路径只碰它）；
 // level L>0 = 桶满时追加的补充区（冷区，容量按 4^L 几何增长）。
@@ -961,7 +969,7 @@ extern size_t kmm_v4_slab_shrink(void);
 // 天然无漂移。
 typedef struct {
     uint8_t*  slots;        // 本级槽位内存（slots_count * bucket_size）
-    uint64_t* bitmap;       // 本级占用位图（level 0 指向桶内联位图）
+    kmm_slab_word_t* bitmap; // 本级占用位图（level 0 指向桶内联位图；对齐见 kmm_slab_word_t）
     uint8_t*  fmark;        // 本级逐槽"已释放"标记（1 字节/槽；level 0 指向桶内联数组）
     size_t    slots_count;  // 本级槽位数
     size_t    free_hint;    // 下一个可能空闲的槽位（原子操作用 __atomic 内建）
@@ -1063,7 +1071,7 @@ typedef struct {
     size_t cur_level;                     // 当前分配级（原子访问）
     size_t total_slots;                   // 全部级总槽位容量（统计用）
     kmm_slab_level_t extra[KMM_V4_SLAB_MAX_LEVELS - 1]; // level 1.. 的补充区（冷）
-    uint64_t bitmap0[KMM_V4_SLAB_BITMAP_WORDS];        // level 0 位图（热：CAS 目标）
+    kmm_slab_word_t bitmap0[KMM_V4_SLAB_BITMAP_WORDS];  // level 0 位图（热：CAS 目标，8 字节对齐）
     uint8_t  fmark0[KMM_V4_SLAB_SLOTS];               // level 0 逐槽"已释放"标记（冷）
 } kmm_slab_bucket_t;
 

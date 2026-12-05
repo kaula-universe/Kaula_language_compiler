@@ -763,6 +763,11 @@ HOSTED_ONLY_TESTS = {
     # object_freestanding_unsupported（此前字面量漏了这道闸门，L5 以
     # "undefined symbol: dynobj_*" 判红）。恢复托管 dynobj 前维持跳过。
     "object_literal",
+    # modern_syntax：语料里的捕获闭包在 freestanding 下被前端明确拒绝
+    # （"capturing closures require hosted allocation"——闭包环境要堆分配，
+    # 裸机没有托管堆）。与 object_* 同类：属"预期的托管限定特性"，跳过
+    # 而不是判红（语料本身仍是 hosted 侧的有效回归）。
+    "modern_syntax",
 }
 
 
