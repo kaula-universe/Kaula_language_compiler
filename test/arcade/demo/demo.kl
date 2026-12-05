@@ -24,19 +24,23 @@ fn main() {
     }
     std.io.print("\x1b[?1049h\x1b[?25l\x1b[2J")
     while (true) {
+        // 先把**已经到达**的按键读干净，再看停止文件。
+        // 顺序反了会丢分：停止文件先出现时游戏立刻退出，玩家刚按下的键
+        // 还没被读就被丢掉 → 存档里 score=0（冒烟用例在慢 CI 上就是这个
+        // 现象：编译结束与喂键撞在一起）。
+        i32 k = std.io.read_key()
+        if k != 0 {
+            if k == 113 {
+                break
+            }
+            score = score + 1
+            if score > best {
+                best = score
+            }
+        }
         bool stopNow = std.fs.fs_exists(stop)
         if (stopNow) {
             break
-        }
-        i32 k = std.io.read_key()
-        if (k == 113) {
-            break
-        }
-        if (k != 0) {
-            score = score + 1
-        }
-        if (score > best) {
-            best = score
         }
         std.io.println("\x1b[Hdemo score=", score, " best=", best, " (keys +1, q quit)   ")
         std.time.time_sleep(30)

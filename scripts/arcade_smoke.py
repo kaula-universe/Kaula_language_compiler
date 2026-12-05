@@ -109,13 +109,26 @@ def main() -> int:
             stdout=out_file, stderr=subprocess.STDOUT,
         )
         try:
-            time.sleep(2.5)
-            for _ in range(8):
+            # **从一开始就持续喂键**，直到进程退出。
+            #
+            # 之前是"启动后固定睡 2.5s，再喂 8 次（共 2.4s 窗口）"——这个
+            # 窗口相对"游戏实际存活的区间"是错位的，两种漂移都会喂空：
+            #   编译很快（CI 上 ~2.5s）：窗口落在游戏**已经退出**之后
+            #     → 键全喂给死掉的游戏 → 存档 score=0；
+            #   游戏启动晚（runner 慢 → 游戏包编译久）：窗口落在游戏
+            #     **还没启动**之前 → 键进了 pty 行缓冲，游戏读不到。
+            # 持续喂键让"游戏何时启动/结束"都不再影响结果：键一直在流，
+            # 游戏活着的任意时刻都能读到；游戏退出前也会先把已到达的键
+            # 读干净（test/arcade/demo/demo.kl 的循环顺序）。
+            feed_deadline = time.time() + max(20.0, args.timeout / 2)
+            while time.time() < feed_deadline:
                 try:
                     proc.stdin.write(b"aaa")
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError):
                     # 编译可能已结束、script 已退出；按键不再需要。
+                    break
+                if proc.poll() is not None:
                     break
                 time.sleep(0.3)
             time.sleep(6)
