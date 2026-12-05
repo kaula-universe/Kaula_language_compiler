@@ -43,6 +43,12 @@ typedef void (*kmm5_oom_fn)(size_t size);
 /* 设置 OOM 处理器；NULL 恢复默认（打印尺寸并 abort）。 */
 void kmm5_set_oom_handler(kmm5_oom_fn fn);
 
+/* OOM 兜底（生成码判空失败路径）：
+ * 自定义 handler 返回后分配仍失败（或未设 handler）时由生成码调用。
+ * 触发默认致命路径（打印尺寸并 abort），不会再回调用户 handler——
+ * handler 在 kmm5_alloc 内部已经拿到过一次自救机会。 */
+void kmm5_oom_die(size_t size);
+
 /* ---------- 基础分配 ---------- */
 
 /* HEAP 分配（survivor slab/页式），支持 kmm5_release 精确释放。 */

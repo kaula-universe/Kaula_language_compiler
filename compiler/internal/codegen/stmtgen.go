@@ -57,14 +57,14 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 	case *ast.TypeAliasStatement:
 		return sg.codegen.typeGenerator.GenerateTypeAliasStatement(s)
 	case *ast.IfStatement:
-		return sg.generateIfStatement(s)
+		return sg.withFreshV5ReleaseScope(func() string { return sg.generateIfStatement(s) })
 	case *ast.SwitchStatement:
 		// 跳转表语句：由 internal/opt 的「if 链转跳转表」优化产出
-		return sg.generateSwitchStatement(s)
+		return sg.withFreshV5ReleaseScope(func() string { return sg.generateSwitchStatement(s) })
 	case *ast.WhileStatement:
-		return sg.generateWhileStatement(s)
+		return sg.withFreshV5ReleaseScope(func() string { return sg.generateWhileStatement(s) })
 	case *ast.ForInStatement:
-		return sg.generateForInStatement(s)
+		return sg.withFreshV5ReleaseScope(func() string { return sg.generateForInStatement(s) })
 	case *ast.ReturnStatement:
 		return sg.generateReturnStatement(s)
 	case *ast.BreakStatement:
@@ -81,7 +81,10 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 		if s == nil {
 			return ""
 		}
-		return sg.generateVariableDeclaration(s)
+		// C1：同名重新声明 = 新实例，清除上一实例的释放登记
+		delete(sg.codegen.v5ReleasedVars, s.Name)
+		// C2：kmm5 系分配的结果判空兜底（kmm5_alloc/alloc_zero/alloc_in/region_new）
+		return sg.generateVariableDeclaration(s) + sg.v5AllocNullGuard(s)
 	case *ast.ExternStatement:
 		if s == nil {
 			return ""
@@ -100,6 +103,14 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 		 * Frame 的老路上，安静返回垃圾值。
 		 */
 		sg.noteSpawnAssignedToTarget(s.Expression)
+		// C1：普通赋值 = 目标变量重新持有/指向新值，清除其释放登记
+		if bin, ok := s.Expression.(*ast.BinaryExpression); ok && bin.Operator == "=" {
+			if id, ok := bin.Left.(*ast.Identifier); ok {
+				delete(sg.codegen.v5ReleasedVars, id.Name)
+			}
+		}
+		// C1：语句级 kmm5_release(p) → 编译期二次释放检测 + 生成 `p = NULL`
+		v5Trail := sg.v5ReleaseNullTrail(s.Expression)
 		// 检查是否是 PrefixCallExpression
 		if prefixCall, ok := s.Expression.(*ast.PrefixCallExpression); ok {
 			return sg.generatePrefixCallBody(prefixCall)
@@ -117,17 +128,17 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 			if memberAccess, isMemberAccess := callExpr.Function.(*ast.MemberAccessExpression); isMemberAccess {
 				// 跨线程逃逸：thread_create/thread_pool_add_task 的实参对象被
 				// 另一线程异步使用，必须提升到幸存段并抑制提前回收（防 UAF）。
-				if prefix, ok := sg.handleThreadSpawnEscape(callExpr); ok {
-					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
-				}
+			if prefix, ok := sg.handleThreadSpawnEscape(callExpr); ok {
+				return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
+			}
 				// 模块限定调用（std.container.vector_push_back 等）：被调函数名
 				// 在最内层 Member 上，同样要按"可能被长期持有"做实参提升——否则
 				// 元素/对象存进全局容器后，调用方 scope_pop 一回卷就悬垂。
 				if prefix := sg.emitCallArgPromotePrefix(memberAccess.Member, callExpr.Args); prefix != "" {
-					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
+					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
 				}
 				// 这是模块函数调用，直接生成函数调用代码
-				return sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
+				return sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
 			}
 			// 修复 #25：跨函数参数所有权提升（* 类型形参 = ModeOwned，消费调用方指针）
 			if callee, ok := callExpr.Function.(*ast.Identifier); ok && callee.Name != "" {
@@ -137,9 +148,9 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 				if len(promotes) == 0 {
 					promotes = sg.structuralCallArgPromotes(callee.Name, callExpr.Args)
 				}
-				if prefix := sg.emitPromotePrefixFor(promotes, "promote arg into callee"); prefix != "" {
-					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
-				}
+			if prefix := sg.emitPromotePrefixFor(promotes, "promote arg into callee"); prefix != "" {
+				return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
+			}
 			}
 		}
 		// String 载荷所有权边界（clone-on-write / clone-on-read）：
@@ -166,9 +177,9 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 			return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
 		}
 		// 其他表达式语句
-		return sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n"
+		return sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
 	case *ast.BlockStatement:
-		return sg.generateBlockStatement(s)
+		return sg.withFreshV5ReleaseScope(func() string { return sg.generateBlockStatement(s) })
 	case *ast.YieldStatement:
 		return sg.generateYieldStatement(s)
 	case *ast.ReleaseStatement:
@@ -3917,6 +3928,97 @@ func isReleaseCallName(name string) bool {
 	return name == "free" || strings.HasSuffix(name, "_free")
 }
 
+// withFreshV5ReleaseScope 在隔离的释放登记环境中生成控制流子结构（C1）。
+// kmm5_release 的编译期二次释放检测只对"同一直线语句序列"生效：进入
+// if/循环/嵌套块前清空登记、退出后恢复——分支内/跨迭代的双重释放不在
+// 直线检测范围内（保守，绝不误报）。
+func (sg *StatementGenerator) withFreshV5ReleaseScope(gen func() string) string {
+	saved := sg.codegen.v5ReleasedVars
+	sg.codegen.v5ReleasedVars = make(map[string]bool)
+	code := gen()
+	sg.codegen.v5ReleasedVars = saved
+	return code
+}
+
+// v5ReleaseNullTrail 处理语句级 `std.memory.kmm5_release(p)`（C1 修复）。
+// 返回值追加在语句生成的 C 代码之后：生成 `p = NULL;`（置空防二次释放，
+// 见函数尾注释）。
+// 同时做编译期二次释放检测：同一变量在同一执行路径上（中间无重新赋值/
+// 重新声明）第二次 kmm5_release → 编译错误。释放后置空使悬垂指针立即可
+// 判定（后续 free(NULL) 是安全 no-op，解引用 NULL 立刻暴露而非静默 UAF）。
+// 非语句级 release 调用（表达式位置、非裸标识符实参）返回 ""，不干预。
+func (sg *StatementGenerator) v5ReleaseNullTrail(expr ast.Expression) string {
+	call, ok := expr.(*ast.CallExpression)
+	if !ok || call == nil {
+		return ""
+	}
+	if calledFuncName(call.Function) != "kmm5_release" {
+		return ""
+	}
+	if len(call.Args) != 1 {
+		return ""
+	}
+	id, ok := call.Args[0].(*ast.Identifier)
+	if !ok || id.Name == "" {
+		return ""
+	}
+	// 编译期二次释放检测（直线范围；控制流边界由 withFreshV5ReleaseScope 隔离）
+	if sg.codegen.v5ReleasedVars[id.Name] {
+		sg.codegen.error(fmt.Sprintf(
+			"[kmm5] 变量 %q 在同一执行路径上被 kmm5_release 释放两次（首次释放后未重新赋值）：二次释放，编译期拒绝",
+			id.Name))
+	}
+	sg.codegen.v5ReleasedVars[id.Name] = true
+	return id.Name + " = NULL; /* kmm5_release: post-release NULL (C1) */\n"
+}
+
+// v5AllocNullGuard 为 kmm5 系分配的声明生成判空兜底（C2 修复）。
+//
+//	r = std.memory.kmm5_alloc(n)      → if ((r) == NULL) { kaula_oom_die(...); }
+//	r = std.memory.kmm5_alloc_in(n,r) → 同上（region bump 分配失败返回 NULL
+//	                                     且**不**触发 runtime 内部 OOM 路径，
+//	                                     判空兜底是 handler 可达的唯一通道）
+//	r = std.memory.kmm5_region_new()  → 同上
+//
+// hosted 构建下 kaula_oom_die → kmm5_oom_die（打印尺寸并 abort）；
+// freestanding/静态池 → 不链接 kmm5.o 的安全桩。见 std/memory/memory.h。
+func (sg *StatementGenerator) v5AllocNullGuard(stmt *ast.VariableDeclaration) string {
+	if stmt == nil || stmt.Name == "" || stmt.Value == nil {
+		return ""
+	}
+	var call *ast.CallExpression
+	switch v := stmt.Value.(type) {
+	case *ast.CallExpression:
+		call = v
+	case *ast.TypeCastExpression:
+		if c, ok := v.Expression.(*ast.CallExpression); ok {
+			call = c
+		}
+	case *ast.ParenExpression:
+		if c, ok := v.Inner.(*ast.CallExpression); ok {
+			call = c
+		}
+	}
+	if call == nil {
+		return ""
+	}
+	fnName := calledFuncName(call.Function)
+	isV5Alloc := fnName == "kmm5_alloc" || fnName == "kmm5_alloc_zero" ||
+		fnName == "kmm5_alloc_in" || fnName == "kmm5_region_new"
+	if !isV5Alloc {
+		return ""
+	}
+	// 尽量携带真实请求尺寸进诊断输出；非字面/可生成表达式时退化为 0
+	sizeExpr := "0"
+	if len(call.Args) > 0 && call.Args[0] != nil {
+		if s := strings.TrimSpace(sg.codegen.expressionGenerator.GenerateExpression(call.Args[0])); s != "" {
+			sizeExpr = s
+		}
+	}
+	return fmt.Sprintf("if ((%s) == NULL) { kaula_oom_die((size_t)(%s)); } /* kmm5 alloc null-guard (C2) */\n",
+		stmt.Name, sizeExpr)
+}
+
 // calledFuncName 取调用表达式的最后一段函数名（std.memory.kmm_v4_free → kmm_v4_free）。
 func calledFuncName(expr ast.Expression) string {
 	switch e := expr.(type) {
@@ -5474,7 +5576,12 @@ func (sg *StatementGenerator) isPromotableAggregate(name string) bool {
 		return false
 	}
 	// classTypes[className]==true 标记 class/struct 类型，字段里可能有指针
-	return sg.codegen.typeGenerator.classTypes[kaulaType]
+	// C3 修复：struct 也参与深提升判定——深释放（EnsureDeepFreeCB）同时覆盖
+	// class 与 struct，若 promote 判定漏掉 struct，struct 聚合会被浅提升
+	// （外壳进幸存段、指针字段仍指向已回卷的作用域内存）→ 随后的深释放
+	// 按已提升口径遍历字段释放 → struct 悬垂/UAF。
+	return sg.codegen.typeGenerator.classTypes[kaulaType] ||
+		sg.codegen.typeGenerator.structTypes[kaulaType]
 }
 
 // emitPromoteForType 根据被提升变量的类型分派 promote 代码（任务①②的统一入口）：

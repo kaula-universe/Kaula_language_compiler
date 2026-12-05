@@ -23,6 +23,12 @@ static void kmm5_oom_default(size_t size) {
     abort();
 }
 
+void kmm5_oom_die(size_t size) {
+    /* C2 修复：生成码判空失败路径。handler 已在 kmm5_alloc 内部拿到过
+     * 一次自救机会，这里不再回调用户 handler，直接走默认致命路径。 */
+    kmm5_oom_default(size);
+}
+
 void kmm5_set_oom_handler(kmm5_oom_fn fn) {
     g_kmm5_oom_handler = fn;
 }
@@ -45,6 +51,13 @@ void *kmm5_alloc(size_t size) {
     void *p = kmm_v4_alloc_global(size);
     if (p == NULL) {
         kmm5_oom(size);
+        /* C2 修复：自定义 handler 可能通过释放缓存完成自救——返回后重试
+         * 一次；仍失败说明 handler 未兜住，走默认致命路径（abort）。
+         * 保证本函数对调用方"要么成功要么不返回"，生成码判空只是双保险。 */
+        p = kmm_v4_alloc_global(size);
+        if (p == NULL) {
+            kmm5_oom_default(size);
+        }
     }
     return p;
 }
@@ -61,6 +74,12 @@ void *kmm5_alloc_scope(size_t size) {
     void *p = kmm_v4_alloc_auto(size);
     if (p == NULL) {
         kmm5_oom(size);
+        /* C2 修复：与 kmm5_alloc 同口径——handler 自救后重试一次，
+         * 仍失败走默认致命路径（abort）。 */
+        p = kmm_v4_alloc_auto(size);
+        if (p == NULL) {
+            kmm5_oom_default(size);
+        }
     }
     return p;
 }

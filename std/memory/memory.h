@@ -179,6 +179,28 @@ bool kmm_v4_global_free(void* ptr);
 #endif
 
 /* ============================================================================
+ * C2 修复：生成码分配判空兜底
+ * ============================================================================
+ * 生成码对 kmm5 系分配（kmm5_alloc / alloc_zero / alloc_in / region_new）
+ * 的结果判空，失败时调用 kaula_oom_die 触发致命路径——保证 OOM handler
+ * 在生成码层面真实可达（handler 自救失败不再静默 NULL 解引用）。
+ *
+ * hosted（链接 kmm5.o）→ 转发 kmm5_oom_die（打印尺寸并 abort）；
+ * freestanding / 静态池 → 不链接 kmm5.o，静态池分配语义下不会拿到 NULL，
+ * 提供一个不返回的桩保证链接完整（防御性，正常控制流不可达）。 */
+#if defined(KMM_SCOPED_ALLOCATOR_V4_H) && !defined(KAULA_FREESTANDING) && !defined(KMM_V4_STATIC_POOL)
+static inline void kaula_oom_die(size_t size) {
+    kmm5_oom_die(size);
+}
+#else
+static inline void kaula_oom_die(size_t size) {
+    /* freestanding / 静态池：无 kmm5 兜底入口；分配失败本不该到这里。 */
+    (void)size;
+    for (;;) { /* 不返回 */ }
+}
+#endif
+
+/* ============================================================================
  * KMM V5 region API（stdlib 桥接）
  * region 是独立 bump arena（malloc 后端），region_free 一次性回收全部内存，
  * 是"对象树/子树生命周期"的批量回收入口。

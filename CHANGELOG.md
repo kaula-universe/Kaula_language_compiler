@@ -10,6 +10,19 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 生成码安全三修复（C1/C2/C3）**（见 docs/kmm5.md §3.5）：
+  - **C1 释放后置 NULL + 编译期二次释放检测**：语句级 `kmm5_release(p)`
+    之后生成 `p = NULL`；同一执行路径二次 release 编译期报错（不跨分支，
+    绝不误报）；
+  - **C2 分配判空（OOM 兜底可达）**：`kmm5_alloc/alloc_zero/alloc_in/
+    region_new` 声明生成 `kaula_oom_die` 判空兜底（region bump 失败返回
+    NULL 原本绕过 runtime OOM 路径）；runtime `kmm5_alloc/alloc_scope`
+    在 handler 自救后重试一次，仍失败 abort——自定义 OOM handler 真正生效；
+  - **C3 promote/free 类型集合对称（struct 悬垂）**：深提升 cb 与
+    `isPromotableAggregate` 对称覆盖 class+struct，指针字段子 cb 用
+    pointee 裸名判定递归合成——struct 聚合不再被浅提升后悬垂；
+  - 回归：`v5_release_alloc_promote_test.go` 9 用例 + 既有全量 codegen
+    测试 + test_kmm5_api.c 41 项全过。
 - **KMM V5 Phase 6（内存效率 + 安全最终解实验）**：
   - **增长因子 4^L → 2^L**：容量过冲上界 x4 → x2，20 万对象 heap 开销
     x1.83 → x1.40；修复分配慢路径从不复扫 cur 以下级的缺陷（churn 负载

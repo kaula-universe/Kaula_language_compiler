@@ -469,6 +469,13 @@ type CodeGenerator struct {
 	regionReturnFuncs map[string]bool
 	varOrigins      map[string]string
 	promotedVars     map[string]bool
+	// v5ReleasedVars: 当前直线语句序列中已被 kmm5_release 释放且未重新赋值的
+	// 变量集合（C1 修复）。用途：
+	//  1. 编译期二次释放检测：同一变量在同一执行路径上二次 release → error；
+	//  2. 生成 `var = NULL`（防悬垂/二次释放运行期可判定）。
+	// 控制流边界（if/循环/嵌套块）进入前清空、退出后恢复——只做直线检测，
+	// 绝不跨分支误报。
+	v5ReleasedVars map[string]bool
 	// ownedObjVars: 本作用域内由类构造函数新建的对象（`Elem e = Elem()`）。
 	// 这类对象归当前作用域所有，一旦把指针交给可能长期持有的被调方
 	// （vector_push_back 等 C 侧容器）就必须提升；而 elem_at()/vector_get()
@@ -772,7 +779,13 @@ func (cg *CodeGenerator) EnsureDeepPromoteCB(kaulaType string) string {
 	if kaulaType == "" {
 		return ""
 	}
-	if cg.typeGenerator == nil || !cg.typeGenerator.classTypes[kaulaType] {
+	// C3 修复（promote/free 类型集合对称化）：深释放 cb（EnsureDeepFreeCB）
+	// 同时覆盖 class 与 struct，而深提升 cb 此前只覆盖 class——struct 形态
+	// 的聚合（如 left/right 指针树）被浅提升：外壳进了幸存段，指针字段仍指向
+	// 已回卷的作用域内存，随后深释放按"已提升"口径遍历字段释放 → 悬垂/UAF。
+	// 对称化：struct 与 class 同等参与深提升 cb 合成。
+	if cg.typeGenerator == nil ||
+		(!cg.typeGenerator.classTypes[kaulaType] && !cg.typeGenerator.structTypes[kaulaType]) {
 		return "" // 非 class/struct：不需要 cb
 	}
 	if _, ok := cg.deepPromoteCBEmitted[kaulaType]; ok {
@@ -824,10 +837,15 @@ func (cg *CodeGenerator) EnsureDeepPromoteCB(kaulaType string) string {
 			hasPtrField = true
 			pointeeType := strings.TrimRight(fcType, "*")
 			fieldCB := "NULL"
-			if cg.typeGenerator != nil && cg.typeGenerator.classTypes[f.Type] {
-				// f.Type 是原始 Kaula 类型名（class 注册名）；
-				// 如果它是 class，则 pointeeType 对应的就是该 class 的 C 结构。
-				if subCB := cg.EnsureDeepPromoteCB(f.Type); subCB != "" {
+			// C3 修复：与 EnsureDeepFreeCB 同口径——聚合判定用 pointee 裸名
+			// （f.Type 形如 "Node*"，直接查 classTypes[f.Type] 会因键不匹配
+			// 永远走 POD 分支），且同时覆盖 class 与 struct。
+			pointeeName := strings.TrimSpace(strings.TrimRight(f.Type, "*"))
+			if cg.typeGenerator != nil && pointeeName != "" &&
+				(cg.typeGenerator.classTypes[pointeeName] || cg.typeGenerator.structTypes[pointeeName]) {
+				// f.Type 是原始 Kaula 类型名（class/struct 注册名）；
+				// pointeeType 对应的就是该聚合的 C 结构。
+				if subCB := cg.EnsureDeepPromoteCB(pointeeName); subCB != "" {
 					fieldCB = subCB
 				} else {
 					// 理论上不可达：classTypes[f.Type] 为 true 的 EnsureDeepPromoteCB
@@ -882,8 +900,9 @@ func (cg *CodeGenerator) EnsureDeepPromoteCB(kaulaType string) string {
 			body.WriteString(fmt.Sprintf(
 				"    /* void* field '%s' is opaque to SOR; leaving shallow-copy */\n",
 				f.Name))
-		} else if cg.typeGenerator != nil && cg.typeGenerator.classTypes[f.Type] {
-			// 内嵌聚合类型（非指针 class 字段，值语义）：外层 promote_deep 已经 memcpy
+		} else if cg.typeGenerator != nil &&
+			(cg.typeGenerator.classTypes[f.Type] || cg.typeGenerator.structTypes[f.Type]) {
+			// 内嵌聚合类型（非指针 class/struct 字段，值语义）：外层 promote_deep 已经 memcpy
 			// 了整个结构体（包括内嵌值字段的字节内容），因此**不能**再调用
 			// kmm_v4_scope_promote_p_deep：后者对 &(self->f) 转 (void**) 会把值字段
 			// 的起始若干字节（刚好等于 sizeof(void*)）当成指针再分配一遍，会把
@@ -2119,6 +2138,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		externOriginVars:         make(map[string]bool),
 		varOrigins:               make(map[string]string),
 		promotedVars:             make(map[string]bool),
+		v5ReleasedVars:           make(map[string]bool),
 		ownedObjVars:             make(map[string]bool),
 		earlyFreedVars:           make(map[string]bool),
 		exportedFuncNames:        make(map[string]bool),
@@ -3715,6 +3735,8 @@ func (cg *CodeGenerator) ResetFunctionLocalState() {
 	cg.returnEscapedLocals = make(map[string]bool)
 	cg.currentChain = nil
 	cg.chainReceivers = make(map[string]bool)
+	// C1：释放登记是 per-function 直线语义，函数切换必须清空
+	cg.v5ReleasedVars = make(map[string]bool)
 }
 
 // SetReturnEscapeScan 注入全局「返回链逃逸」预扫描结果（见 return_escape_scan.go）。

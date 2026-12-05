@@ -72,6 +72,49 @@ Kaula 侧（`std.memory`）：`kmm5_alloc` / `kmm5_alloc_zero` / `kmm5_alloc_sco
 6. **region 是独立 malloc 后端的 bump arena**：与 V4 池互不影响，
    `region_free` 批量归还全部 chunk。Phase 3 由编译器自动生成隐式 region。
 
+## 3.5 生成码安全三修复（C1/C2/C3）
+
+针对"V5 有 OOM handler 但生成码不判空 → handler 永远不可达"等三个审查项，
+编译器与 runtime 侧同步落地：
+
+### C1 · 释放后置 NULL + 编译期二次释放检测
+
+- 语句级 `std.memory.kmm5_release(p)` 之后，生成码追加 `p = NULL;`：
+  悬垂指针立即可判定（后续 `free(NULL)` 安全 no-op，误用 NULL 立刻暴露，
+  而非静默 UAF）。
+- 同一执行路径（直线语句序列，中间无重新赋值/重新声明）对同一变量二次
+  `kmm5_release` → **编译期报错**。检测不跨分支/跨迭代（保守，绝不误报）；
+  分支内/循环内的释放仍由 runtime 的重复释放拒绝兜底（计入
+  `kmm5_stats.double_free_count`）。
+- 只对 V5 的 `kmm5_release` 生效；`kmm_v4_*` / libc 释放行为不变。
+
+### C2 · 分配判空（OOM 兜底可达）
+
+- 声明初始化为 `kmm5_alloc` / `kmm5_alloc_zero` / `kmm5_alloc_in` /
+  `kmm5_region_new` 时，生成码追加
+  `if ((v) == NULL) { kaula_oom_die((size_t)(...)); }`。
+  其中 `kmm5_alloc_in`（region bump）失败返回 NULL 且**不**触发 runtime
+  内部 OOM 路径——生成码判空兜底是其 OOM 可达的唯一通道。
+- runtime 侧 `kmm5_alloc` / `kmm5_alloc_scope`：handler 触发后重试一次；
+  仍失败走默认致命路径（打印尺寸并 abort）。语义保证："要么成功要么不
+  返回"，自定义自救 handler（释放缓存后返回）现在真正生效。
+- `kaula_oom_die` 在 `std/memory/memory.h` 提供：hosted → `kmm5_oom_die`；
+  freestanding / 静态池 → 安全桩（不链接 kmm5.o，链接完整）。
+
+### C3 · promote/free 类型集合对称（struct 悬垂）
+
+- 根因：深释放 cb（`__kaula_deepfree_T`）覆盖 class 与 struct，而深提升
+  cb（`__kaula_deeppromote_T`）此前只覆盖 class，且指针字段子 cb 判定
+  用带星号键（`classTypes["Node*"]` 永远 miss）。
+- 后果：struct 聚合被浅提升（外壳进幸存段、指针字段仍指向已回卷的作用域
+  内存），随后深释放按"已提升"口径遍历字段释放 → 悬垂/UAF。
+- 修复：`EnsureDeepPromoteCB` 与 `isPromotableAggregate` 对称覆盖
+  class + struct；指针字段用 pointee 裸名判定并递归合成子 cb（与深释放
+  同一套可达性判定）。
+
+回归测试：`compiler/internal/codegen/v5_release_alloc_promote_test.go`；
+C 侧 `test/concurrency/test_kmm5_api.c`（41 项断言全过）。
+
 ## 4. Phase 路线（当前全量落地状态）
 
 | Phase | 内容 | 状态 |
