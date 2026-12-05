@@ -283,6 +283,22 @@ def refs(cwd, pattern):
     return [r.strip() for r in (out or "").split("\n") if r.strip()]
 
 
+def is_snapshot_tag(cwd, tag):
+    """tag 是否指向"快照型"提交（无父提交的 orphan 提交）。
+
+    sync-gitee 为了让 Gitee 侧只保留源码快照（不带完整历史），会造一个
+    orphan 提交并把 Gitee 的 tag 指过去。那是**镜像产物**，不是发布标记：
+    若把它回写 GitHub，GitHub 的 tag 就不再指向真实发布提交 →
+    release 工作流"tag 名 vs 版本文件"校验会因版本算成 v1.1.0 而判红
+    （v1.1.483 就这样红过：tag 被换成快照提交）。
+    """
+    rc, out, _ = run_git(["rev-list", "--parents", "-n", "1", f"refs/tags/{tag}"], cwd=cwd)
+    if rc != 0 or not out:
+        return False
+    parts = out.split()
+    return len(parts) <= 1   # 只有自身、没有父提交 → orphan 快照
+
+
 def sync_repo(meta, exclude, apply=True):
     """同步单个已在两端都存在的仓库。meta = 统一 dict(name, gh, gee)。
 
@@ -404,7 +420,14 @@ def sync_repo(meta, exclude, apply=True):
 
     # ---- tag：并集推送（不删除） ----
     for t in refs(tmp, "refs/tags/"):
-        do_push(["gh", f"{t}:refs/tags/{t.split('refs/tags/',1)[1]}"], f"{name} tag -> GH")
+        tag_name = t.split('refs/tags/', 1)[1]
+        # 快照型 tag（sync-gitee 造的 orphan 提交）只是 Gitee 侧的镜像产物，
+        # 不能回写 GitHub：GitHub 的 tag 必须指向真实发布提交，否则 release
+        # 工作流的"tag 名 vs 版本文件"校验会因为版本算成 v1.1.0 而判红。
+        if is_snapshot_tag(tmp, tag_name):
+            log(f"  (skip) {name} tag {tag_name} -> GH: 快照型 tag（镜像产物，不回写 GitHub）")
+            continue
+        do_push(["gh", f"{t}:refs/tags/{tag_name}"], f"{name} tag -> GH")
     gh_tag_map = {h.split("gh/tags/", 1)[1]: h for h in refs(tmp, "refs/remotes/gh/tags/")}
     for tname, tfull in gh_tag_map.items():
         if f"refs/tags/{tname}" not in gitee_head_set and tname not in [t.split("refs/tags/", 1)[1] for t in refs(tmp, "refs/tags/")]:

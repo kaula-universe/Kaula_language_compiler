@@ -11,6 +11,9 @@ permissions:
 
 jobs:
   build-windows:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +48,9 @@ jobs:
 
       - name: Get version from generated file
         id: version
+        outputs:
+          version: ${{ steps.version.outputs.version }}
+          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           $version = python scripts/version.py --release --from-file
           $snapshot = python scripts/version.py --snapshot --from-file
@@ -104,6 +110,9 @@ jobs:
           path: release/*.exe
 
   build-linux:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -132,6 +141,9 @@ jobs:
 
       - name: Get version from generated file
         id: version
+        outputs:
+          version: ${{ steps.version.outputs.version }}
+          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           echo "version=$(python scripts/version.py --release --from-file)" >> $GITHUB_OUTPUT
           echo "snapshot=$(python scripts/version.py --snapshot --from-file)" >> $GITHUB_OUTPUT
@@ -168,6 +180,9 @@ jobs:
             release/rpm/*.rpm
 
   build-macos:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      snapshot: ${{ steps.version.outputs.snapshot }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -194,6 +209,9 @@ jobs:
 
       - name: Get version from generated file
         id: version
+        outputs:
+          version: ${{ steps.version.outputs.version }}
+          snapshot: ${{ steps.version.outputs.snapshot }}
         run: |
           echo "version=$(python scripts/version.py --release --from-file)" >> $GITHUB_OUTPUT
           echo "snapshot=$(python scripts/version.py --snapshot --from-file)" >> $GITHUB_OUTPUT
@@ -248,33 +266,34 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Generate version file
-        run: python scripts/version.py --update
-        env:
-          PYTHONIOENCODING: utf-8
-
       - name: Get version from generated file
         id: version
         run: |
-          VERSION="$(python scripts/version.py --release --from-file)"
+          # 版本号取**构建实际用的那个**（build job 的输出），不在这里重新
+          # 生成：release job 运行时，tag 可能已被镜像同步回写成 Gitee 的快照
+          # 提交（无父提交 → 版本减法算出 v1.1.0），重新生成会得到假版本。
+          VERSION="${{ needs.build-windows.outputs.version }}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           # 安装包文件名一律不带 v 前缀（build_deb/rpm/dmg 与 NSIS OutFile 都 lstrip('v')），
           # Release 正文必须与实际产物同名，否则下载链接指向不存在的文件。
           echo "ver=${VERSION#v}" >> "$GITHUB_OUTPUT"
-          echo "snapshot=$(python scripts/version.py --snapshot --from-file)" >> "$GITHUB_OUTPUT"
+          echo "snapshot=${{ needs.build-windows.outputs.snapshot }}" >> "$GITHUB_OUTPUT"
         env:
           PYTHONIOENCODING: utf-8
 
-      - name: Verify tag matches generated version file
+      - name: Verify tag matches built version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          FILE_VERSION="$(python scripts/version.py --release --from-file)"
+          # 用构建 job 产出的版本（= 产物文件名里的那个版本）比对 tag 名：
+          # tag 指向真实发布提交时两者相等；tag 被镜像同步换成快照提交时，
+          # 构建侧算出的版本会与 tag 名不一致 → 显式判红，不发错版本。
+          FILE_VERSION="${{ needs.build-windows.outputs.version }}"
           echo "tag 名:       $TAG"
-          echo "版本文件版本: $FILE_VERSION"
+          echo "构建版本:     $FILE_VERSION"
           if [ "$TAG" != "$FILE_VERSION" ]; then
-            echo "::error::tag 名($TAG) 与构建生成的版本文件($FILE_VERSION) 不一致，拒绝发布错误版本号的 Release"
+            echo "::error::tag 名($TAG) 与构建版本($FILE_VERSION) 不一致，拒绝发布错误版本号的 Release"
             exit 1
           fi
         env:
