@@ -1,0 +1,51 @@
+# 回归：逐节点分配 → 链式遍历 → 逐节点释放。
+#
+# 修复前：`head = nd` 前会释放旧链头；释放循环里 `nx = cur.next` 被当成
+# 自有聚合树深释放，每轮递归释放剩余整条链，n=1000 即挂死。
+# 本用例构建 5000 个节点，校验和必须等于串行参考值，并正常释放退出。
+
+import std.io
+import std.memory
+
+struct DNode {
+    value: i64
+    next: DNode*
+}
+
+fn kernel_nodes(n: i64) -> i64 {
+    DNode* head = null
+    for i in range(0, n) {
+        DNode* nd = as<DNode*>(std.memory.kmm_v4_global_alloc(16))
+        nd.value = as<i64>(i % 1024)
+        nd.next = head
+        head = nd
+    }
+    i64 acc = 0
+    DNode* cur = head
+    while cur != null {
+        acc = (acc + cur.value) % 1000000007
+        cur = cur.next
+    }
+    cur = head
+    while cur != null {
+        DNode* nx = cur.next
+        std.memory.kmm_v4_global_free(cur)
+        cur = nx
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    i64 n = 5000
+    i64 expect = 0
+    for i in range(0, n) {
+        expect = (expect + as<i64>(i % 1024)) % 1000000007
+    }
+    i64 got = kernel_nodes(n)
+    if got != expect {
+        std.io.println("FAIL nodes: got=", got, " expect=", expect)
+        return 1
+    }
+    std.io.println("linked list ownership OK: ", n, " nodes checksum=", got)
+    return 0
+}
