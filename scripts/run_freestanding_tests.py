@@ -752,6 +752,13 @@ SLOW_TESTS = {
 #   （full_concurrency / conc_paths 等）仍保留在裸机编译里。
 HOSTED_ONLY_TESTS = {
     "spend_and_call", "stress_concurrent_spawn",
+    # kmm5_region_auto_free / kmm5_sor_break_scope：KMM V5 region API
+    # （kmm5_region_new/alloc_in/region_free）是 malloc 后端的托管限定特性，
+    # freestanding（静态池，不链接 kmm5.o）没有对应实现——L5 以
+    # "非 OS 依赖的缺失符号 kmm5_region_*" 判红。与 object_* 同类：
+    # 属"预期的托管限定特性"，跳过而不是判红。撤销前提是 freestanding
+    # 侧实现 region API。
+    "kmm5_region_auto_free", "kmm5_sor_break_scope",
     # object_stmt：全局动态对象声明依赖托管 dynobj 运行时（std/obj/dynobj.c，
     # 建在 std_malloc + StringObject 上），freestanding 没有对应实现。现在由 sema
     # 在 --freestanding / --wasm 下直接报 object_freestanding_unsupported 并 fail-fast，
