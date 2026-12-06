@@ -1,0 +1,54 @@
+# arcade 冒烟测试用最小游戏：按键计分，停止文件出现即存档退出。
+import std.io
+import std.time
+import std.system
+import std.fs
+import std.string
+
+fn main() {
+    String stop = std.string.create(std.system.system_get_env("KAULA_ARCADE_STOP"))
+    String save = std.string.create(std.system.system_get_env("KAULA_ARCADE_SAVE"))
+    String stats = std.string.create(std.system.system_get_env("KAULA_ARCADE_STATS"))
+    i64 score = 0
+    i64 best = 0
+    bool hasSave = std.fs.fs_exists(save)
+    if (hasSave) {
+        u64 size = std.fs.fs_file_size(save)
+        char* data = std.fs.fs_read_file(save, &size)
+        if (data != null) {
+            String text = std.string.create(data)
+            if (as<i64>(std.string.length(text)) > 0) {
+                best = std.string.to_int(text)
+            }
+        }
+    }
+    std.io.print("\x1b[?1049h\x1b[?25l\x1b[2J")
+    while (true) {
+        bool stopNow = std.fs.fs_exists(stop)
+        if (stopNow) {
+            break
+        }
+        i32 k = std.io.read_key()
+        if (k == 113) {
+            break
+        }
+        if (k != 0) {
+            score = score + 1
+        }
+        if (score > best) {
+            best = score
+        }
+        std.io.println("\x1b[Hdemo score=", score, " best=", best, " (keys +1, q quit)   ")
+        std.time.time_sleep(30)
+    }
+    String saveText = std.string.create_from_int(best)
+    bool w1 = std.fs.fs_write_file(save, saveText, std.string.length(saveText))
+    String s1 = std.string.concat(std.string.create("score="), std.string.create_from_int(score))
+    String s2 = std.string.concat(std.string.create("\nbest="), std.string.create_from_int(best))
+    String statsText = std.string.concat(std.string.concat(s1, s2), std.string.create("\nstatus=ok\n"))
+    bool w2 = std.fs.fs_write_file(stats, statsText, std.string.length(statsText))
+    std.io.print("\x1b[?1049l\x1b[?25h")
+    if (!w1 || !w2) {
+        std.io.println("[demo] 存档写入失败")
+    }
+}
