@@ -123,18 +123,36 @@ jobs:
           # 逐个下载 GitHub 附件并上传到 Gitee
           # 用文件重定向而不是管道：管道会让 while 跑在子 shell 里，exit 1
           # 传不出去（失败无法让 job 变红）。
+          # 传输失败（网络抖动 / Gitee API 限流）重试 3 次，指数退避；
+          # 失败时必须打印 Gitee 的真实响应与 HTTP 码（此前 curl -sf 吞掉
+          # 响应体，只剩 "上传失败"，无从定位 attach 失败的根因）。
           echo "$RELEASE" | jq -r '.assets[] | "\(.name)\t\(.browser_download_url)"' > /tmp/assets.tsv
           while IFS=$'\t' read -r name url; do
             [ -z "$name" ] && continue
-            curl -sL -o "/tmp/$name" "$url"
-            RESP=$(curl -sf -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name" || true)
-            if echo "$RESP" | grep -q "已存在\|already exists"; then
-              echo "uploaded(exists): $name"
-            elif [ -z "$RESP" ]; then
-              echo "::error::上传到 Gitee 失败：$name"
+            curl -sL --retry 3 --retry-delay 5 -o "/tmp/$name" "$url"
+            HTTP_CODE=""
+            RESP=""
+            for attempt in 1 2 3; do
+              RESP=$(curl -sS -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${REL_ID}/attach_files" \
+                -F "access_token=${GITEE_TOKEN}" -F "file=@/tmp/$name" \
+                -w $'\n%{http_code}' 2>&1)
+              HTTP_CODE=$(echo "$RESP" | tail -1)
+              BODY=$(echo "$RESP" | sed '$d')
+              if [ "$HTTP_CODE" = "200" ]; then
+                echo "uploaded: $name"
+                break
+              fi
+              # 幂等：Gitee 对重复附件返回 400 + "文件已存在" 等文案
+              if echo "$BODY" | grep -q "已存在\|already exists\|exist"; then
+                echo "uploaded(exists): $name"
+                HTTP_CODE="200"
+                break
+              fi
+              echo "::warning::attach 第 ${attempt} 次失败（HTTP ${HTTP_CODE}）：$name 响应：$BODY"
+              sleep $((attempt * 10))
+            done
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::上传到 Gitee 失败：$name（HTTP ${HTTP_CODE}，最后响应：$RESP）"
               exit 1
-            else
-              echo "uploaded: $name"
             fi
           done < /tmp/assets.tsv
