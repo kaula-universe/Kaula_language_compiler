@@ -154,6 +154,15 @@
   全局累加值等于全部参考和、完成计数精确、同参数复跑总量收敛。默认 34424 个任务
   （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
 
+### Known issues
+- **Gitee 仓库附件配额已满（1 GB），release 构建产物无法同步到 Gitee**：
+  attach_files 返回 `{"message":"验证失败：文件大小已超出仓库附件配额：1 GB"}`
+  （HTTP 400）。代码镜像与 Gitee release 对象本身正常（v1.1.499 已建成，
+  含源码归档）；仅 4 个构建产物（rpm/deb/dmg/exe）被配额拦截。
+  同步工作流已可见化该响应并带指数退避重试（本仓库同轮修复）。
+  解除前提：仓库所有者在 Gitee 侧清理附件（发行版附件/议题附件）或升级
+  配额——需要 Gitee 私有令牌才能盘点/清理，公开 API 查不到占用明细。
+
 ### Fixed
 - **KBUG_SOR_DOWHILE_BREAK（严重正确性缺陷）**：scope 模式 KMM 区间用
   `kmm_v4_scope_push(); do { ... } while (0); kmm_v4_scope_pop()` 包裹，
