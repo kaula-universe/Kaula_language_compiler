@@ -548,6 +548,9 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 	// 必须在函数体生成前就位——stmtgen 在变量声明处就要据此决定
 	// kmm_v4_alloc 分配到 bump 区还是 survivor 段。
 	fg.codegen.SetReturnEscapedLocals(scan.ReturnEscaped)
+	// V5 region 自动配对回收：per-function 预扫描（显式 free / 逃逸 / 遮蔽
+	// 判定）。必须在函数体生成前就位——声明生成时按集合登记回收作用域。
+	fg.codegen.PlanRegionAutoFree(stmt.Body)
 	// 返回链逃逸：注入当前函数的链构造器信息 / 安全接收者集合。
 	// 必须在 shouldUseKMMScopeForFunc 之前就位——链构造函数要显式关闭
 	// 函数级 KMM 作用域（节点归调用方 bump 区所有）。
@@ -1143,6 +1146,9 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 	for name := range fg.codegen.statementGenerator.CollectUserFreedVars(stmt.Body) {
 		fg.codegen.MarkUserFreed(name)
 	}
+	// V5 region 自动配对回收：main 专用生成路径同样需要 per-function 预扫描
+	// （普通函数路径在 GenerateFunctionStatement 中完成，见 region_auto_free.go）
+	fg.codegen.PlanRegionAutoFree(stmt.Body)
 	// main 的函数体同样处于"函数体内"：函数体内的嵌套函数必须提升为文件级
 	// 定义（C 不允许函数内嵌定义），否则生成 "function definition is not
 	// allowed here" + 调用点隐式声明错误（历史上只在普通函数路径设置了该标志）
@@ -1662,6 +1668,9 @@ func (fg *FunctionGenerator) generateConcurrentFunction(stmt *ast.FunctionStatem
 	savedScopeDepth := fg.codegen.kmmScopeDepth
 	fg.codegen.kmmScopeDepth = 0
 	fg.codegen.EnterScope("conc_" + stmt.Name)
+	// V5 region 自动配对回收在 conc fn 内禁用：挂起/恢复语义下 region 的
+	// 生命周期由用户显式配对管理，自动回收会在恢复路径上产生悬垂。
+	fg.codegen.ResetRegionAutoState()
 	for i, p := range stmt.Params {
 		nullable := false
 		if i < len(stmt.ParamNullables) {

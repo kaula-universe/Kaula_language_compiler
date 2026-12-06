@@ -142,6 +142,13 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	// 释放外层函数的局部变量（否则 lambda 体里会生成 __kaula_deepfree_<外层类型>(外层变量)，
 	// 在外层作用域之外引用未声明标识符，C 编译直接失败）。
 	cg.survivorStopScope = cg.GetCurrentScope()
+	// V5 region 自动配对回收是 per-function 状态：lambda 体内不做自动回收
+	// （保守让路给手动配对，防外层函数的自动回收集合泄漏进 lambda 上下文），
+	// 生成完恢复外层状态——外层已登记的变量在后续作用域出口照常回收。
+	savedRegionAutoVars := cg.regionAutoVars
+	savedRegionAutoScopes := cg.regionAutoScopes
+	savedRegionAutoOrder := cg.regionAutoOrder
+	cg.ResetRegionAutoState()
 	previous := cg.currentCaptureSet
 	cg.currentCaptureSet = nil
 	oldAliases := eg.closureAliases
@@ -170,6 +177,10 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	eg.closureAliases = oldAliases
 	cg.ExitScope()
 	cg.survivorStopScope = savedStopScope
+	// 恢复外层函数的 region 自动回收状态（lambda 内登记已随 Reset 清空）
+	cg.regionAutoVars = savedRegionAutoVars
+	cg.regionAutoScopes = savedRegionAutoScopes
+	cg.regionAutoOrder = savedRegionAutoOrder
 	cg.kmmScopeDepth = savedKmmDepth
 	cg.funcEmitsPromote = savedEmitsPromote
 	cg.funcHasKMMCheckpoint = savedHasCheckpoint

@@ -10,6 +10,19 @@
 ## [Unreleased]
 
 ### Added
+- **KMM V5 region 自动配对回收（auto region pairing）**（docs/kmm5.md §3.6）：
+  `kmm5_region_new`/`kmm5_region_free` 由编译器自动配对——region 句柄变量
+  离开声明作用域（作用域出口/return/break/continue）时自动发射
+  `kmm5_region_free(v); v = NULL;`，漏写 free 不再泄漏。
+  所有权判定保守让路：显式 free 优先（绝不 double free）；句柄或 region
+  内存逃逸（return / 别名拷贝 / 写穿容器 / 传给会回收 region 的函数 /
+  lambda 捕获 / spawn）不自动回收；借用（`bottomUpTree(depth, region)`）
+  不妨碍回收；全局/静态/conc/lambda/类方法内不参与。
+  实测：N=21 binary-trees 自动形态 checksum 与手动形态逐字节一致
+  （RSS 226MB vs 手动 133MB vs V4 4.06GB）；收敛压测 2 万轮 × 64 对象
+  （累计 ~40MB）峰值 RSS 1.4MB。回归：`region_auto_free_test.go` +
+  e2e `test/kmm5_region_auto_free.kl`（default/sor 双口径）+
+  基准资产 `binary_trees_ptr_v5_auto.kl`。
 - **KMM V5 生成码安全三修复（C1/C2/C3）**（见 docs/kmm5.md §3.5）：
   - **C1 释放后置 NULL + 编译期二次释放检测**：语句级 `kmm5_release(p)`
     之后生成 `p = NULL`；同一执行路径二次 release 编译期报错（不跨分支，
@@ -142,6 +155,17 @@
   （含 3000 批长稳），由 `test/concurrency/run_tests.py` 自动收录。
 
 ### Fixed
+- **KBUG_SOR_DOWHILE_BREAK（严重正确性缺陷）**：scope 模式 KMM 区间用
+  `kmm_v4_scope_push(); do { ... } while (0); kmm_v4_scope_pop()` 包裹，
+  区间内的用户 break/continue 命中 do-while(0) 而非外层循环——跳过
+  scope_pop（作用域栈泄漏，实测 RSS 增长至 3GB）且跳过区间内剩余语句
+  （循环自增被跳过 → 外层循环永不推进 → 死循环，--sor 模式必现）。
+  修复：循环/switch 生成期登记跳转上下文，目标与语句之间存在 do-while
+  区间时改写为「逐层补 pop + goto 目标标签」（continue 标签放在循环收口
+  守卫/步进复位之前）；mark 模式（裸块）与 offset 模式语义天然正确，
+  不改写。回归：`sor_dowhile_jump_test.go` +
+  e2e `test/kmm5_sor_break_scope.kl`（修复前 --sor 必挂死）。
+
 - **发布链路（release → Gitee 镜像）多处静默失败 / 竞态**：
   1. `sync-gitee` 的 Gitee release 创建缺 `target_commitish`（Gitee API 必填项）
      → 返回 `{"messages":["target_commitish is missing"]}` → release id 为空 →

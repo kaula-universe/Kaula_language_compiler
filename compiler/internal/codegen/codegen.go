@@ -323,6 +323,10 @@ type CodeGenerator struct {
 	kmmMarkSeq int
 	// kmmMarkStack：当前未闭合的 KMM 区间 mark 变量名栈（函数级在最底）
 	kmmMarkStack []string
+	// kmmJumpStack/kmmJumpSeq：循环/switch 的 break-continue 改写上下文
+	// （KBUG_SOR_DOWHILE_BREAK，见 kmmJumpRewrite）。per-function 语义。
+	kmmJumpStack []kmmJumpContext
+	kmmJumpSeq   int
 	// kmmFnMark：当前函数的函数级 mark 变量名，供 return/TCO 提前退出时
 	// 一次性回卷到函数入口（等价于由内向外逐层 pop 的净效果）
 	kmmFnMark string
@@ -467,6 +471,18 @@ type CodeGenerator struct {
 	// regionReturnFuncs: 返回值来自 region 分配的函数——其返回指针同样
 	// 归调用方传入的 region 所有，接收变量按 regionAllocVars 语义处理。
 	regionReturnFuncs map[string]bool
+	// V5 region 自动配对回收（region_auto_free.go）：
+	// regionFreeFuncs: 直接或传递调用 kmm5_region_free 的用户函数集合
+	//   （程序级预扫描 + 传递闭包）。候选 region 句柄传给这类函数视为逃逸，
+	//   不自动回收（防被调方回收后本方 double free）。
+	regionFreeFuncs map[string]bool
+	// regionOwnershipScanned: 程序级所有权预扫描幂等标记（同一 CodeGenerator 只扫一次）
+	regionOwnershipScanned bool
+	// regionAutoVars/regionAutoScopes/regionAutoOrder: per-function 自动回收
+	// 状态（PlanRegionAutoFree 预扫描 + 声明生成期登记），详见 region_auto_free.go。
+	regionAutoVars   map[string]bool
+	regionAutoScopes map[string]*symbol.SymbolTable
+	regionAutoOrder  map[*symbol.SymbolTable][]string
 	varOrigins      map[string]string
 	promotedVars     map[string]bool
 	// v5ReleasedVars: 当前直线语句序列中已被 kmm5_release 释放且未重新赋值的
@@ -1407,6 +1423,109 @@ func (cg *CodeGenerator) KMMNeedsExitPop() bool {
 	return cg.kmmScopeDepth > 0
 }
 
+// ============================================================
+// KBUG_SOR_DOWHILE_BREAK 修复：scope 模式 do-while(0) 内的 break/continue
+// ============================================================
+//
+// scope 模式的 KMM 区间用 `kmm_v4_scope_push(); do { ... } while (0);
+// kmm_v4_scope_pop()` 包裹（KMM_V4_SCOPE_START/END 宏）。落在区间内的
+// 用户 break/continue 会命中 **do-while(0)** 而不是外层循环/switch：
+//   1. 跳过 kmm_v4_scope_pop → 作用域栈泄漏（叠加触发 3GB 级内存增长）；
+//   2. 跳过区间内剩余语句（循环自增/条件推进）→ 外层循环永不推进 → 死循环。
+//
+// return 路径早已由修复 #22 补齐 pop；break/continue 此前漏掉。
+// 修复：循环/switch 生成期登记跳转上下文（目标标签 + 进入时作用域深度），
+// break/continue 在「目标与语句之间存在 do-while KMM 区间」时改写为
+// 「逐层补 pop + goto 标签」。mark 模式用裸块（plain `{}`），break 语义
+// 天然正确，无需改写；offset 模式同为裸块，普通 break 即可。
+type kmmJumpContext struct {
+	kind          string // "loop" / "switch"
+	breakLabel    string
+	continueLabel string // 仅 loop；switch 为空
+	depthAtEntry  int    // 进入本构造（其 KMM 作用域压栈前）时的 kmmScopeDepth
+}
+
+// PushKMMJump 登记循环/switch 的跳转上下文，返回 (break 标签, continue 标签)。
+// continue 标签仅 loop 有效。
+func (cg *CodeGenerator) PushKMMJump(kind string, depthAtEntry int) (string, string) {
+	cg.kmmJumpSeq++
+	brk := fmt.Sprintf("__kaula_brk_%d", cg.kmmJumpSeq)
+	cont := ""
+	if kind == "loop" {
+		cont = fmt.Sprintf("__kaula_cont_%d", cg.kmmJumpSeq)
+	}
+	cg.kmmJumpStack = append(cg.kmmJumpStack, kmmJumpContext{
+		kind:          kind,
+		breakLabel:    brk,
+		continueLabel: cont,
+		depthAtEntry:  depthAtEntry,
+	})
+	return brk, cont
+}
+
+// PopKMMJump 弹出最内层的跳转上下文（循环/switch 生成结束时调用）。
+func (cg *CodeGenerator) PopKMMJump() {
+	if len(cg.kmmJumpStack) > 0 {
+		cg.kmmJumpStack = cg.kmmJumpStack[:len(cg.kmmJumpStack)-1]
+	}
+}
+
+// kmmJumpRewrite 生成 break/continue 的改写文本；无需改写时返回 ("", false)。
+// 目标选择：continue 绑定最近的 loop（穿透 switch）；break 绑定栈顶
+// （loop 或 switch，与 C 语义一致）。改写条件：目标与语句之间存在
+// do-while KMM 区间（kmmScopeDepth > 目标 depthAtEntry）。
+func (cg *CodeGenerator) kmmJumpRewrite(isContinue bool) (string, bool) {
+	// mark 模式（递归环内函数）：KMM 区间是裸块（plain `{}`），break/continue
+	// 的 C 语义天然正确，且 scope 栈不存在——绝不能按 scope 模式补 pop。
+	if cg.kmmUseMark && cg.kmmFnMark != "" {
+		return "", false
+	}
+	if len(cg.kmmJumpStack) == 0 {
+		return "", false
+	}
+	idx := -1
+	if isContinue {
+		for i := len(cg.kmmJumpStack) - 1; i >= 0; i-- {
+			if cg.kmmJumpStack[i].kind == "loop" {
+				idx = i
+				break
+			}
+		}
+	} else {
+		idx = len(cg.kmmJumpStack) - 1
+	}
+	if idx < 0 {
+		return "", false
+	}
+	ctx := cg.kmmJumpStack[idx]
+	pops := cg.kmmScopeDepth - ctx.depthAtEntry
+	if pops <= 0 {
+		return "", false // 目标与语句之间没有 do-while 区间 → 普通 break/continue 语义正确
+	}
+	var b strings.Builder
+	indent := cg.indentString()
+	for i := 0; i < pops; i++ {
+		b.WriteString(indent)
+		b.WriteString("kmm_v4_scope_pop(); /* KBUG_SOR_DOWHILE_BREAK: scope-aware jump */\n")
+	}
+	label := ctx.breakLabel
+	if isContinue {
+		label = ctx.continueLabel
+	}
+	b.WriteString(indent + "goto " + label + ";\n")
+	return b.String(), true
+}
+
+// RewriteBreakStatement break 语句改写入口（generateBreakStatement 调用）。
+func (cg *CodeGenerator) RewriteBreakStatement() (string, bool) {
+	return cg.kmmJumpRewrite(false)
+}
+
+// RewriteContinueStatement continue 语句改写入口。
+func (cg *CodeGenerator) RewriteContinueStatement() (string, bool) {
+	return cg.kmmJumpRewrite(true)
+}
+
 // KMMExitPopLines 提前退出（return / 尾调用）路径的区间回卷代码，每行已带缩进。
 func (cg *CodeGenerator) KMMExitPopLines(indent string) string {
 	if !cg.KMMNeedsExitPop() {
@@ -1604,6 +1723,12 @@ func (cg *CodeGenerator) RecordVarOriginFromAST(name string, expr ast.Expression
 		}
 		cg.regionAllocVars[name] = true
 		return
+	}
+	// KMM V5 region 句柄（kmm5_region_new 接收者）：登记自动配对回收
+	// （region_auto_free.go）。仅登记，不改 origin——句柄变量的既有
+	// survivor_free 发射是安全 no-op，行为不变。
+	if fnName == "kmm5_region_new" {
+		cg.registerRegionAutoVar(name)
 	}
 	// KMM V5：函数返回 region 内存——接收变量与直接 region 分配同语义。
 	if cg.IsRegionReturnFunc(fnName) {
@@ -2234,6 +2359,11 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 			cg.externFuncNames[es.Name] = true
 		}
 	})
+
+	// V5 region 所有权程序级预扫描（region_auto_free.go）：
+	// regionFreeFuncs（传递 free 闭包）+ regionReturnFuncs 静态标记。
+	// 必须在 userFuncNames 收集之后、任何函数体生成之前。
+	cg.ScanRegionOwnership(program)
 
 	type rawEntry struct {
 		section string
@@ -3737,6 +3867,10 @@ func (cg *CodeGenerator) ResetFunctionLocalState() {
 	cg.chainReceivers = make(map[string]bool)
 	// C1：释放登记是 per-function 直线语义，函数切换必须清空
 	cg.v5ReleasedVars = make(map[string]bool)
+	// V5 region 自动配对回收同样是 per-function 语义（region_auto_free.go）
+	cg.ResetRegionAutoState()
+	// break/continue 改写上下文同样是 per-function 语义
+	cg.kmmJumpStack = nil
 }
 
 // SetReturnEscapeScan 注入全局「返回链逃逸」预扫描结果（见 return_escape_scan.go）。

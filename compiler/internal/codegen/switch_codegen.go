@@ -106,6 +106,11 @@ func (sg *StatementGenerator) generateSwitchStatement(stmt *ast.SwitchStatement)
 	 *     因此一律不传播，直接恢复到快照。
 	 */
 	sg.codegen.RestorePromotedVars(promotedSnapshot)
+	// KBUG_SOR_DOWHILE_BREAK：登记 switch 的 break 改写上下文——分支体被
+	// do-while(0) KMM 区间包裹时，用户的 break 必须改写为「补 pop + goto」
+	// 才能真正离开 switch（否则落在 do-while 上，穿透到后续语句）。
+	swBrkLabel, _ := sg.codegen.PushKMMJump("switch", sg.codegen.kmmScopeDepth)
+	defer sg.codegen.PopKMMJump()
 	if hasDefault && len(branchDiffs) > 0 {
 		merged := branchDiffs[0]
 		for _, d := range branchDiffs[1:] {
@@ -119,6 +124,9 @@ func (sg *StatementGenerator) generateSwitchStatement(stmt *ast.SwitchStatement)
 
 	code.WriteString(sg.codegen.indentString())
 	code.WriteString("}\n")
+	// KBUG_SOR_DOWHILE_BREAK：break 目标标签（switch 收口之后）
+	code.WriteString(sg.codegen.indentString())
+	code.WriteString(swBrkLabel + ": ;\n")
 	return code.String()
 }
 

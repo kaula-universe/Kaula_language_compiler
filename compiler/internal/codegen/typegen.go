@@ -582,6 +582,9 @@ func (tg *TypeGenerator) GenerateConstructorStatementWithInterfaceInit(className
 	}
 
 	tg.codegen.EnterScope("constructor" + className)
+	// V5 region 自动配对回收是 per-function 状态：构造器体内不做自动回收
+	// （保守让路手动配对，防外层函数残留集合误伤同名声明）。
+	tg.codegen.ResetRegionAutoState()
 	// 注册 self 和参�?�?exprgen 区分成员变量与局部名)
 	tg.codegen.AddSymbol("self", className, false, "parameter", 0, 0)
 	for _, param := range constructor.Params {
@@ -925,6 +928,9 @@ func (tg *TypeGenerator) GenerateMethodStatement(className string, method *ast.M
 
 	// 进入方法作用域：作用域名编码 className �?methodName，供 exprgen 识别
 	tg.codegen.EnterScope("method_" + className + "_" + method.Name)
+	// V5 region 自动配对回收是 per-function 状态：方法体内不做自动回收
+	// （保守让路手动配对，防外层函数残留集合误伤同名声明）。
+	tg.codegen.ResetRegionAutoState()
 	tg.codegen.currentClassName = className
 	tg.codegen.currentFunctionReturnType = method.ReturnType
 	tg.codegen.AddSymbol("self", className+"*", false, "local", method.Pos.Line, method.Pos.Column)

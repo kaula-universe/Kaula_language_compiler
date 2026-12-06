@@ -1843,6 +1843,13 @@ func (sg *StatementGenerator) generateWhileStatement(stmt *ast.WhileStatement) s
 		useOffset = hasBumpAlloc
 	}
 
+	// KBUG_SOR_DOWHILE_BREAK：登记 break/continue 改写上下文。
+	// scope 模式下循环体包在 do-while(0) 里，体内的 break/continue 必须改写
+	// 为「补 pop + goto 标签」；offset/无作用域模式是裸块，普通语义正确。
+	jumpDepth := sg.codegen.kmmScopeDepth
+	brkLabel, contLabel := sg.codegen.PushKMMJump("loop", jumpDepth)
+	defer sg.codegen.PopKMMJump()
+
 	if useKMM {
 		sg.codegen.EnterKMMScope()
 	}
@@ -1933,6 +1940,11 @@ func (sg *StatementGenerator) generateWhileStatement(stmt *ast.WhileStatement) s
 	 * `break` / `return` 提前跳出循环、走不到也不需要 ——
 	 * 它们已经离开了这一层。
 	 */
+	// KBUG_SOR_DOWHILE_BREAK：continue 目标标签放在守卫槽位复位**之前**
+	// （守卫循环的 continue 必须经过 sub[d]=0 复位再回到循环头），
+	// break 目标标签放在循环收口之后（所有 do-while 区间之外）。
+	code += sg.codegen.indentString() + contLabel + ": ;\n"
+
 	if guardDepth >= 0 {
 		code += sg.codegen.indentString() +
 			fmt.Sprintf("%s->sub[%d] = 0;\n", sg.codegen.concFrameVar, guardDepth)
@@ -1943,6 +1955,7 @@ func (sg *StatementGenerator) generateWhileStatement(stmt *ast.WhileStatement) s
 	}
 
 	code += sg.codegen.indentString() + "}\n"
+	code += sg.codegen.indentString() + brkLabel + ": ;\n"
 	return code
 }
 
@@ -2700,6 +2713,9 @@ func (sg *StatementGenerator) generateForInStatement(stmt *ast.ForInStatement) s
 	if iterName != "" {
 		loopAlwaysLive[iterName] = true
 	}
+	// KBUG_SOR_DOWHILE_BREAK：登记 break/continue 改写上下文
+	brkLabel, contLabel := sg.codegen.PushKMMJump("loop", sg.codegen.kmmScopeDepth)
+	defer sg.codegen.PopKMMJump()
 	sg.codegen.EnterLoopBody()
 	code += sg.generateStmtsWithLiveness(stmt.Body, loopAlwaysLive)
 	sg.codegen.LeaveLoopBody()
@@ -2709,7 +2725,9 @@ func (sg *StatementGenerator) generateForInStatement(stmt *ast.ForInStatement) s
 	}
 	sg.codegen.ExitScope()
 	sg.codegen.indent--
+	code += sg.codegen.indentString() + contLabel + ": ;\n"
 	code += sg.codegen.indentString() + "}\n"
+	code += sg.codegen.indentString() + brkLabel + ": ;\n"
 	return code
 }
 
@@ -2874,6 +2892,10 @@ func (sg *StatementGenerator) generateForRangeStatement(stmt *ast.ForInStatement
 		sg.codegen.EnterOffsetScope()
 	}
 
+	// KBUG_SOR_DOWHILE_BREAK：登记 break/continue 改写上下文（同 while）
+	brkLabel, contLabel := sg.codegen.PushKMMJump("loop", sg.codegen.kmmScopeDepth)
+	defer sg.codegen.PopKMMJump()
+
 	// 循环生命周期：循环变量始终存活
 	loopAlwaysLive := make(map[string]bool)
 	loopAlwaysLive[stmt.Variable.Name] = true
@@ -2936,6 +2958,10 @@ func (sg *StatementGenerator) generateForRangeStatement(stmt *ast.ForInStatement
 	// 守卫模式：每轮末尾步进迭代下标并回到循环头槽（sub[d] = 1：
 	// 跳过 init 槽 0、命中循环头槽 1）。continue 落到这里（与 C for
 	// 的步进语义一致）；break/return 提前离开循环，无需归位。
+	// KBUG_SOR_DOWHILE_BREAK：continue 目标标签放在步进之前（continue
+	// 必须经过步进 + 槽位归位再回到循环头）。
+	code += sg.codegen.indentString() + contLabel + ": ;\n"
+
 	if guardDepth >= 0 {
 		code += sg.codegen.indentString() +
 			fmt.Sprintf("%s->loop_i[%d] += %s->loop_step[%d];\n",
@@ -2951,6 +2977,7 @@ func (sg *StatementGenerator) generateForRangeStatement(stmt *ast.ForInStatement
 
 	sg.codegen.indent--
 	code += sg.codegen.indentString() + "}\n"
+	code += sg.codegen.indentString() + brkLabel + ": ;\n"
 	return code
 }
 
@@ -3371,13 +3398,28 @@ func (sg *StatementGenerator) generateChainReturnStatement(stmt *ast.ReturnState
 }
 
 // generateBreakStatement 生成 break 语句代码
+// KBUG_SOR_DOWHILE_BREAK：scope 模式 do-while(0) KMM 区间内的 break 会命中
+// do-while(0) 而不是外层循环/switch → 改写为「补 pop + goto 目标标签」。
+// V5 region 自动配对回收：break 跳出循环会跳过循环体（及内部块）出口的
+// 回收钩子，沿作用域链回收至最近的循环/switch 作用域（含）。
+// 循环外声明的 region 变量不受影响（break 之后仍然存活）。
 func (sg *StatementGenerator) generateBreakStatement(stmt *ast.BreakStatement) string {
-	return sg.codegen.indentString() + "break;\n"
+	regionFree := sg.codegen.emitRegionAutoFreeChain(isRegionLoopBoundaryScope)
+	if rewritten, ok := sg.codegen.RewriteBreakStatement(); ok {
+		return regionFree + rewritten
+	}
+	return regionFree + sg.codegen.indentString() + "break;\n"
 }
 
 // generateContinueStatement 生成 continue 语句代码
+// KBUG_SOR_DOWHILE_BREAK：同 break——do-while 区间内的 continue 改写为
+// 「补 pop + goto 循环底部标签」。region 自动配对回收同 break。
 func (sg *StatementGenerator) generateContinueStatement(stmt *ast.ContinueStatement) string {
-	return sg.codegen.indentString() + "continue;\n"
+	regionFree := sg.codegen.emitRegionAutoFreeChain(isRegionLoopBoundaryScope)
+	if rewritten, ok := sg.codegen.RewriteContinueStatement(); ok {
+		return regionFree + rewritten
+	}
+	return regionFree + sg.codegen.indentString() + "continue;\n"
 }
 
 // generateImportStatement 生成 import 语句代码
@@ -5040,6 +5082,13 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 		return ""
 	}
 
+	// V5 region 自动配对回收（region_auto_free.go）：先回收登记在**当前作用域**
+	// 的 region 句柄（逆声明序），再走既有 per-object survivor_free。
+	// region 内存归 region 整批所有，regionAllocVars 不会进 survivor_free，
+	// 两者互不干扰；先 region 后 survivor 也避免 deepfree 链先碰到 region 内存
+	// （region 变量本身被 deepfree 拒绝，仅为次序可读性）。
+	regionFree := sg.codegen.emitRegionAutoFreeForScope(currentScope, false)
+
 	/*
 	 * Handle 的 pin 归还排在 KMM 回收之前。
 	 *
@@ -5050,7 +5099,7 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 
 	symbols := currentScope.GetAllSymbols()
 	if len(symbols) == 0 {
-		return ""
+		return regionFree + handleRelease
 	}
 	// 按名称排序确保输出稳定
 	names := make([]string, 0, len(symbols))
@@ -5064,6 +5113,7 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 
 	var b strings.Builder
 	indent := sg.codegen.indentString()
+	b.WriteString(regionFree)
 	b.WriteString(handleRelease)
 	for _, name := range names {
 		// F8 修复：函数参数是借用指针，所有权属于调用方，不应在函数内释放
@@ -5245,6 +5295,10 @@ func (sg *StatementGenerator) generateSurvivorFreeForReturn(excludeName string) 
 		if scope == sg.codegen.survivorStopScope {
 			break
 		}
+		// V5 region 自动配对回收：return 会跳过各层作用域出口的钩子，
+		// 沿作用域链逐层回收登记的 region 句柄（region_auto_free.go）。
+		b.WriteString(sg.codegen.emitRegionAutoFreeForScope(scope, true))
+
 		symbols := scope.GetAllSymbols()
 		if len(symbols) == 0 {
 			continue

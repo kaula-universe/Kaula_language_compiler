@@ -204,6 +204,11 @@ static inline void kaula_oom_die(size_t size) {
  * KMM V5 region API（stdlib 桥接）
  * region 是独立 bump arena（malloc 后端），region_free 一次性回收全部内存，
  * 是"对象树/子树生命周期"的批量回收入口。
+ * 自动配对回收（编译器侧 region_auto_free.go）：region_new 接收者离开声明
+ * 作用域时由生成码自动调用 region_free 并置 NULL；显式 free 优先
+ * （同一函数内手写过 region_free 的句柄不再自动回收）；句柄/region 内存
+ * 逃逸（return / 别名拷贝 / 写穿容器 / 传给会回收 region 的函数）时
+ * 保守让路给手动管理。详见 docs/kmm5.md §3.6。
  * ============================================================================ */
 /* KMM V5 region API（stdlib 桥接）。
  * kmm5.h 已在本头文件顶部 include，提供真实声明（kmm5_region_t*）；

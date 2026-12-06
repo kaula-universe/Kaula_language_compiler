@@ -115,6 +115,64 @@ Kaula 侧（`std.memory`）：`kmm5_alloc` / `kmm5_alloc_zero` / `kmm5_alloc_sco
 回归测试：`compiler/internal/codegen/v5_release_alloc_promote_test.go`；
 C 侧 `test/concurrency/test_kmm5_api.c`（41 项断言全过）。
 
+### 3.6 region 自动配对回收（auto region pairing）
+
+`kmm5_region_new` 与 `kmm5_region_free` 此前必须手动配对，漏写 free 就是
+永久泄漏（region 是独立 malloc 后端，V4 的 scope_pop / survivor_free 对它
+全部无效）。现在编译器对 region 句柄变量自动配对回收：句柄离开其声明
+作用域时自动发射 `kmm5_region_free(v); v = NULL;`。
+
+发射时机（全部是单遍生成中的互斥代码路径，直线执行不存在 double free）：
+
+| 时机 | 位置 |
+|---|---|
+| 作用域出口 | `generateSurvivorFreeForScope`（if/else/while/for/block/switch/函数体的既有钩子点），只回收登记在当前作用域的变量，逆声明序 |
+| return | `generateSurvivorFreeForReturn` 沿作用域链逐层回收（复用 survivorStopScope 函数边界，嵌套函数不越界） |
+| break / continue | 沿作用域链回收至最近的循环/switch 作用域（含）；循环外的变量不动 |
+
+所有权判定（函数级预扫描 `PlanRegionAutoFree`，保守让路原则）：
+
+1. **显式 free 优先**：同一函数内调用过 `kmm5_region_free(v)` → v 保持手动
+   配对，绝不自动回收（杜绝 double free）；
+2. **逃逸让路**（不自动回收）：句柄或 region 内存（`kmm5_alloc_in` /
+   region-return 函数的接收者）出现以下任一——出现在 return 表达式；
+   出现在赋值两侧的拷贝位置（别名/写穿容器/覆盖句柄）；传给直接或传递
+   调用 `kmm5_region_free` 的函数；被嵌套函数/lambda 捕获；spawn 实参；
+3. **借用不妨碍回收**：句柄/内存传给不回收 region 的函数视为借用
+   （如 `bottomUpTree(depth, region)`），region 模型的核心用法照常自动回收；
+   数值语境读取 region 内存（`sum + p[0]`）不算逃逸；
+4. **同名遮蔽 / 全局 / 静态 / conc fn / lambda / 类方法内的 region 变量**
+   不参与自动回收（保持手动配对语义）。
+
+所有权契约：借用方不得把借来的句柄或 region 内存存放到超出出借作用域
+生命周期的地方（与手动 region_free 的使用契约一致）；违反即悬垂，与
+C 的 arena 模型相同。
+
+实测（N=21 binary-trees 自动形态，`test/bench/clbg/kaula/binary_trees_ptr_v5_auto.kl`）：
+checksum 与手动形态逐字节一致，峰值 RSS 226MB（手动 133MB——long-lived 树
+在自动形态下存活到 main 出口；V4 形态 4.06GB），时间与手动形态同阶。
+收敛压测：2 万轮循环、每轮 64 次 alloc_in（累计 ~40MB），自动回收下
+峰值 RSS 1.4MB——回收失效即线性增长，逐轮收敛。
+
+回归测试：`compiler/internal/codegen/region_auto_free_test.go`；
+e2e `test/kmm5_region_auto_free.kl`（default/sor 双口径）。
+
+### 3.7 scope 模式 do-while(0) 区间内的 break/continue 改写（KBUG_SOR_DOWHILE_BREAK）
+
+scope 模式的 KMM 区间用 `kmm_v4_scope_push(); do { ... } while (0);
+kmm_v4_scope_pop()` 包裹。落在区间内的用户 `break`/`continue` 会命中
+**do-while(0)** 而不是外层循环/switch：跳过 `kmm_v4_scope_pop`（作用域栈
+泄漏，叠加触发 3GB 级内存增长）且跳过区间内剩余语句（循环自增被跳过 →
+外层循环永不推进 → 死循环）。return 路径早已由修复 #22 补齐 pop；
+break/continue 此前漏掉。
+
+修复：循环/switch 生成期登记跳转上下文（目标标签 + 进入时作用域深度），
+目标与语句之间存在 do-while 区间时改写为「逐层补 pop + goto 目标标签」；
+continue 标签放在循环收口（守卫/步进复位之前，保持 continue 语义）。
+mark 模式（递归环内函数）与 offset 模式用裸块包裹，C break 语义天然正确，
+不改写。回归：`compiler/internal/codegen/sor_dowhile_jump_test.go` +
+e2e `test/kmm5_sor_break_scope.kl`（修复前 --sor 必挂死）。
+
 ## 4. Phase 路线（当前全量落地状态）
 
 | Phase | 内容 | 状态 |
@@ -223,6 +281,10 @@ region 所有权处理（不 promote、不 deep-free、不 per-object free）—
 - 并发全量回归：35 用例全过（含 `test_kmm_slab_growth`、`test_mixed_load`、
   `test_reduction_load`）。
 - 编译器 `go test ./...` 全绿。
+- region 自动配对回收：`region_auto_free_test.go` +
+  `test/kmm5_region_auto_free.kl`（default/sor 双口径）+
+  `test/kmm5_sor_break_scope.kl`（KBUG_SOR_DOWHILE_BREAK 回归）。
+- 语言级全量语料：`scripts/run_tests.py` 170 程序 × 2 口径全过。
 
 已知边界（Phase 1 如实标注）：
 

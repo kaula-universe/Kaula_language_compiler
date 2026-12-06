@@ -772,7 +772,7 @@
     "kmm5_region_new": {
       "args": [],
       "return": "void()",
-      "description": "KMM V5: create an independent bump region (malloc backend), reclaimed wholly by kmm5_region_free"
+      "description": "KMM V5: create an independent bump region (malloc backend); region_free is auto-paired by the compiler at scope exit unless explicitly freed or escaped"
     },
     "kmm5_alloc_in": {
       "args": [
