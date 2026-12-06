@@ -1,0 +1,205 @@
+# 有界指针（Extent-Tracked Raw Pointers）与裸指针安全栈
+
+> 状态：已实现并通过全量回归。
+> 实现：`compiler/internal/sema/pointer_extent.go`（编译期）、
+> `compiler/internal/codegen/pointer_extents.go`（登记与发射）、
+> `src/kaula_runtime.h`（运行期护栏）、
+> `src/kmm_scoped_allocator_v4.h`（UAF 存活探针）。
+> 回归：`test/pointer_bounds_safety.kl`、`test/errors/p10_pointer_oob.kl`、
+> `internal/sema/pointer_extent_test.go`、
+> `internal/codegen/ownership_clone_test.go`（TestPointerBounds*）。
+
+## 1. 根源：信息已经存在，只是从未被使用
+
+裸指针不安全的根源不是指针本身，而是**分配点的信息在使用点丢失**：
+
+```kaula
+i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))   // 16 是分配器契约的必要参数
+p[5] = 1                                          // 5 < 16 字节？越界无人知道
+```
+
+`kmm_v4_alloc(size)` 的 `size` 是调用的必要参数——编译器在分配点**本来
+就知道**这块内存的字节数。有界指针把这条信息穿透到使用点，且**指针保持
+裸形态**：零胖指针、零 ABI 变化、零新语法、零内存布局变化，`p[i]` 照写。
+
+## 2. 五层机制总览
+
+| # | 机制 | 覆盖 | 模式 |
+|---|---|---|---|
+| 1 | 编译期边界验证 | 常量分配 × 常量字面量索引越界 → 编译错误 | **所有模式（含 --release）** |
+| 2 | debug 边界护栏 | 已登记容量指针的运行期索引越界 → FATAL | debug |
+| 3 | 运行期容量影子变量 | 运行期大小分配（`kmm_v4_alloc(n*8)`）的边界验证 | debug |
+| 4 | UAF 存活探针 | 幸存段指针（`kmm_v4_global_alloc`/promote）的 use-after-free | debug |
+| 5 | 窄类型截断检查 | i8..u32 赋值截断（security-review 在案缺口） | debug |
+
+辅助机制：别名容量传播（`q = p` 复制赋值时刻的容量值）、成员容器指针
+（`b.data[i]`）、指针算术禁止（前端拒绝 `p+1`，所有访问必须走 `p[i]`
+边界体系）。
+
+## 3. 各机制语义
+
+### 3.1 编译期边界验证（sema，模式无关）
+
+触发条件全部满足才验证（缺一即静默放行，交给运行期护栏）：
+
+1. 标识符对象 + 标量基指针（i8..i64/u8..u64/f32/f64/bool/char/int）+
+   已登记**常量**容量（malloc-like 常量字节数 ÷ 元素大小）；
+2. 索引是**字面量**；
+3. 该变量在函数体内**没有 malloc-like 重新赋值**（反射扫描——容量随
+   赋值变化则静态不可证）。
+
+越界 → `pointer_index_out_of_bounds` 编译错误：
+
+```text
+指针 'p' 索引越界：index 5 超出分配容量 4 个 i32 元素（16 字节）
+```
+
+**--release 也生效**——这是编译期保证，不是 debug 专属。
+
+### 3.2 debug 运行期护栏（codegen，`enableOverflowCheck`）
+
+不可证明的访问改写为（读/写同构，下标表达式仍是合法左值）：
+
+```c
+p[kaula_bounds_idx((uint64_t)(idx), (uint64_t)(16))] = 8;
+```
+
+- 负索引：`uint64_t` 转换后变巨大，被同一比较捕获；
+- 越界即 FATAL：`KAULA FATAL: pointer index out of bounds: idx=20 extent=16`；
+- 可证明安全（`0 <= 字面量 < 常量容量`）→ 连 debug 都不发射检查；
+- **实测 clang 二次优化**：循环归纳变量、`% 容量` 结果等可证明形态，
+  护栏在 clang -O2 下被整体删除（实测零差异）。
+
+### 3.3 运行期容量影子变量（item1）
+
+`kmm_v4_alloc(n * 8)` 的 n 是运行期值——声明处发射影子：
+
+```c
+size_t __kaula_extent_p = ((size_t)((n * 8)) / (size_t)8); /* extent shadow */
+...
+p[kaula_bounds_idx((uint64_t)(i), (uint64_t)(__kaula_extent_p))]
+```
+
+影子随赋值更新（容量跟踪的动态正确性）；运行期容量下字面量豁免不可用
+（容量非编译期常量），全部访问走护栏。
+
+### 3.4 别名容量传播（item2）
+
+`q = p`（赋值别名、声明即别名 `i32* q = p`、成员读出 `q = s.samples`）
+把源容量的**值**复制到目标——与指针值拷贝语义严格一致：复制的是赋值
+时刻指向的分配，源随后重新分配不影响别名（实测：两跳别名 `p→q→r`
+后 `r[4]` 越界被 FATAL，`idx=4 extent=4`）。
+
+### 3.5 成员容器指针（item3）
+
+class 的标量指针字段（`samples: i64*`）在**实例声明处**发射成员影子
+（`__kaula_extent_b_data = 0`），成员赋值（`b.data = alloc(...)`)登记
+容量，`b.data[i]` 访问发射护栏（实测 `idx=7 extent=4` FATAL）。
+
+已知边界：`self.field = alloc(...)`（构造器内分配）与跨实例共享类
+（同字段不同实例不同容量）不追踪——构造器容量归 `self.*` 键，按
+「同类同容量」假设放行；嵌套成员（`a.b.c`）保守不参与。
+
+### 3.6 UAF 存活探针（item4）
+
+幸存段来源（`kmm_v4_global_alloc` / `kmm_v4_alloc_global` promote 改写 /
+别名传播）的标量指针，访问时**总是**发射探针——**不受字面量豁免**
+（内存是否已释放与索引是否在界内无关）：
+
+```c
+p[kaula_bounds_ptr_idx((const void*)(p), (uint64_t)(0), (uint64_t)(4), 1)]
+```
+
+探针判定：slab 位图 + TLS 垃圾箱**双查**（free 后位图仍置位、槽位进
+垃圾箱延迟归还——单查位图会漏检刚释放的槽位）。已释放即：
+
+```text
+KAULA FATAL: use after free: pointer to freed survivor slot (idx=0 extent=4)
+```
+
+覆盖边界：TLAB 指针无 per-object 元数据（作用域回卷回收），依赖逃逸
+分析 + 作用域规则结构性预防；页式对象探针返回未知放行；--release 不发射。
+
+### 3.7 窄类型截断检查（item5）
+
+赋给 i8/i16/i32/u8/u16/u32 变量或指针元素的 64 位值经
+`kaula_trunc_chk_*` 验证值域，越界即：
+
+```text
+KAULA FATAL: integer truncation: value 300 out of range for u8
+```
+
+- 单次求值（检查在助手内）；显式 `as<T>()` 强转**豁免**——刻意回绕
+  通道保留（实测 wrap 序列 100/200/44/144/244 正常）；
+- f32 精度损失与 i64/u64（已有溢出检查）不检查；
+- 补齐 security-review-2026-10.md 在案缺口（窄类型截断无检查）。
+
+### 3.8 容量登记口径（缺一即不登记 → 不检查，保守放行）
+
+- malloc-like 函数（`kmm_v4_alloc/alloc_auto/alloc_global/global_alloc/
+  malloc/calloc/bump/std_malloc`）且 size 实参可静态确定（常量或
+  保留运行期表达式文本）；
+- extern 来源（`fs_read_file` 等）、指针算术（已禁止）、未知类型——
+  不登记。
+
+## 4. 兼容性契约
+
+- **--release**：产物与改造前逐字节一致；唯一新增错误是真实的常量越界
+  bug（原为未定义行为，此后为编译错误）；
+- **debug**：合法访问多一次可分支预测的比较（且 clang 可证明形态直接
+  删除）；越界/UAF/截断从未定义行为变为带诊断的 FATAL；
+- **零语法/零 ABI/零内存布局变化**：不兼容的唯一东西是真实的内存 bug。
+- 实测性能（debug，520 万次 opaque 索引访问）：带护栏 5-6ms vs 剥离
+  6-8ms——低于测量噪声。
+
+## 5. 裸指针安全能力边界（诚实清单）
+
+### 5.1 编译期保证（所有模式）
+
+| 威胁 | 状态 |
+|---|---|
+| 常量分配 × 常量索引越界 | ✅ 编译错误 |
+| 固定数组 `[N]T` 常量下标越界 | ✅ 编译错误 |
+| 指针算术逃离边界体系 | ✅ 前端拒绝 |
+| 裸 `void*` 类型擦除 | ✅ 禁止（`void()` 记法） |
+| 隐式提升 / transmute | ✅ 禁止（`as<T>()` 唯一通道） |
+| 未判空解引用/传参 | ✅ nullable_passed |
+
+### 5.2 debug 运行期兜底
+
+| 威胁 | 状态 |
+|---|---|
+| 已登记容量的运行期索引越界 | ✅ FATAL（含运行期容量影子） |
+| 幸存段指针 use-after-free | ✅ FATAL（存活探针） |
+| 负索引 | ✅ 同一比较捕获 |
+| 64 位溢出 | ✅ __builtin_*_overflow |
+| 窄类型截断 | ✅ kaula_trunc_chk_* |
+
+### 5.3 结构性防御（所有模式，allocator/SOR）
+
+| 威胁 | 状态 |
+|---|---|
+| 忘写释放 | ✅ KMM 作用域回卷自动回收 |
+| survivor double free | ✅ alive 位 CAS 幂等 |
+| 作用域回卷 UAF | ✅ 逃逸分析 + promote 结构性预防 |
+| libc/KMM 域混用 | ✅ origin 追踪 |
+
+### 5.4 不保证（当前）
+
+| 威胁 | 根因 | 去向 |
+|---|---|---|
+| extern 来源指针越界/UAF | 容量在边界之外 | 文档约定 + 手工管理 |
+| TLAB 指针 use-after-rewind | 无 per-object 元数据 | 逃逸分析结构性预防 |
+| 构造器内分配的字段容量 | 归 `self.*` 键，同类同容量假设 | 待扩展 |
+| 嵌套成员/嵌套索引访问 | 保守不参与 | 待扩展 |
+| --release 运行期越界/UAF | 性能承诺 | 编译期保证 + 结构性防御 |
+| 数据竞争 | 并发内核职责 | std.concurrent / SOR |
+
+## 6. 验证
+
+- Go 单测 7 项（编译期 OOB/放行/重分配跳过/class 豁免；debug 发射/
+  release 零发射/容量换算）+ 本轮扩展实测。
+- 语料：`test/pointer_bounds_safety.kl`（双模式）、
+  `test/errors/p10_pointer_oob.kl`（负向 expect-fail）。
+- 全量回归：150/150（双模式）——现有语料零破坏，无误报。
+- 性能实测：见 §4。

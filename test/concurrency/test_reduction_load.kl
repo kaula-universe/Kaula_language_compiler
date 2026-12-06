@@ -1,0 +1,253 @@
+# reduction 归约 · 混合型负载压测（kl 侧，真并发窗口）
+#
+# 目的：把「归约（reduction）」这条数据通路放进混合负载里压：
+#   - 局部归约：每个任务在自己的分片内串行累加（map 阶段的 partial sum）
+#   - 全局归约：任务结束把局部和原子并入共享累加器（reduce 阶段的 merge）
+#   - 混合负载：同一并发窗口内混入计算密集任务、IO 挂起任务、细粒度原子归约任务
+#
+# 与 test_mixed_load.kl 同风格：编译器不支持 Handle 数组，用固定 8 个变量
+# 组成并发窗口，每批 spawn 8 个（不 await）→ 再逐个 await → 精确校验。
+#
+# 判据（任何一条不满足即打印 FAIL 并以非 0 退出）：
+#   1. 每个任务的 await 返回值 == 该分片的串行参考和
+#   2. 全局 g_sum == 所有分片串行参考和之和（丢更新 / 重复归约都会暴露）
+#   3. 全局 g_cnt == 实际任务数（任务丢失 / 重复完成都会暴露）
+#   4. 同参数重复两遍，总量完全一致（数据收敛）
+#
+# 场景：
+#   A 纯计算归约：8 任务全为计算 + 粗粒度（每任务一次原子合并）
+#   B 10% IO 混合：1/8 任务先 time_sleep(1ms)，再归约
+#   C 25% IO 混合：2/8 任务挂起，另含 1/4 细粒度原子归约（逐元素合并）
+#   D 边界：chunk=0（空分片）、chunk=1、单大批次 chunk=4096
+#   E 长稳：3000 批 × 8 任务，持续校验总量与计数
+#
+# 值域取 (abs_index % 33) - 16 ∈ [-16, 16]，保证 i32 原子累加器不溢出，
+# 同时正负混合，能暴露「只加正数 / 符号折叠」类错误。
+
+import std.io
+import std.time
+import std.concurrent
+
+# 全局归约累加器（原子访问；场景之间在无任务运行时复位）
+i32 g_sum = 0
+i32 g_cnt = 0
+
+# 分片值函数：确定性、跨正负、周期 33
+fn value_at(abs_index: i64) -> i32 {
+    return as<i32>(abs_index % 33) - 16
+}
+
+# 串行参考：与并发任务完全相同的值函数与累加顺序
+fn serial_sum(base: i64, n: i64) -> i32 {
+    i32 s = 0
+    for j in range(0, n) {
+        s += value_at(base + j)
+    }
+    return s
+}
+
+# 归约任务：
+#   lane 0/1/3 -> 粗粒度：分片内局部归约，结束时一次原子合并
+#   lane 2     -> 细粒度：逐元素原子合并（高竞争归约路径）
+#   do_sleep=1 -> 先 IO 挂起 1ms，再走归约（混合负载）
+conc fn reduce_task(base: i64, n: i64, lane: i64, do_sleep: i64) -> i32 {
+    if do_sleep == 1 {
+        std.time.time_sleep(1)
+    }
+    i32 local = 0
+    if lane == 2 {
+        for j in range(0, n) {
+            i32 v = value_at(base + j)
+            local += v
+            std.concurrent.kaula_atomic_add(&g_sum, v)
+        }
+    } else {
+        for j in range(0, n) {
+            local += value_at(base + j)
+        }
+        std.concurrent.kaula_atomic_add(&g_sum, local)
+    }
+    std.concurrent.kaula_atomic_add(&g_cnt, 1)
+    return local
+}
+
+# 一批 = 8 个并发任务。lane = k % 4，sleep_lane1/sleep_lane3 控制 IO 混入。
+fn run_batch(base: i64, chunk: i64, sleep_lane1: i64, sleep_lane3: i64) -> i32 {
+    i64 b0 = base + 0 * chunk
+    i64 b1 = base + 1 * chunk
+    i64 b2 = base + 2 * chunk
+    i64 b3 = base + 3 * chunk
+    i64 b4 = base + 4 * chunk
+    i64 b5 = base + 5 * chunk
+    i64 b6 = base + 6 * chunk
+    i64 b7 = base + 7 * chunk
+
+    Handle h0 = spawn reduce_task(b0, chunk, 0, 0)
+    Handle h1 = spawn reduce_task(b1, chunk, 1, sleep_lane1)
+    Handle h2 = spawn reduce_task(b2, chunk, 2, 0)
+    Handle h3 = spawn reduce_task(b3, chunk, 3, sleep_lane3)
+    Handle h4 = spawn reduce_task(b4, chunk, 0, 0)
+    Handle h5 = spawn reduce_task(b5, chunk, 1, sleep_lane1)
+    Handle h6 = spawn reduce_task(b6, chunk, 2, 0)
+    Handle h7 = spawn reduce_task(b7, chunk, 3, sleep_lane3)
+
+    i32 r0 = h0.await
+    i32 r1 = h1.await
+    i32 r2 = h2.await
+    i32 r3 = h3.await
+    i32 r4 = h4.await
+    i32 r5 = h5.await
+    i32 r6 = h6.await
+    i32 r7 = h7.await
+
+    i32 err = 0
+    if r0 != serial_sum(b0, chunk) {
+        err += 1
+        std.io.println("ERR batch task0 base=", b0, " got=", r0)
+    }
+    if r1 != serial_sum(b1, chunk) {
+        err += 1
+        std.io.println("ERR batch task1 base=", b1, " got=", r1)
+    }
+    if r2 != serial_sum(b2, chunk) {
+        err += 1
+        std.io.println("ERR batch task2 base=", b2, " got=", r2)
+    }
+    if r3 != serial_sum(b3, chunk) {
+        err += 1
+        std.io.println("ERR batch task3 base=", b3, " got=", r3)
+    }
+    if r4 != serial_sum(b4, chunk) {
+        err += 1
+        std.io.println("ERR batch task4 base=", b4, " got=", r4)
+    }
+    if r5 != serial_sum(b5, chunk) {
+        err += 1
+        std.io.println("ERR batch task5 base=", b5, " got=", r5)
+    }
+    if r6 != serial_sum(b6, chunk) {
+        err += 1
+        std.io.println("ERR batch task6 base=", b6, " got=", r6)
+    }
+    if r7 != serial_sum(b7, chunk) {
+        err += 1
+        std.io.println("ERR batch task7 base=", b7, " got=", r7)
+    }
+    return err
+}
+
+# 一个场景：rounds 批 × 8 任务；返回 (错误数, 期望总量, 实际总量, 实际计数, 耗时ms)
+# Kaula 不支持元组返回，改用全局输出参数。
+i64 g_expect = 0
+i64 g_actual = 0
+i64 g_count = 0
+i64 g_elapsed = 0
+
+fn run_scenario(rounds: i64, chunk: i64, sleep_lane1: i64, sleep_lane3: i64) -> i32 {
+    # 复位：此刻没有在跑的任务，普通写安全
+    g_sum = 0
+    g_cnt = 0
+
+    i64 expect = 0
+    i32 err = 0
+    i64 t0 = std.time.time_now_ms()
+    for b in range(0, rounds) {
+        i64 base = b * 8 * chunk
+        err += run_batch(base, chunk, sleep_lane1, sleep_lane3)
+        for k in range(0, 8) {
+            expect += as<i64>(serial_sum(base + k * chunk, chunk))
+        }
+    }
+    i64 t1 = std.time.time_now_ms()
+
+    g_expect = expect
+    g_actual = as<i64>(g_sum)
+    g_count = as<i64>(g_cnt)
+    g_elapsed = t1 - t0
+
+    if g_actual != expect {
+        err += 1
+        std.io.println("ERR sum mismatch expect=", expect, " got=", g_actual)
+    }
+    if g_count != rounds * 8 {
+        err += 1
+        std.io.println("ERR count mismatch expect=", rounds * 8, " got=", g_count)
+    }
+    return err
+}
+
+fn report(tag: string, err: i32, tasks: i64) {
+    std.io.println(tag, " tasks=", tasks, " err=", err,
+        " sum=", g_actual, " count=", g_count, " ", g_elapsed, "ms")
+}
+
+fn main() -> i32 {
+    i32 total_err = 0
+    i64 total_tasks = 0
+
+    # A：纯计算归约（8 任务全计算，1/4 走细粒度原子合并）
+    i32 eA1 = run_scenario(400, 16, 0, 0)
+    report("[A1] compute-only", eA1, 400 * 8)
+    i64 sumA1 = g_actual
+    total_err += eA1
+    total_tasks += 400 * 8
+
+    # A 收敛：同参数重跑，总量必须逐位一致
+    i32 eA2 = run_scenario(400, 16, 0, 0)
+    report("[A2] compute-only repeat", eA2, 400 * 8)
+    total_err += eA2
+    total_tasks += 400 * 8
+    if g_actual != sumA1 {
+        total_err += 1
+        std.io.println("FAIL convergence: A1=", sumA1, " A2=", g_actual)
+    }
+
+    # B：10% IO 混合（1/8 任务 sleep 1ms）
+    i32 eB = run_scenario(300, 16, 1, 0)
+    report("[B] mixed io 1/8", eB, 300 * 8)
+    total_err += eB
+    total_tasks += 300 * 8
+
+    # C：25% IO + 细粒度竞争归约（2/8 挂起，2/8 逐元素原子合并）
+    i32 eC = run_scenario(200, 16, 1, 1)
+    report("[C] mixed io 2/8", eC, 200 * 8)
+    total_err += eC
+    total_tasks += 200 * 8
+
+    # D1：空分片边界（chunk=0：任务仍要完成并计数，和不变）
+    i32 eD1 = run_scenario(1, 0, 0, 0)
+    report("[D1] chunk=0", eD1, 8)
+    total_err += eD1
+    total_tasks += 8
+    if g_count != 8 {
+        total_err += 1
+        std.io.println("FAIL chunk=0 count=", g_count)
+    }
+
+    # D2：单元素分片
+    i32 eD2 = run_scenario(1, 1, 0, 0)
+    report("[D2] chunk=1", eD2, 8)
+    total_err += eD2
+    total_tasks += 8
+
+    # D3：单大批次（每任务 4096 元素，覆盖长归约链）
+    i32 eD3 = run_scenario(1, 4096, 0, 0)
+    report("[D3] chunk=4096", eD3, 8)
+    total_err += eD3
+    total_tasks += 8
+
+    # E：长稳压测（3000 批 = 24000 任务，IO 与细粒度竞争同时在场）
+    i32 eE = run_scenario(3000, 16, 1, 1)
+    report("[E] soak", eE, 3000 * 8)
+    total_err += eE
+    total_tasks += 3000 * 8
+
+    if total_err != 0 {
+        std.io.println("reduction mixed load FAIL err=", total_err,
+            " tasks=", total_tasks)
+        return 1
+    }
+    std.io.println("reduction mixed load OK tasks=", total_tasks,
+        " checksum=", g_actual)
+    return 0
+}
