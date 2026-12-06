@@ -1,0 +1,65 @@
+# 回归：形参的 as<T>() 别名不得在函数返回时被回收。
+#
+# 缺陷现场：`i64* arr = as<i64*>(data)` 被当成自有 survivor 对象，sum 函数
+# 返回时 kmm_v4_survivor_free(arr)。≤1MB 的 slab 对象延迟回收看不出问题；
+# >1MB 的页式对象立即释放，第二次归约读到被复用的内存 → checksum 漂移。
+#
+# 本用例用 1.2MB（150000 × i64）跨过页式阈值，同一数组连续归约两次，
+# 结果必须逐位相同且等于串行参考值。修复前第二次结果必然不同。
+
+import std.io
+import std.memory
+
+fn sum_alias(data: void*, n: i64) -> i64 {
+    i64* arr = as<i64*>(data)
+    i64 acc = 0
+    for i in range(0, n) {
+        acc = (acc + arr[i]) % 1000000007
+    }
+    return acc
+}
+
+fn sum_chain(data: void*, n: i64) -> i64 {
+    i64* a = as<i64*>(data)
+    i64* b = a
+    i64 acc = 0
+    for i in range(0, n) {
+        acc = (acc + b[i]) % 1000000007
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    i64 n = 150000
+    i64* arr = as<i64*>(std.memory.kmm_v4_global_alloc(n * 8))
+    for i in range(0, n) {
+        arr[i] = as<i64>(i % 4096)
+    }
+
+    i64 expect = 0
+    for i in range(0, n) {
+        expect = (expect + as<i64>(i % 4096)) % 1000000007
+    }
+
+    i64 a1 = sum_alias(arr, n)
+    i64 a2 = sum_alias(arr, n)
+    i64 c1 = sum_chain(arr, n)
+    i64 c2 = sum_chain(arr, n)
+
+    i64 err = 0
+    if a1 != expect { err += 1 }
+    if a2 != expect { err += 1 }
+    if c1 != expect { err += 1 }
+    if c2 != expect { err += 1 }
+    if arr[0] != 0 { err += 1 }
+
+    std.memory.kmm_v4_global_free(arr)
+
+    if err != 0 {
+        std.io.println("FAIL borrowed alias freed: a1=", a1, " a2=", a2,
+            " c1=", c1, " c2=", c2, " expect=", expect)
+        return 1
+    }
+    std.io.println("borrowed alias OK: 4 x ", n, " elements checksum=", expect)
+    return 0
+}
