@@ -1,0 +1,12 @@
+{
+  "kind": "kaula-game",
+  "schema": 1,
+  "name": "demo",
+  "title": "演示小游戏",
+  "version": "1.0.0",
+  "entry": "demo.kl",
+  "engine": "kaula",
+  "author": "kaula-universe",
+  "description": "arcade 端到端冒烟测试用最小游戏",
+  "controls": "任意键计分，Q 退出"
+}
