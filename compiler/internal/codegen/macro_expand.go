@@ -281,6 +281,12 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 					Pos:    e.Pos,
 				})
 				temps = append(temps, &ast.Identifier{Name: temp})
+				// KBUG_VARARG_STRING_CAST：变参绑定临时与 §5.5 let 绑定同一
+				// 形态（__auto_type 符号），必须登记类型提示——否则 inferType
+				// 落默认 "d"，字符串实参被格式化层强转 (int64_t)(__auto_type
+				// String 结构体)，clang 报 "operand of type 'String' where
+				// arithmetic or pointer type is required"。
+				sg.codegen.prefixLetKinds[temp] = sg.codegen.expressionGenerator.inferType(arg)
 			}
 			renamed = append(prelude, renamed...)
 			if errs := sg.expandVarArgRepeatsInPlace(&renamed, varargParam, temps); len(errs) > 0 {

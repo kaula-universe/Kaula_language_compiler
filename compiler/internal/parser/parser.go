@@ -448,7 +448,8 @@ func (p *Parser) parseStatementIterative() (stmt ast.Statement) {
 				if stmt := p.parseStatementIterative(); stmt != nil {
 					body = append(body, stmt)
 				}
-				if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+				if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+					p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 					p.error("无法解析 $( ... ) 内的语句")
 					return nil
 				}
@@ -1923,7 +1924,8 @@ func (p *Parser) parseFunctionStatementIterative() *ast.FunctionStatement {
 			}
 
 			// 如果解析失败，跳过当前 token 避免死循环
-			if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+			if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+				p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 				p.log("跳过无法解析的参数 token: %s=%q", lexer.TokenTypeToString(p.curTok.Type), p.curTok.Value)
 				p.nextToken()
 			}
@@ -4017,7 +4019,8 @@ func (p *Parser) parseBinaryExpressionIterative(precedence int) ast.Expression {
 		p.nextToken()
 
 		// 如果 nextToken 后 token 没变，说明无法解析，跳出循环避免死循环
-		if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+		if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+			p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 			break
 		}
 
@@ -5305,7 +5308,8 @@ func (p *Parser) parseCallExpressionIterative(function ast.Expression) ast.Expre
 		}
 
 		// 如果 parseExpressionIterative 没有消费任何 token，跳过当前 token 避免死循环
-		if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+		if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+			p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 			p.nextToken()
 		}
 
@@ -5445,7 +5449,8 @@ func (p *Parser) parsePrefixCallExpressionIterative() ast.Expression {
 			if p.curTok.Type == lexer.TOKEN_COMMA {
 				p.nextToken()
 			}
-			if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+			if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+				p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 				p.error(fmt.Sprintf("前缀调用的参数无法解析: %s=%q",
 					lexer.TokenTypeToString(p.curTok.Type), p.curTok.Value))
 				return nil
@@ -5464,7 +5469,8 @@ func (p *Parser) parsePrefixCallExpressionIterative() ast.Expression {
 			if stmt := p.parseStatementIterative(); stmt != nil {
 				call.Body = append(call.Body, stmt)
 			}
-			if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+			if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+				p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 				p.nextToken()
 			}
 		}
@@ -5522,7 +5528,8 @@ func (p *Parser) parsePrefixCallStatementIterative() *ast.ExpressionStatement {
 				 * 形如 `@Name(a)`（参数缺少 =值）这类语法错误会让 IDENT
 				 * 分支与逗号分支都不触发，不前进就永远转下去。
 				 */
-				if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+				if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+					p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 					p.log("跳过无法解析的前缀参数 token: %s=%q",
 						lexer.TokenTypeToString(p.curTok.Type), p.curTok.Value)
 					p.nextToken()
@@ -5562,7 +5569,8 @@ func (p *Parser) parsePrefixCallStatementIterative() *ast.ExpressionStatement {
 			 *
 			 * 判据用 token 的类型+值，与本文件其他错误恢复点一致。
 			 */
-			if p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
+			if p.curTok.Line == prevTok.Line && p.curTok.Column == prevTok.Column &&
+				p.curTok.Type == prevTok.Type && p.curTok.Value == prevTok.Value {
 				p.log("跳过无法解析的块内 token: %s=%q",
 					lexer.TokenTypeToString(p.curTok.Type), p.curTok.Value)
 				p.nextToken()

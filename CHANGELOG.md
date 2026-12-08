@@ -164,6 +164,26 @@
   配额——需要 Gitee 私有令牌才能盘点/清理，公开 API 查不到占用明细。
 
 ### Fixed
+- **宏系统三缺陷修复（QQ 分享会话报告，均已精确复现）**：
+  1. **KBUG_MACRO_BODY_AT_LOST（致命）**：`$body` 块内第二个 `@宏` 丢失
+     `@` 前缀，被降级为普通函数调用（报 undefined_function + undefined_variable）
+     ——解析器防死循环兜底用「token 类型+值相同」判停滞，而 `@A(...)` 解析
+     完成后下一 token 恰好又是 `@`（下一个宏调用的），被误判为"没前进"吃掉。
+     判据改为 token 位置（行+列），全文件 8 处同类兜底一并修复；
+  2. **KBUG_PREFIX_FN_CONFLICTING_TYPES**：`#[prefix] fn`（tree 约束）嵌套进
+     `$body` 时，前置声明参数类型回退 `void*`、定义侧回退 `int64_t`，两份
+     签名不一致 → clang 报 conflicting types for 'Tag'。声明侧回退对齐
+     定义侧（int64_t），TU 头文件原型同口径；
+  3. **KBUG_VARARG_STRING_CAST**：变参 `$( $item ),*` 的绑定临时
+     （__kaula_b{seq}_va{i}，__auto_type 形态）未登记 prefixLetKinds 类型
+     提示，inferType 落默认数字口径 → 字符串实参被格式化层强转
+     `(int64_t)(String 结构体)`，clang 报 operand of type 'String'。
+     现与 §5.5 let 绑定同口径登记提示。
+  回归：`macro_three_bug_regression_test.go`（解析/端到端/C 层三视角）+
+  语料 `test/macro_body_multi_prefix.kl` / `test/macro_prefix_fn_nested.kl` /
+  `test/macro_vararg_string.kl`（default/sor 双口径全过）。
+
+### Fixed
 - **KBUG_SOR_DOWHILE_BREAK（严重正确性缺陷）**：scope 模式 KMM 区间用
   `kmm_v4_scope_push(); do { ... } while (0); kmm_v4_scope_pop()` 包裹，
   区间内的用户 break/continue 命中 do-while(0) 而非外层循环——跳过

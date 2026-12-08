@@ -3214,7 +3214,14 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				}
 				cType := cg.typeGenerator.convertType(pType, isNullable)
 				if cType == "" {
-					cType = "void*"
+					// 回退类型必须与函数定义侧（annotatedFuncSignature /
+					// generateFunction 的 "int64_t 默认"）一致：
+					// KBUG_PREFIX_FN_CONFLICTING_TYPES——此前声明侧回退
+					// void*、定义侧回退 int64_t，`#[prefix] fn` 形态的宏
+					//（如 `fn Tag(tree(literal), x)` 的不可解析参数类型）
+					// 会生成 void Tag(void* x); + void Tag(int64_t x) {...}
+					// 两份不一致的声明，clang 报 conflicting types。
+					cType = "int64_t"
 				}
 				// 函数指针类型参数：R (*)(args) name → R (*name)(args)
 				// 数组类型参数：T[N] name → T name[N]（C 要求声明符在后）
@@ -3248,7 +3255,9 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 					}
 					cType := cg.typeGenerator.convertType(pType, isNullable)
 					if cType == "" {
-						cType = "void*"
+						// 与定义侧一致（int64_t 默认），避免 TU 拆分时
+						// header 原型与定义签名冲突（同 KBUG_PREFIX_FN_CONFLICTING_TYPES）
+						cType = "int64_t"
 					}
 					proto.WriteString(formatCVarDecl(cType, fnStmt.Params[i]))
 				}
