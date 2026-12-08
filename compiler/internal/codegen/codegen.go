@@ -327,6 +327,8 @@ type CodeGenerator struct {
 	// （KBUG_SOR_DOWHILE_BREAK，见 kmmJumpRewrite）。per-function 语义。
 	kmmJumpStack []kmmJumpContext
 	kmmJumpSeq   int
+	// funcFragSeq：函数级增量缓存的分隔标记序号（__KAULA_FUNC_BEGIN/END）
+	funcFragSeq int
 	// kmmFnMark：当前函数的函数级 mark 变量名，供 return/TCO 提前退出时
 	// 一次性回卷到函数入口（等价于由内向外逐层 pop 的净效果）
 	kmmFnMark string
@@ -2498,6 +2500,13 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 				hasMain = true
 			}
 			code := cg.generateStatement(stmt) + "\n"
+			// 函数级增量缓存（Rust 式源码级缓存）的分隔标记：
+			// main.go 据此把最终 C 拆成「上下文（类型/全局/前置声明）+ 逐函数
+			// 片段」，每个片段独立编译成 .o 并按内容哈希缓存——改一行只重编
+			// 对应函数。标记是稳定的注释，单 TU 路径下无害。
+			cg.funcFragSeq++
+			code = fmt.Sprintf("// __KAULA_FUNC_BEGIN %s %d\n%s// __KAULA_FUNC_END %d\n",
+				fnStmt.Name, cg.funcFragSeq, code, cg.funcFragSeq)
 			lines := strings.Count(code, "\n")
 			addEntry("func", fnStmt.Pos.Line, fnStmt.Pos.Column, "function", fnStmt.Name, lines)
 			functionCode.WriteString(code)

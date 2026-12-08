@@ -154,12 +154,21 @@
   "已释放变量"标记为 moved，后续使用/再次释放变成**编译期错误**
   （配合现有的 borrow 登记机制，见 `recordPointerBorrowFromAST`）。
 
-### C2 ★★★ 分配结果不判空（与 R1 同源）
-- **状态**：❌ **仍未做**（V5 有 OOM handler，但生成码不判空 → handler 不会被触发）。
-
-- 证据：全仓无分配后判空；`kmm_v4_alloc_auto` 失败返回 `NULL`。
-- 设计：与 C1 同批发射 `if (!p) kaula_oom("size=%zu");`（`kaula_fatal` 已有
-  freestanding 变体）。
+### C2 ★★★ 分配结果不判空（与 R1 同源）—— ✅ 已覆盖（且已补齐 v4 家族）
+- **状态**：✅ 已覆盖。上游 kmm5 的 C2 已给 `kmm5_alloc / alloc_zero /
+  alloc_in / region_new` 生成 `if ((p) == NULL) kaula_oom_die(size)`；但
+  **v4 的 scope/bump 家族仍无兜底** —— `kmm_v4_alloc / malloc / calloc /
+  bump / alloc_aligned` 池耗尽时 `kmm_v4_alloc_auto` 返回 NULL，生成码直接
+  解引用 → 段错误且无任何 Kaula 级报错。本轮已补齐这一族（calloc 的诊断字节数
+  按 count×size），并把 freestanding 的 `kaula_oom_die` 桩从"死循环"改成走
+  runtime 致命错误通道（裸机 `kaula_fatal` + trap；托管打印 + abort）——
+  OOM 不再表现为静默卡死。
+- 验证：生成码实测产出 `if ((p) == NULL) { kaula_oom_die((size_t)(64)); }`；
+  `kmm5_oom_die` 实测打印 `KMM5 FATAL: out of memory (size=1048576)` 并 abort
+  （exit 134）；Go 侧新增 `TestV4ScopeAlloc_NullGuard` 三例，`go test ./...` 全绿。
+- 剩余：`kmm_v4_global_alloc` 刻意不加（hosted 下它路由到 `kmm5_alloc`，失败
+  时已由 runtime 的 OOM 路径 abort）；运行时**内部**（std 容器等）对 NULL 的处理
+  仍未逐处加固。
 
 ### C3 ★★ promote / free 的类型集合不对称 → struct 悬垂
 - **状态**：❌ **仍未做**（V5 未触碰 promote/free 判定）。

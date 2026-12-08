@@ -164,7 +164,19 @@
   配额——需要 Gitee 私有令牌才能盘点/清理，公开 API 查不到占用明细。
 
 ### Fixed
-- **宏系统三缺陷修复（QQ 分享会话报告，均已精确复现）**：
+- **分配失败在 v4 scope/bump 家族上不报错（段错误而非可诊断的 OOM）**：
+  上游 kmm5 的 C2 只给 `kmm5_alloc / alloc_zero / alloc_in / region_new` 生成了
+  `if ((p) == NULL) kaula_oom_die(size)` 判空兜底，而 **v4 的 scope/bump 家族**
+  （`kmm_v4_alloc / malloc / calloc / bump / alloc_aligned`）没有——池耗尽时
+  `kmm_v4_alloc_auto` 返回 NULL，生成码直接解引用 → 段错误，**没有任何 Kaula 级
+  报错信息**（正是 security-review §2.5 记的"池耗尽返回 NULL 而生成码不检查"）。
+  本轮补齐这一族的判空兜底（calloc 的诊断字节数按 count×size），并把 freestanding
+  的 `kaula_oom_die` 桩从"死循环"改成走 runtime 致命错误通道（裸机
+  `kaula_fatal` + trap / 托管打印 + abort）——OOM 不再表现为静默卡死。
+  验证：生成码实测产出判空；`kmm5_oom_die` 实测打印
+  `KMM5 FATAL: out of memory (size=1048576)` 并 abort（exit 134）；
+  Go 侧新增 `TestV4ScopeAlloc_NullGuard` 三例，`go test ./...` 全绿。
+修复（QQ 分享会话报告，均已精确复现）**：
   1. **KBUG_MACRO_BODY_AT_LOST（致命）**：`$body` 块内第二个 `@宏` 丢失
      `@` 前缀，被降级为普通函数调用（报 undefined_function + undefined_variable）
      ——解析器防死循环兜底用「token 类型+值相同」判停滞，而 `@A(...)` 解析
