@@ -1,0 +1,94 @@
+// binary_trees_ptr_v5_auto.kl — CLBG binary-trees 标准算法，KMM V5 region
+// 自动配对回收形态（region_auto_free.go）。
+//
+// 与 binary_trees_ptr_v5.kl 算法逐行等价，差别只在内存管理：
+//   - 手动形态（binary_trees_ptr_v5.kl）：region 用完显式 kmm5_region_free；
+//   - 自动形态（本文件）：不写 region_free，region_new/region_free 由编译器
+//     自动配对——region 句柄离开声明作用域（函数出口/循环体出口/break）
+//     时自动整批回收。注意：自动形态的回收时机是「作用域出口」，
+//     long-lived 树因此存活到 main 出口（峰值略高于手动形态，
+//     但仍远优于 V4 的"只增不减"）。
+//
+// 与 binary_trees_ptr.kl（V4 指针形态）算法逐行等价，差别只在内存管理：
+//   - V4 形态：每节点 kmm_v4_alloc(16)，无手动 free——弃树不回收，
+//     survivor 段只增不减，标准参数 N=21 理论驻留 ~17GB，实测 OOM；
+//   - V5 形态：每节点 kmm5_alloc_in(16, region)，节点归属所在 region，
+//     树用完 region_free 一次性整批回收（CLBG C 参考的 DeleteTree 递归
+//     free 在这里被"整树一个 region"取代）。
+//
+// checksum 与手动形态/C 参考逐字节一致（N=21 实测 4194303 / 全序列一致）。
+// 实测（N=21）：峰值 RSS ≈ 226MB（手动形态 133MB，V4 形态 4.06GB），
+// 时间与手动形态同阶。
+
+import std.io
+import std.format
+import std.memory
+
+struct Node {
+    left: Node*
+    right: Node*
+}
+
+fn bottomUpTree(depth: i64, region: void*) Node* {
+    if depth <= 0 {
+        Node* leaf = as<Node*>(std.memory.kmm5_alloc_in(16, region))
+        leaf.left = null
+        leaf.right = null
+        return leaf
+    }
+    Node* l = bottomUpTree(depth - 1, region)
+    Node* r = bottomUpTree(depth - 1, region)
+    Node* n = as<Node*>(std.memory.kmm5_alloc_in(16, region))
+    n.left = l
+    n.right = r
+    return n
+}
+
+fn itemCheck(Node* n) i64 {
+    if n.left == null {
+        return 1
+    }
+    return 1 + itemCheck(n.left) + itemCheck(n.right)
+}
+
+fn main() {
+    i64 n = N_PLACEHOLDER
+    i64 minDepth = 4
+    i64 maxDepth = n
+    if minDepth + 2 > n {
+        maxDepth = minDepth + 2
+    }
+    i64 stretchDepth = maxDepth + 1
+
+    char* buf = as<char*>(std.memory.kmm5_alloc(96))
+
+    void* stretchRegion = std.memory.kmm5_region_new()
+    Node* stretch = bottomUpTree(stretchDepth, stretchRegion)
+    std.format.format_printf(buf, 96, "stretch tree of depth %lld\t check: %lld", stretchDepth, itemCheck(stretch))
+    std.io.println(buf)
+    // 自动配对回收：stretchRegion 离开使用点后随作用域出口整批回收
+
+    void* longRegion = std.memory.kmm5_region_new()
+    Node* longLived = bottomUpTree(maxDepth, longRegion)
+
+    i64 depth = minDepth
+    while depth <= maxDepth {
+        i64 iterations = 1 << (maxDepth - depth + minDepth)
+        i64 checksum = 0
+        i64 i = 0
+        while i < iterations {
+            void* region = std.memory.kmm5_region_new()
+            Node* a = bottomUpTree(depth, region)
+            checksum = checksum + itemCheck(a)
+            // 自动配对回收：region 随循环体作用域出口逐轮整批回收
+            i = i + 1
+        }
+        std.format.format_printf(buf, 96, "%lld\t trees of depth %lld\t check: %lld", iterations, depth, checksum)
+        std.io.println(buf)
+        depth = depth + 2
+    }
+
+    std.format.format_printf(buf, 96, "long lived tree of depth %lld\t check: %lld", maxDepth, itemCheck(longLived))
+    std.io.println(buf)
+    // 自动配对回收：longRegion 随 main 出口整批回收
+}
