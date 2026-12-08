@@ -211,6 +211,7 @@ type pchStampInputs struct {
 	optLevel     string   // -O 级别（决定 __OPTIMIZE__ → KMM_V4_OPT_LEVEL）
 	semanticArgs []string // PCH 生成参数里的语义项（-fwrapv / -D 集 / -g 等）
 	headerRoots  []string // 全部 .h 源头 = 生成命令的 -I 根（src → std → free）
+	kaulacStamp  string   // kaulac 版本标识（kaulacRuntimeStamp）：编译器升级即失效
 }
 
 func pchStampValue(in pchStampInputs) string {
@@ -220,6 +221,7 @@ func pchStampValue(in pchStampInputs) string {
 		"ccver="+in.versionKey,
 		"family="+in.family.String(),
 		"opt="+in.optLevel,
+		"kaulac="+in.kaulacStamp,
 	)
 	for _, a := range in.semanticArgs {
 		parts = append(parts, "A:"+a)

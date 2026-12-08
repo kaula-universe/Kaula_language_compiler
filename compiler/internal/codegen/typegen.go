@@ -500,7 +500,20 @@ func (tg *TypeGenerator) GenerateClassStatement(stmt *ast.ClassStatement) string
 		impl.WriteString("}\n\n")
 	}
 
-	for _, constructor := range stmt.Constructors {
+	constructors := stmt.Constructors
+	if len(constructors) == 0 {
+		// KBUG_DEFAULT_CTOR_MISSING：类没有显式构造函数时，调用点
+		// `Point()` 仍会生成 Point_new() 调用，但既无定义也无原型 →
+		// clang 报 "call to undeclared function 'Point_new'"（C99 无隐式
+		// 声明）。合成零参默认构造：零初始化 + 接口初始化 + 返回 self，
+		// 与显式空构造函数的产物完全一致。
+		constructors = append(constructors, &ast.ConstructorStatement{
+			Params: nil,
+			Body:   nil,
+			Pos:    stmt.Pos,
+		})
+	}
+	for _, constructor := range constructors {
 		impl.WriteString(tg.GenerateConstructorStatementWithInterfaceInit(stmt.Name, stmt.Implements, stmt.Methods, constructor))
 	}
 

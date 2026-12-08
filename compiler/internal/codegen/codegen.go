@@ -329,6 +329,18 @@ type CodeGenerator struct {
 	kmmJumpSeq   int
 	// funcFragSeq：函数级增量缓存的分隔标记序号（__KAULA_FUNC_BEGIN/END）
 	funcFragSeq int
+
+	// ---- 函数级增量缓存（Rust 式源码级缓存，funcsplit.go 消费）----
+	// globalDefsRaw: 顶层全局变量定义的原始 C（按生成顺序，ctx.c 用）
+	// globalExternDecls: 对应的 extern 声明形态（ctx.h 用）
+	// hasInternalGlobals / hasClassGlobals: 拆分资格判定（static 全局与
+	//   class 全局无法 extern 跨 TU，命中即整体回退单 TU 路径）
+	globalDefsRaw       []string
+	globalExternDecls   []string
+	hasInternalGlobals  bool
+	hasClassGlobals     bool
+	objectSplitEligible bool
+	objectSplitChecked  bool
 	// kmmFnMark：当前函数的函数级 mark 变量名，供 return/TCO 提前退出时
 	// 一次性回卷到函数入口（等价于由内向外逐层 pop 的净效果）
 	kmmFnMark string
@@ -485,7 +497,7 @@ type CodeGenerator struct {
 	regionAutoVars   map[string]bool
 	regionAutoScopes map[string]*symbol.SymbolTable
 	regionAutoOrder  map[*symbol.SymbolTable][]string
-	varOrigins      map[string]string
+	varOrigins       map[string]string
 	promotedVars     map[string]bool
 	// v5ReleasedVars: 当前直线语句序列中已被 kmm5_release 释放且未重新赋值的
 	// 变量集合（C1 修复）。用途：
@@ -1432,8 +1444,8 @@ func (cg *CodeGenerator) KMMNeedsExitPop() bool {
 // scope 模式的 KMM 区间用 `kmm_v4_scope_push(); do { ... } while (0);
 // kmm_v4_scope_pop()` 包裹（KMM_V4_SCOPE_START/END 宏）。落在区间内的
 // 用户 break/continue 会命中 **do-while(0)** 而不是外层循环/switch：
-//   1. 跳过 kmm_v4_scope_pop → 作用域栈泄漏（叠加触发 3GB 级内存增长）；
-//   2. 跳过区间内剩余语句（循环自增/条件推进）→ 外层循环永不推进 → 死循环。
+//  1. 跳过 kmm_v4_scope_pop → 作用域栈泄漏（叠加触发 3GB 级内存增长）；
+//  2. 跳过区间内剩余语句（循环自增/条件推进）→ 外层循环永不推进 → 死循环。
 //
 // return 路径早已由修复 #22 补齐 pop；break/continue 此前漏掉。
 // 修复：循环/switch 生成期登记跳转上下文（目标标签 + 进入时作用域深度），
@@ -2509,6 +2521,10 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 				fnStmt.Name, cg.funcFragSeq, code, cg.funcFragSeq)
 			lines := strings.Count(code, "\n")
 			addEntry("func", fnStmt.Pos.Line, fnStmt.Pos.Column, "function", fnStmt.Name, lines)
+			// 源映射锚定函数体首行（BEGIN 标记行的下一行），而非标记行本身
+			if n := len(rawEntries); n > 0 && rawEntries[n-1].kind == "function" {
+				rawEntries[n-1].relLine++
+			}
 			functionCode.WriteString(code)
 		} else if classStmt, ok := stmt.(*ast.ClassStatement); ok {
 			code := cg.generateStatement(stmt) + "\n"
@@ -2636,24 +2652,28 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 				lines := strings.Count(code, "\n")
 				addEntry("global", varDecl.Pos.Line, varDecl.Pos.Column, "variable", varDecl.Name, lines)
 				if isClassGlobal {
+					cg.hasClassGlobals = true
 					// class 全局变量: 声明为 NULL, main 开头用赋值初始化 (避免局部遮蔽)
 					classGlobalVars.WriteString(fmt.Sprintf("%s%s = NULL;\n", prefix, decl))
 					classInitCode.WriteString(varDecl.Name + " = " + initValue + ";\n")
 					classGlobalAbsent = true
 				} else {
 					globalVars.WriteString(code)
+					cg.recordGlobalForSplit(varDecl, code, decl)
 				}
 			} else {
 				code := fmt.Sprintf("%s = %s;\n", decl, initValue)
 				lines := strings.Count(code, "\n")
 				addEntry("global", varDecl.Pos.Line, varDecl.Pos.Column, "variable", varDecl.Name, lines)
 				if isClassGlobal {
+					cg.hasClassGlobals = true
 					// class 全局变量: 声明为 NULL, main 开头用赋值初始化 (避免局部遮蔽)
 					classGlobalVars.WriteString(decl + " = NULL;\n")
 					classInitCode.WriteString(varDecl.Name + " = " + initValue + ";\n")
 					classGlobalAbsent = true
 				} else {
 					globalVars.WriteString(code)
+					cg.recordGlobalForSplit(varDecl, code, decl)
 				}
 			}
 			/*
@@ -2712,6 +2732,12 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 			lines := strings.Count(code, "\n")
 			addEntry("global", externStmt.Pos.Line, externStmt.Pos.Column, "extern", externStmt.Name, lines)
 			globalVars.WriteString(code)
+			// extern 声明不进定义块，但片段 TU 的 ctx.h 也需要它
+			//（extern 在 ctx.h 与 ctx.c 重复声明是合法 C）
+			if !externStmt.IsFunction {
+				cg.globalExternDecls = append(cg.globalExternDecls,
+					strings.TrimRight(code, "\n"))
+			}
 		} else {
 			code := cg.indentString() + cg.generateStatement(stmt)
 			lines := strings.Count(code, "\n")
@@ -3700,6 +3726,20 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 	return result
 }
 
+// GlobalDefsBlock 返回顶层全局变量定义块的拼接（与生成 C 中的连续片段
+// 逐字一致，供 ExternHeader 定位替换；无全局变量时为空串）。
+func (cg *CodeGenerator) GlobalDefsBlock() string {
+	return strings.Join(cg.globalDefsRaw, "")
+}
+
+// GlobalExternBlock 返回全局变量的 extern 声明块（ctx.h 用）。
+func (cg *CodeGenerator) GlobalExternBlock() string {
+	if len(cg.globalExternDecls) == 0 {
+		return ""
+	}
+	return strings.Join(cg.globalExternDecls, "\n") + "\n"
+}
+
 // prependVersionBanner 在生成的 C 代码头部插入版本注释块。
 // 版本来源：
 //   - 编译器版本：compiler/version.json（经 internal/version 读取）
@@ -3723,6 +3763,48 @@ func prependVersionBanner(code string, cfg *config.Config) string {
 
 func (cg *CodeGenerator) generateStatement(stmt ast.Statement) string {
 	return cg.statementGenerator.GenerateStatement(stmt)
+}
+
+// recordGlobalForSplit 登记顶层全局变量（函数级增量缓存的 ctx 拆分用）：
+// raw 是写进 ctx.c 的定义原文（含初始化）；externForm 是写进 ctx.h 的声明
+// 形态（与 TU 拆分 tuExportVars 同构：保留 const 限定符，extern + 类型 + 名字）。
+// static（内部链接）无法跨 TU 引用——登记标记，命中即禁用拆分。
+func (cg *CodeGenerator) recordGlobalForSplit(varDecl *ast.VariableDeclaration, raw, decl string) {
+	if varDecl.IsStatic {
+		cg.hasInternalGlobals = true
+		return
+	}
+	cg.globalDefsRaw = append(cg.globalDefsRaw, raw)
+	var qual strings.Builder
+	if varDecl.IsConst {
+		qual.WriteString("const ")
+	}
+	cg.globalExternDecls = append(cg.globalExternDecls, "extern "+qual.String()+decl+";")
+}
+
+// ObjectSplitEligible 报告当前程序的生成 C 是否可以做函数级拆分
+// （funcsplit.go：ctx + 逐函数片段各自成 TU）。
+// 命中任一限制即整体回退单 TU 路径（自愈，不影响正确性）：
+//   - 类/lambda/深提升回调/泛型实例化/动态对象：static 定义横跨片段 TU，
+//     跨 TU 引用会链接失败；
+//   - 测试模式（runner 追加段）、static 全局：同上；
+//   - class 全局：NULL 声明 + main 开头赋值的特殊形态。
+func (cg *CodeGenerator) ObjectSplitEligible() bool {
+	if cg.objectSplitChecked {
+		return cg.objectSplitEligible
+	}
+	cg.objectSplitChecked = true
+	ok := !cg.TestMode &&
+		cg.lambdaBlock == "" &&
+		cg.classImplCode.Len() == 0 &&
+		cg.deepPromoteCBBlock == "" &&
+		cg.genericFuncCode.Len() == 0 &&
+		cg.objectDeclCode.Len() == 0 &&
+		!cg.hasInternalGlobals &&
+		!cg.hasClassGlobals &&
+		cg.funcFragSeq > 0
+	cg.objectSplitEligible = ok
+	return ok
 }
 
 // generateNestedFunctionStatement 生成函数定义语句：位于函数体**内部**的嵌套函数

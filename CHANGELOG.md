@@ -10,6 +10,28 @@
 ## [Unreleased]
 
 ### Added
+- **函数级增量编译缓存（Rust 式源码级缓存）+ 运行时组件版本标识**
+  （docs/incremental-cache.md）：
+  - 生成 C 按稳定标记切分为「上下文 TU + 逐函数片段 TU」，各自独立编译
+    成 .o 并按内容哈希缓存，最后统一链接——**改一行只重编对应函数**；
+    类型/全局/签名变化使 ctx 指纹变化（保守全量失效，正确性优先）；
+  - 编译器构建戳混入片段/ctx 键——编译器升级后函数对象全部失效；
+  - 任一环节失败（跨 TU static 引用、罕见 C 形态）整体回退单 TU 路径
+    （自愈，正确性永远有兜底）；原子写入防并行构建交错；
+  - **运行时组件缓存带版本标识**：kaulac 版本号 + 二进制构建戳混入
+    std/runtime .o 语义指纹与 PCH 判活指纹，并落
+    `RUNTIME-STAMP.json`（版本/构建戳/C 编译器/优化级别/目标）——
+    编译器升级后 std/runtime .o 与 PCH 全量失效重建，杜绝
+    "编译器升级了、链接的还是旧运行时"；
+  - 顺带修复 **KBUG_DEFAULT_CTOR_MISSING**：类无显式构造函数时
+    `Point()` 调用缺定义缺原型（clang: call to undeclared function
+    'Point_new'）——合成零参默认构造；
+  - 回归：`funcsplit_test.go` / `runtime_stamp_test.go`（5 字段逐一变异）/
+    `default_ctor_regression_test.go` + 语料
+    `test/incremental_func_cache.kl`；实测无改动重编 0 编译、单函数改动
+    复用 3 编译 1、编译器升级 std/runtime .o 全量重建。
+
+### Added
 - **KMM V5 region 自动配对回收（auto region pairing）**（docs/kmm5.md §3.6）：
   `kmm5_region_new`/`kmm5_region_free` 由编译器自动配对——region 句柄变量
   离开声明作用域（作用域出口/return/break/continue）时自动发射

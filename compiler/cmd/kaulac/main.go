@@ -2289,6 +2289,32 @@ func main() {
 	if os.Getenv("KAULAC_DUMP") != "" {
 		os.WriteFile(filepath.Join(os.TempDir(), "klc_final.c"), []byte(output), 0644)
 	}
+
+	// 函数级增量缓存（Rust 式源码级缓存）：按 __KAULA_FUNC_BEGIN/END 标记
+	// 把生成的 C 拆成「上下文 + 逐函数片段」，交由编译阶段独立编译 .o 并按
+	// 内容哈希缓存——改一行只重编对应函数。拆分资格由代码生成器判定
+	//（类/lambda/泛型实例化/static 全局等跨 TU 限制整体回退单 TU 路径）。
+	var funcSplit *cache.FuncSplit
+	if !multiTUEnabled {
+		if s, ok := cache.SplitFuncFragments(output); ok && s != nil {
+			funcSplit = s
+			funcSplit.Eligible = cg.ObjectSplitEligible() && !cfg.SourceMap
+			// 片段 TU 需要 ctx 头（全局定义 → extern）；main 片段必须存在
+			//（无用户 main 的模板壳路径不拆）。
+			hasMain := false
+			for _, f := range funcSplit.Frags {
+				if f.Name == "main" {
+					hasMain = true
+					break
+				}
+			}
+			if header, ok := cache.ExternHeader(funcSplit.Ctx, cg.GlobalDefsBlock(), cg.GlobalExternBlock()); ok && hasMain {
+				funcSplit.CtxHeader = header
+			} else {
+				funcSplit.Eligible = false
+			}
+		}
+	}
 	// 本地文件依赖的 std 模块实现也需要参与链接（如库内部使用 std.math/memory）
 	if len(localUsedModules) > 0 {
 		seen := make(map[string]bool, len(usedModules)+len(localUsedModules))
@@ -2404,7 +2430,7 @@ func main() {
 			Error: fmt.Errorf(i18n.T(i18n.MsgFrontendErrorsSkipped), errorCount),
 		}
 	} else {
-		compileResult = concurrentCompile(cacheFile, output, inputDir, inputName, cwd, usedModules, cacheHit, stdlibConfig, optLevel, poolCapacity, cfg, tuDir)
+		compileResult = concurrentCompile(cacheFile, output, inputDir, inputName, cwd, usedModules, cacheHit, stdlibConfig, optLevel, poolCapacity, cfg, tuDir, funcSplit)
 	}
 	stage3Time := time.Since(stage3Start)
 	if verbose {
@@ -3047,6 +3073,70 @@ func srcContentDigest(srcPath string) string {
 // 二进制却还是两套口径。指纹不匹配即视为过期。
 func objectStampPath(objPath string) string { return objPath + ".stamp" }
 
+// runtimeStampInputs 运行时组件缓存版本标识的字段。
+// 任一字段与磁盘上的 RUNTIME-STAMP.json 不一致 → 全部 runtime .o 强制重建。
+type runtimeStampInputs struct {
+	KaulacVersion string `json:"kaulac_version"`
+	BuildStamp    string `json:"build_stamp"`
+	CCompiler     string `json:"c_compiler"`
+	OptLevel      string `json:"opt_level"`
+	Target        string `json:"target"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+func currentRuntimeStampInputs(cc, optLevel string, cfg *config.Config) runtimeStampInputs {
+	target := ""
+	if cfg != nil {
+		target = effectiveTargetTriple(cfg)
+	}
+	return runtimeStampInputs{
+		KaulacVersion: version.GetVersion(),
+		BuildStamp:    compilerBuildStamp(),
+		CCompiler:     cc,
+		OptLevel:      optLevel,
+		Target:        target,
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+// runtimeStampMatches 判活：RUNTIME-STAMP.json 存在且身份字段全部一致。
+// 文件缺失/损坏/身份不一致（典型：编译器升级）一律返回 false → 全量重建。
+func runtimeStampMatches(stampPath, cc, optLevel string, cfg *config.Config) bool {
+	data, err := os.ReadFile(stampPath)
+	if err != nil {
+		return false
+	}
+	var disk runtimeStampInputs
+	if json.Unmarshal(data, &disk) != nil {
+		return false
+	}
+	cur := currentRuntimeStampInputs(cc, optLevel, cfg)
+	return disk.KaulacVersion == cur.KaulacVersion &&
+		disk.BuildStamp == cur.BuildStamp &&
+		disk.CCompiler == cur.CCompiler &&
+		disk.OptLevel == cur.OptLevel &&
+		disk.Target == cur.Target
+}
+
+// writeRuntimeStamp 原子写入运行时组件缓存的版本标识。
+func writeRuntimeStamp(stampPath, cc, optLevel string, cfg *config.Config) {
+	cur := currentRuntimeStampInputs(cc, optLevel, cfg)
+	data, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = writeAtomicFile(stampPath, append(data, '\n'))
+}
+
+// writeAtomicFile 原子写小文件（tmp + rename）。
+func writeAtomicFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func objectStampMatches(objPath, stamp string) bool {
 	b, err := os.ReadFile(objectStampPath(objPath))
 	if err != nil {
@@ -3077,6 +3167,14 @@ func bootArchArgs(cfg *config.Config) []string {
 	return out
 }
 
+// kaulacRuntimeStamp 运行时组件缓存（std .o / runtime .o / PCH）的
+// 编译器版本标识：kaulac 版本号 + 二进制构建戳。
+// 混入每个组件的语义指纹——编译器升级（版本号或二进制任一变化）后，
+// 全部运行时组件缓存失效重建，杜绝"编译器升级了、链接的还是旧运行时"。
+func kaulacRuntimeStamp() string {
+	return version.GetVersion() + "-" + compilerBuildStamp()
+}
+
 // moduleObjectStamp 计算 std / freestanding 模块 .o 的语义指纹。
 func moduleObjectStamp(cc string, prefix []string, optLevel, srcPath string, defines, cflags []string, freestanding bool, archArgs ...string) string {
 	flags := append([]string{}, prefix...)
@@ -3087,6 +3185,7 @@ func moduleObjectStamp(cc string, prefix []string, optLevel, srcPath string, def
 		flags = append(flags, "-ffreestanding", "-nostdlib", "-nostdlibinc", "-fno-pic")
 	}
 	flags = append(flags, archArgs...)
+	defines = append(append([]string{}, defines...), "kaulac="+kaulacRuntimeStamp())
 	return semanticFingerprint(cc, optLevel, srcPath, defines, cflags, flags)
 }
 
@@ -3098,6 +3197,7 @@ func runtimeObjectStamp(cc string, prefix []string, optLevel, srcPath string, de
 		flags = append(flags, "-ffreestanding", "-nostdlib", "-nostdlibinc", "-fno-pic")
 	}
 	flags = append(flags, archArgs...)
+	defines = append(append([]string{}, defines...), "kaulac="+kaulacRuntimeStamp())
 	return semanticFingerprint(cc, optLevel, srcPath, defines, cflags, flags)
 }
 
@@ -3525,7 +3625,7 @@ func compileUserProgram(cacheFile, outputFile, workDir string, optLevel string, 
 }
 
 // concurrentCompile 并发保存缓存并编译 C 代码
-func concurrentCompile(cacheFile, cCode, inputDir, inputName, workDir string, usedModules []string, cacheHit bool, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, tuDir string) *compileResult_t {
+func concurrentCompile(cacheFile, cCode, inputDir, inputName, workDir string, usedModules []string, cacheHit bool, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, tuDir string, funcSplit *cache.FuncSplit) *compileResult_t {
 	result := &compileResult_t{}
 	startTime := time.Now()
 
@@ -3676,7 +3776,7 @@ func concurrentCompile(cacheFile, cCode, inputDir, inputName, workDir string, us
 		// 完全不同（见 linkFreestandingDirectly），拆 TU 需要先统一那套链路。
 		err = compileMultiTU(cacheFile, outputExe, workDir, tuDir, cCode, usedModules, stdlibConfig, optLevel, poolCapacity, cfg)
 	} else {
-		err = compileCCode(cacheFile, outputExe, workDir, usedModules, cCode, stdlibConfig, optLevel, poolCapacity, cfg)
+		err = compileCCode(cacheFile, outputExe, workDir, usedModules, cCode, stdlibConfig, optLevel, poolCapacity, cfg, funcSplit)
 	}
 	if err != nil {
 		result.Error = err
@@ -4481,7 +4581,7 @@ func resolveModuleDependencies(usedModules []string, validStdPaths []string, val
 // 符号尺寸报错出现）。
 func compileMultiTU(cacheFile, outputFile, workDir, tuDir, entrySrc string, usedModules []string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config) error {
 	var plan clangPlan
-	if err := compileCCodePlan(cacheFile, outputFile, workDir, usedModules, entrySrc, stdlibConfig, optLevel, poolCapacity, cfg, &plan); err != nil {
+	if err := compileCCodePlan(cacheFile, outputFile, workDir, usedModules, entrySrc, stdlibConfig, optLevel, poolCapacity, cfg, &plan, nil); err != nil {
 		return err
 	}
 	// TU 级对象缓存：--no-cache / KAULAC_NO_TU_CACHE=1 关断
@@ -4492,8 +4592,8 @@ func compileMultiTU(cacheFile, outputFile, workDir, tuDir, entrySrc string, used
 	return runMultiTU(plan.Args, plan.Cmd, plan.Prefix, cacheFile, outputFile, workDir, tuDir, tuExec, tuNoCache, nil)
 }
 
-func compileCCode(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config) error {
-	return compileCCodePlan(cFile, outputFile, workDir, usedModules, cCodeInMemory, stdlibConfig, optLevel, poolCapacity, cfg, nil)
+func compileCCode(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, funcSplit *cache.FuncSplit) error {
+	return compileCCodePlan(cFile, outputFile, workDir, usedModules, cCodeInMemory, stdlibConfig, optLevel, poolCapacity, cfg, nil, funcSplit)
 }
 
 // clangPlan 单 TU 路径最终要执行的 clang 参数（供多 TU 复用）。
@@ -4507,7 +4607,7 @@ type clangPlan struct {
 }
 
 // compileCCodePlan 编译主 C 源；sink 非 nil 时只做参数拼装（dry-run）。
-func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, sink *clangPlan) error {
+func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, sink *clangPlan, funcSplit *cache.FuncSplit) error {
 	// 选择 C 编译器：优先使用 -cc 显式指定的编译器（可为 clang2gcc 翻译器、gcc 等），
 	// 否则按名查找 clang（原有行为）。
 	var clangPath string
@@ -4806,6 +4906,7 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		optLevel:     optLevel,
 		semanticArgs: pchSemanticArgs,
 		headerRoots:  pchHeaderRoots,
+		kaulacStamp:  kaulacRuntimeStamp(),
 	}
 	if kaulaSrcPath != "" {
 		stamp := pchStampValue(pchStampIn)
@@ -5348,6 +5449,13 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 			}
 		}
 
+		// 运行时组件缓存版本标识（RUNTIME-STAMP.json）：
+		// 记录 kaulac 版本 + 构建戳 + C 编译器 + 优化级别 + 目标三元组。
+		// 编译器升级（任一变化）→ 标识不匹配 → 全部 runtime .o 强制重建，
+		// 杜绝"编译器升级了、链接的还是旧运行时组件"。
+		rtStampPath := filepath.Join(objectCacheDir, "RUNTIME-STAMP.json")
+		rtStampValid := runtimeStampMatches(rtStampPath, compilerCmd, optLevel, cfg)
+
 		for _, rs := range runtimeSources {
 			// 裸机只需要 KMM 分配器：spend_call.c / allocator.c 依赖 libc
 			//（fwrite/abort），在 -nostdlib 下必然编译失败 —— boot 路径同样不编它们。
@@ -5369,6 +5477,9 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 				}
 			}
 			if !needsRebuild && !objectStampMatches(rsObj, runtimeObjectStamp(compilerCmd, compilerPrefix, optLevel, rsSrc, moduleSemanticDefines, cfgCFlags(cfg), isFreestanding, bootArchArgs(cfg)...)) {
+				needsRebuild = true
+			}
+			if !needsRebuild && !rtStampValid {
 				needsRebuild = true
 			}
 			if needsRebuild {
@@ -5406,6 +5517,9 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 					fmt.Printf("[Compile] %s compiled\n", oName)
 				}
 			}
+
+			// 运行时组件全部就绪后写新版本标识
+			writeRuntimeStamp(rtStampPath, compilerCmd, optLevel, cfg)
 		}
 	}
 
@@ -5731,6 +5845,20 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		}
 	}
 
+	// 函数级增量缓存（Rust 式源码级缓存）：
+	// ctx（类型/全局/前置声明）+ 逐函数片段各自编译成 .o，按内容哈希缓存，
+	// 改一行只重编对应函数，其余片段复用缓存对象，最后统一链接。
+	// 任一环节失败（跨 TU static 引用、罕见 C 形态等）整体回退下面的
+	// 单 TU 路径——自愈，绝不牺牲正确性。
+	if funcSplit != nil && funcSplit.Eligible && sink == nil && !isFreestanding && cfg.Boot == "" {
+		if err := tryFuncObjectSplit(funcSplit, clangArgs,
+			compilerCmd, compilerPrefix, outputFile, workDir, optLevel, poolCapacity, cfg, verboseMode); err == nil {
+			return nil
+		} else if verboseMode {
+			fmt.Printf("[Incremental] 函数级缓存不可用，回退整 TU 编译：%v\n", err)
+		}
+	}
+
 	// 裸机（无 boot）：clang 只负责编译成 .o，链接交给 ld.lld 直连。
 	//
 	// 不能走 clang 默认链接：交叉到 *-none-elf 时 clang 会挑 gcc 当链接驱动
@@ -5765,6 +5893,189 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		fmt.Printf("[Compile] Successfully compiled: %s\n", outputFile)
 	}
 	return nil
+}
+
+// tryFuncObjectSplit 函数级增量编译（Rust 式源码级缓存）：
+//
+//	split.Ctx       → ctx TU（includes/类型/前置声明/全局定义），按内容哈希缓存 ctx-<key>.o
+//	split.Frags[*]  → 逐函数 TU（#include "ctx.h" + 函数定义），按
+//	                  SHA256(片段 C + ctxKey) 缓存 frag-<name>-<key>.o
+//	最后把 ctx.o + 全部片段 .o 交给 clang 链接（参数与单 TU 路径同源，
+//	去掉 "-x c -" 输入前缀、换上对象文件清单）。
+//
+// 一行改动 → 只有该函数片段的哈希变化 → 仅重编该函数；类型/全局/签名
+// 变化 → ctxKey 变化 → 全部函数对象失效（保守，正确性优先）。
+// 编译器升级（compilerBuildStamp 变化）→ ctxKey 变化 → 全量失效，
+// 不会复用旧编译器生成的对象。
+//
+// 任一步失败返回 error，调用方回退单 TU 路径（自愈）。
+func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
+	compilerCmd string, compilerPrefix []string, outputFile, workDir, optLevel string,
+	poolCapacity int, cfg *config.Config, verboseMode bool) error {
+
+	// 片段/ctx 编译参数：从单 TU 链接参数里剥掉链接专属项
+	//（输入 "-x c -"、-o、-Wl、库路径/库名、-x none 对象清单）。
+	compileArgs := make([]string, 0, len(clangArgs))
+	inNoneSection := false // "-x none" 之后是链接输入清单（.o/.a/库）
+	for i := 0; i < len(clangArgs); {
+		a := clangArgs[i]
+		if a == "-" {
+			// stdin 输入占位（单 TU 路径 "-x c -"，含 -include-pch 之后落位的形态）：
+			// 片段/ctx 以真实文件为输入，占位一律丢弃
+			i++
+			continue
+		}
+		if a == "-x" && i+2 < len(clangArgs) && clangArgs[i+1] == "c" && clangArgs[i+2] == "-" {
+			i += 3 // 跳过输入 "-x c -"
+			continue
+		}
+		if a == "-o" {
+			i += 2 // 丢掉 "-o <file>"，片段/链接各自给
+			continue
+		}
+		if strings.HasPrefix(a, "-Wl,") {
+			i++
+			continue
+		}
+		if a == "-x" && i+1 < len(clangArgs) && clangArgs[i+1] == "none" {
+			i += 2
+			inNoneSection = true // 链接输入区开始：丢弃 .o/.a/库，保留其后的 -D/-f 旗标
+			continue
+		}
+		if a == "-x" && i+1 < len(clangArgs) {
+			i += 2 // 其余 -x <lang> 保留配对
+			continue
+		}
+		if strings.HasPrefix(a, "-l") || strings.HasPrefix(a, "-L") {
+			i++
+			continue
+		}
+		if inNoneSection {
+			// 链接输入清单：跳过对象/归档文件，其余（-D/-f 等编译旗标）保留
+			if strings.HasSuffix(a, ".a") || strings.HasSuffix(a, ".o") ||
+				strings.HasSuffix(a, ".lib") || strings.HasSuffix(a, ".so") ||
+				filepath.IsAbs(a) {
+				i++
+				continue
+			}
+		}
+		compileArgs = append(compileArgs, a)
+		i++
+	}
+	incDir := filepath.Join(workDir, "cache", "incremental", cacheTargetKey(cfg, optLevel, poolCapacity))
+	if err := os.MkdirAll(incDir, 0o755); err != nil {
+		return err
+	}
+
+	// ctxKey：ctx.h + ctx.c 内容 + 编译器身份 + 编译参数。
+	// 编译器升级（buildStamp 变化）→ ctxKey 变化 → 全部函数对象失效。
+	// 注意必须剥离版本 banner（含 "Generated at" 时间戳）：banner 每次
+	// 编译都不同，不剥离会让 ctxKey 每次都变，函数级缓存永远全量失效。
+	ctxKeyPayload := stripGenBanner(split.CtxHeader) + "\x00" + stripGenBanner(split.Ctx) + "\x00" +
+		compilerBuildStamp() + "\x00" + optLevel + "\x00" +
+		compilerCmd + "\x00" + strings.Join(compileArgs, "\x00")
+	ctxKey := cache.HashContent([]byte(ctxKeyPayload))
+
+	ctxHeaderPath := filepath.Join(incDir, "ctx-"+ctxKey[:16]+".h")
+	ctxSrcPath := filepath.Join(incDir, "ctx-"+ctxKey[:16]+".c")
+	ctxObj := filepath.Join(incDir, "ctx-"+ctxKey[:16]+".o")
+
+	if _, err := os.Stat(ctxObj); err != nil {
+		if err := os.WriteFile(ctxHeaderPath, []byte(split.CtxHeader), 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(ctxSrcPath, []byte(split.Ctx), 0o644); err != nil {
+			return err
+		}
+		ctxCmd := compilerCommand(compilerCmd, append(compilerPrefix,
+			append(append([]string{}, compileArgs...), "-c", ctxSrcPath, "-o", ctxObj)...)...)
+		ctxCmd.Dir = workDir
+		if out, err := compileToObjectAtomic(ctxCmd, ctxObj); err != nil {
+			if os.Getenv("KAULA_DEBUG_INCR") != "" {
+				fmt.Fprintf(os.Stderr, "[INCR-DEBUG] compileArgs: %v\n", compileArgs)
+			}
+			return fmt.Errorf("ctx 对象编译失败: %w\n%s", err, out)
+		}
+		if verboseMode {
+			fmt.Printf("[Incremental] ctx 编译: %s\n", filepath.Base(ctxObj))
+		}
+	} else if verboseMode {
+		fmt.Printf("[Incremental] ctx 复用: %s\n", filepath.Base(ctxObj))
+	}
+
+	fragObjs := make([]string, 0, len(split.Frags))
+	reused, compiled := 0, 0
+	for _, frag := range split.Frags {
+		fKey := cache.HashContent([]byte(frag.Code + "\x00" + ctxKey))
+		objPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.o", frag.Name, fKey[:16]))
+		fragPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.c", frag.Name, fKey[:16]))
+		if _, err := os.Stat(objPath); err != nil {
+			fragSrc := "#include \"" + ctxHeaderPath + "\"\n\n" + frag.Code
+			if err := os.WriteFile(fragPath, []byte(fragSrc), 0o644); err != nil {
+				return err
+			}
+			fragCmd := compilerCommand(compilerCmd, append(compilerPrefix,
+				append(append([]string{}, compileArgs...), "-c", fragPath, "-o", objPath)...)...)
+			fragCmd.Dir = workDir
+			if out, err := compileToObjectAtomic(fragCmd, objPath); err != nil {
+				return fmt.Errorf("函数 %s 对象编译失败: %w\n%s", frag.Name, err, out)
+			}
+			compiled++
+			if verboseMode {
+				fmt.Printf("[Incremental] 函数编译: %s\n", frag.Name)
+			}
+		} else {
+			reused++
+			if verboseMode {
+				fmt.Printf("[Incremental] 函数复用: %s\n", frag.Name)
+			}
+		}
+		fragObjs = append(fragObjs, objPath)
+	}
+
+	// 链接：对象清单替换单 TU 的 "-x c -" 输入，其余参数与单 TU 完全同源
+	//（"-o <out>"、优化/目标/语义宏、-x none 库清单）。
+	if verboseMode {
+		fmt.Printf("[Incremental] 链接 %d 个对象（复用 %d，编译 %d）\n",
+			len(fragObjs)+1, reused, compiled)
+	}
+	linkArgs := append([]string{}, compilerPrefix...)
+	linkArgs = append(linkArgs, ctxObj)
+	linkArgs = append(linkArgs, fragObjs...)
+	// 尾部参数过滤：stdin 占位 "-" 与 "-include-pch <pch>" 是编译期概念，
+	// 链接阶段没有 C 输入，保留会让 clang 报
+	// "-E or -x required when input is from standard input"
+	for i := 3; i < len(clangArgs); i++ {
+		a := clangArgs[i]
+		if a == "-" {
+			continue
+		}
+		if a == "-include-pch" {
+			i++ // 连同 pch 路径一起丢弃
+			continue
+		}
+		linkArgs = append(linkArgs, a)
+	}
+	linkCmd := compilerCommand(compilerCmd, linkArgs...)
+	linkCmd.Dir = workDir
+	if out, err := linkCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("函数级链接失败: %w\n%s", err, out)
+	}
+	return nil
+}
+
+// stripGenBanner 剥离生成 C 头部的版本 banner 注释块
+//（"/* Generated by kaulac ... */"）。banner 携带每次编译的时间戳，
+// 参与缓存键哈希会让函数级缓存永久失效。
+func stripGenBanner(code string) string {
+	if !strings.HasPrefix(code, "/*\n * Generated by kaulac") {
+		return code
+	}
+	idx := strings.Index(code, " */\n")
+	if idx < 0 {
+		return code
+	}
+	return code[idx+len(" */\n"):]
 }
 
 // linkFreestandingDirectly 裸机（无 boot）链接：clang -c → ld.lld。
