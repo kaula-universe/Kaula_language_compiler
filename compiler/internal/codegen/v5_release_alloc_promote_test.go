@@ -133,7 +133,30 @@ func TestV5Alloc_NullGuard(t *testing.T) {
 	}
 }
 
-// 非 kmm5 分配（kmm_v4_* / std_malloc）不生成判空兜底（不改变既有行为）。
+// v4 的 scope/bump 分配家族同样要判空：池耗尽时 kmm_v4_alloc_auto 返回
+// NULL，生成码若直接解引用就是段错误，且没有任何 Kaula 级报错信息。
+func TestV4ScopeAlloc_NullGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"kmm_v4_alloc", "    i32* p = as<i32*>(std.memory.kmm_v4_alloc(64))\n"},
+		{"kmm_v4_malloc", "    i32* p = as<i32*>(std.memory.kmm_v4_malloc(64))\n"},
+		{"kmm_v4_calloc", "    i32* p = as<i32*>(std.memory.kmm_v4_calloc(4, 16))\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "fn main() {\n" + tc.line + "}\n"
+			cCode, _ := generateV5(t, src, false)
+			if !strings.Contains(cCode, "kaula_oom_die((size_t)(") {
+				t.Errorf("%s 的声明应生成 kaula_oom_die 判空兜底；生成代码：\n%s", tc.name, cCode)
+			}
+		})
+	}
+}
+
+// kmm_v4_global_alloc 不生成判空兜底：hosted 下它路由到 kmm5_alloc，
+// 分配失败已由 runtime 的 OOM 路径 abort（不会返回 NULL 落到生成码）。
 func TestV5Alloc_NoGuardForV4(t *testing.T) {
 	src := "fn main() {\n" +
 		"    i32* p = as<i32*>(std.memory.kmm_v4_global_alloc(16))\n" +

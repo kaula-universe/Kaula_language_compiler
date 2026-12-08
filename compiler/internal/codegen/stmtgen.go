@@ -4014,13 +4014,21 @@ func (sg *StatementGenerator) v5ReleaseNullTrail(expr ast.Expression) string {
 	return id.Name + " = NULL; /* kmm5_release: post-release NULL (C1) */\n"
 }
 
-// v5AllocNullGuard 为 kmm5 系分配的声明生成判空兜底（C2 修复）。
+// v5AllocNullGuard 为分配类 API 的声明生成判空兜底（C2 修复 + v4 家族补齐）。
 //
 //	r = std.memory.kmm5_alloc(n)      → if ((r) == NULL) { kaula_oom_die(...); }
 //	r = std.memory.kmm5_alloc_in(n,r) → 同上（region bump 分配失败返回 NULL
 //	                                     且**不**触发 runtime 内部 OOM 路径，
 //	                                     判空兜底是 handler 可达的唯一通道）
 //	r = std.memory.kmm5_region_new()  → 同上
+//	r = std.memory.kmm_v4_alloc(n)    → 同上（**scope/bump 家族：池耗尽时
+//	                                     kmm_v4_alloc_auto 返回 NULL**，生成码
+//	                                     此前直接解引用 → 段错误且没有任何
+//	                                     Kaula 级报错信息）
+//
+// kmm_v4_global_alloc 刻意**不**加兜底：hosted 下它已路由到 kmm5_alloc
+// （分配失败走 runtime 内部 OOM 路径 → 直接 abort 并打印尺寸），不会返回
+// NULL 落到生成码里。
 //
 // hosted 构建下 kaula_oom_die → kmm5_oom_die（打印尺寸并 abort）；
 // freestanding/静态池 → 不链接 kmm5.o 的安全桩。见 std/memory/memory.h。
@@ -4047,7 +4055,13 @@ func (sg *StatementGenerator) v5AllocNullGuard(stmt *ast.VariableDeclaration) st
 	fnName := calledFuncName(call.Function)
 	isV5Alloc := fnName == "kmm5_alloc" || fnName == "kmm5_alloc_zero" ||
 		fnName == "kmm5_alloc_in" || fnName == "kmm5_region_new"
-	if !isV5Alloc {
+	// v4 的 scope/bump 分配家族：池耗尽时返回 NULL（kmm_v4_alloc_auto），
+	// 生成码不解引用检查 → 直接段错误。kmm_v4_global_alloc 不在其中：
+	// hosted 下它路由到 kmm5_alloc，失败时已由 runtime 的 OOM 路径 abort。
+	isV4ScopeAlloc := fnName == "kmm_v4_alloc" || fnName == "kmm_v4_malloc" ||
+		fnName == "kmm_v4_calloc" || fnName == "kmm_v4_bump" ||
+		fnName == "kmm_v4_alloc_aligned"
+	if !isV5Alloc && !isV4ScopeAlloc {
 		return ""
 	}
 	// 尽量携带真实请求尺寸进诊断输出；非字面/可生成表达式时退化为 0
@@ -4057,7 +4071,13 @@ func (sg *StatementGenerator) v5AllocNullGuard(stmt *ast.VariableDeclaration) st
 			sizeExpr = s
 		}
 	}
-	return fmt.Sprintf("if ((%s) == NULL) { kaula_oom_die((size_t)(%s)); } /* kmm5 alloc null-guard (C2) */\n",
+	// calloc(count, size)：请求字节数 = count*size（诊断里报真实字节）
+	if fnName == "kmm_v4_calloc" && len(call.Args) >= 2 && call.Args[1] != nil {
+		if s2 := strings.TrimSpace(sg.codegen.expressionGenerator.GenerateExpression(call.Args[1])); s2 != "" {
+			sizeExpr = fmt.Sprintf("(%s) * (%s)", sizeExpr, s2)
+		}
+	}
+	return fmt.Sprintf("if ((%s) == NULL) { kaula_oom_die((size_t)(%s)); } /* KMM alloc null-guard (C2 + v4 scope family) */\n",
 		stmt.Name, sizeExpr)
 }
 

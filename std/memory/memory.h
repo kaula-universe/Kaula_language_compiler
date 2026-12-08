@@ -194,9 +194,17 @@ static inline void kaula_oom_die(size_t size) {
 }
 #else
 static inline void kaula_oom_die(size_t size) {
-    /* freestanding / 静态池：无 kmm5 兜底入口；分配失败本不该到这里。 */
+    /* freestanding / 静态池：无 kmm5 兜底入口。
+     * 原来这里是 `for(;;){}` —— 分配失败时**静默死循环**：既不报错也不返回，
+     * 程序表现成"卡死"，排障时完全看不出是 OOM。改为走 runtime 的致命错误
+     * 通道（裸机：弱钩子 kaula_fatal + trap；托管：打印 + abort），
+     * 让 OOM 变成**可诊断的失败**。 */
     (void)size;
-    for (;;) { /* 不返回 */ }
+    {
+        extern void kaula_fatal(const char* msg) __attribute__((weak));
+        if (kaula_fatal) kaula_fatal("Kaula: out of memory");
+    }
+    __builtin_trap();
 }
 #endif
 
