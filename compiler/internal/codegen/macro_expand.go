@@ -471,7 +471,7 @@ func (sg *StatementGenerator) ruleMatches(e *ast.PrefixCallExpression, sig *Macr
 		if !ok || value == nil {
 			continue // 未传实参：默认值兜底，分派不判否
 		}
-		if err := checkMacroArgument(e.Name, name, value, constraint); err != "" {
+		if err := sg.checkMacroArgument(e.Name, name, value, constraint); err != "" {
 			return false
 		}
 		// 值约束 tree(mode = "int")：用 comptime 求值实参并比较字符串结果。

@@ -499,7 +499,7 @@ func (sg *StatementGenerator) validateMacroArguments(exp *macroExpansion, bodyCo
 		if value == nil {
 			continue
 		}
-		if err := checkMacroArgument(exp.Name, name, value, constraint); err != "" {
+		if err := sg.checkMacroArgument(exp.Name, name, value, constraint); err != "" {
 			errs = append(errs, err)
 		}
 	}
@@ -508,7 +508,7 @@ func (sg *StatementGenerator) validateMacroArguments(exp *macroExpansion, bodyCo
 		// 约束是 statement 时，组内每条都必须是语句（语句永远是语句，通过）；
 		// 约束是 expression 时，组内每条都必须是表达式语句。
 		for _, s := range exp.BodyStmts {
-			if err := checkMacroStatement(exp.Name, s, exp.Sig.Body); err != "" {
+			if err := sg.checkMacroStatement(exp.Name, s, exp.Sig.Body); err != "" {
 				errs = append(errs, err)
 				break
 			}
@@ -518,18 +518,18 @@ func (sg *StatementGenerator) validateMacroArguments(exp *macroExpansion, bodyCo
 }
 
 // checkMacroStatement 按表达式约束校验一条语句（调用体成员）
-func checkMacroStatement(macro string, s ast.Statement, constraint *core.TreeConstraint) string {
+func (sg *StatementGenerator) checkMacroStatement(macro string, s ast.Statement, constraint *core.TreeConstraint) string {
 	switch constraint.NodeType {
 	case core.NodeTypeExpression:
 		if es, ok := s.(*ast.ExpressionStatement); ok && es.Expression != nil {
-			return checkMacroArgument(macro, "body", es.Expression, constraint)
+			return sg.checkMacroArgument(macro, "body", es.Expression, constraint)
 		}
 		return fmt.Sprintf("前缀 '%s' 的调用体结构不匹配：期望 %s，实际是语句 %s",
 			macro, constraint.String(), astutilStatementKind(s))
 	case core.NodeTypeBlock:
 		if b, ok := s.(*ast.BlockStatement); ok {
 			for _, inner := range b.Statements {
-				if err := checkMacroStatement(macro, inner, constraint); err != "" {
+				if err := sg.checkMacroStatement(macro, inner, constraint); err != "" {
 					return err
 				}
 			}
@@ -550,7 +550,9 @@ func astutilStatementKind(s ast.Statement) string {
 }
 
 // checkMacroArgument 校验单个实参：节点类别 → 类型名 → 嵌套形状，逐层给出可读错误。
-func checkMacroArgument(macro, param string, value ast.Expression, constraint *core.TreeConstraint) string {
+// 方法化以访问符号表：类型名约束（tree(i64)/tree(Point)）现在可解析
+// 标识符/转型/字面量调用的静态类型。
+func (sg *StatementGenerator) checkMacroArgument(macro, param string, value ast.Expression, constraint *core.TreeConstraint) string {
 	nodeType, pattern := astNodeType(value)
 	if constraint.NodeType != core.NodeTypeGeneric && nodeType != constraint.NodeType &&
 		!(constraint.NodeType == core.NodeTypeExpression && nodeType == core.NodeTypeCondition) {
@@ -571,7 +573,7 @@ func checkMacroArgument(macro, param string, value ast.Expression, constraint *c
 				return fmt.Sprintf("前缀 '%s' 的参数 '$%s' 结构不匹配：期望 %s，实际是 %s",
 					macro, param, constraint.Pattern, describeMacroArg(value))
 			}
-		} else if !macroValueHasType(value, constraint.Pattern) {
+		} else if !macroValueHasType(value, constraint.Pattern, sg.macroArgStaticType(value)) {
 			return fmt.Sprintf("前缀 '%s' 的参数 '$%s' 类型不匹配：期望 %s，实际是 %s",
 				macro, param, constraint.Pattern, describeMacroArg(value))
 		}
@@ -580,27 +582,145 @@ func checkMacroArgument(macro, param string, value ast.Expression, constraint *c
 }
 
 // macroValueHasType 判断实参值是否可以满足类型名约束。
+// staticType 是调用方从符号表解析出的实参静态类型（空 = 未知）。
 // 类型推导不确定时返回 true（宁可不报，也不误报）。
-func macroValueHasType(value ast.Expression, typeName string) bool {
+//
+// KBUG_TREE_TYPE_DISPATCH 修复：此前标识符一律放行（"展开期不做类型推断"），
+// 导致 tree(i64)/tree(Point)/tree(Color) 这类**类型名约束**对变量实参
+// 不做区分——多重载全命中第一条规则。实际上 codegen 在 sema 之后，
+// 标识符的静态类型已登记在符号表里，可直接解析。
+func macroValueHasType(value ast.Expression, typeName string, staticType string) bool {
 	if typeName == "" {
 		return true
 	}
 	switch v := value.(type) {
 	case *ast.IntegerLiteral:
-		return isIntegerTypeName(typeName)
+		// KBUG_TREE_BOOL_INTEGER：isIntegerTypeName 把 "bool" 算作整数族
+		//（bool 是 1 字节整数的历史口径），导致 tree(bool) 约束对任何
+		// 整数字面量放行——`@k(v = 77)` 会命中 bool 分支而非 i64 分支。
+		// 类型名约束下 bool 只匹配 BooleanLiteral（下方 case 已精确处理）。
+		return isIntegerTypeName(typeName) && typeName != "bool"
 	case *ast.FloatLiteral:
 		return isFloatTypeName(typeName)
 	case *ast.StringLiteral:
 		return typeName == "string"
 	case *ast.BooleanLiteral:
 		return typeName == "bool"
-	case *ast.Identifier:
-		// 标识符的静态类型由上下文决定；展开期不做类型推断，放行
-		_ = v
+	case *ast.TypeCastExpression:
+		// as<T>(expr)：转型目标类型是可靠的静态类型
+		if tt := strings.TrimSpace(v.TargetType); tt != "" {
+			return macroTypeNameMatches(tt, typeName)
+		}
 		return true
+	case *ast.StructLiteral:
+		// Point { x = 1, ... }：字面量自带类型名
+		if v.TypeName != "" {
+			return macroTypeNameMatches(v.TypeName, typeName)
+		}
+		if staticType != "" {
+			return macroTypeNameMatches(staticType, typeName)
+		}
+		return true
+	case *ast.Identifier:
+		// 标识符：查符号表静态类型（KBUG_TREE_TYPE_DISPATCH）。
+		// 未知（编译期临时 __kaula_*、外层不可见、__auto_type）→ 放行，
+		// 保持"宁可不报，也不误报"的既有口径。
+		if staticType == "" || isMacroTempType(staticType) {
+			return true
+		}
+		return macroTypeNameMatches(staticType, typeName)
 	default:
+		if staticType != "" && !isMacroTempType(staticType) {
+			return macroTypeNameMatches(staticType, typeName)
+		}
 		return true
 	}
+}
+
+// isMacroTempType 编译期生成的临时类型/名字不参与类型名约束判定
+//（宏模板 alpha 重命名、let/变参绑定都是 __auto_type 形态，真实类型
+// 由提示表在代码生成时给出，展开期分派不应据此判否）。
+func isMacroTempType(t string) bool {
+	return t == "" || t == "__auto_type" || strings.HasPrefix(t, "__kaula_")
+}
+
+// macroArgStaticType 解析实参表达式的静态类型（Kaula 类型名，空 = 未知）。
+func (sg *StatementGenerator) macroArgStaticType(value ast.Expression) string {
+	switch v := value.(type) {
+	case *ast.Identifier:
+		// 宏模板 alpha 重命名的编译期临时不参与类型判定
+		if strings.HasPrefix(v.Name, "__kaula_") {
+			return ""
+		}
+		return sg.codegen.GetSymbolType(v.Name)
+	case *ast.TypeCastExpression:
+		return strings.TrimSpace(v.TargetType)
+	case *ast.StructLiteral:
+		return v.TypeName
+	case *ast.CallExpression:
+		if id, ok := v.Function.(*ast.Identifier); ok {
+			// 类构造调用 ClassName(...) → 类类型
+			if sg.codegen.typeGenerator != nil && sg.codegen.typeGenerator.classTypes[id.Name] {
+				return id.Name
+			}
+			// 普通函数调用 → 声明的返回类型
+			if fn := sg.findFunctionDeclaration(id.Name); fn != nil {
+				return fn.ReturnType
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+// macroTypeNameMatches 类型名匹配（别名归一 + 指针/可空剥离）。
+// 任一侧不可归一（数组等复杂形态）→ 放行。
+func macroTypeNameMatches(actual, expected string) bool {
+	a := canonicalMacroTypeName(actual)
+	e := canonicalMacroTypeName(expected)
+	if a == "" || e == "" {
+		return true
+	}
+	return a == e
+}
+
+func canonicalMacroTypeName(t string) string {
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return ""
+	}
+	// 指针与可空标记：tree(Point) 匹配 Point*/Point?
+	for strings.HasSuffix(t, "*") || strings.HasSuffix(t, "?") {
+		t = strings.TrimSuffix(t, "*")
+		t = strings.TrimSuffix(t, "?")
+		t = strings.TrimSpace(t)
+	}
+	if strings.ContainsAny(t, "[]<>()") {
+		return "" // 数组/泛型/函数指针等复杂形态：不判
+	}
+	t = strings.ToLower(t)
+	switch t {
+	case "int", "int64":
+		return "i64"
+	case "int32":
+		return "i32"
+	case "int16":
+		return "i16"
+	case "int8":
+		return "i8"
+	case "uint", "uint64":
+		return "u64"
+	case "uint32":
+		return "u32"
+	case "float", "double", "float64":
+		return "f64"
+	case "float32":
+		return "f32"
+	case "str":
+		return "string"
+	}
+	return t
 }
 
 func isFloatTypeName(t string) bool {

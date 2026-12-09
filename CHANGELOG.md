@@ -218,6 +218,27 @@
   `test/macro_vararg_string.kl`（default/sor 双口径全过）。
 
 ### Fixed
+- **KBUG_TREE_TYPE_DISPATCH（宏 tree 类型名约束失效）+ KBUG_TREE_BOOL_INTEGER
+  （QQ 分享会话报告，均已精确复现）**：
+  `tree(i64)`/`tree(Point)`/`tree(Color)` 这类**类型名约束**此前对变量
+  标识符实参一律放行（macroValueHasType："展开期不做类型推断"）——
+  多重载全命中第一条规则：`@draw(v=c)`/`@draw(v=n)` 全部错走
+  `tree(Point)` 分支；`tree(bool)` 还因 isIntegerTypeName("bool")==true
+  对任何整数字面量放行（`@k(v=77)` 命中 bool 分支）。
+  修复：codegen 在 sema 之后，标识符的静态类型已登记在符号表——
+  展开期从符号表解析实参静态类型并精确匹配（别名归一 int64≡i64/
+  float64≡f64、指针/可空剥离、as<T> 转型取目标类型、struct literal
+  取自带类型名、类构造调用取类类型；编译期临时 __kaula_*/__auto_type
+  与不可归一形态保持放行——宁可不报不误报）。
+  修复后：变量与字面量均按静态类型分派，规则顺序打乱仍正确；
+  tree(Point) 收到 i64 变量展开期明确报"类型不匹配"（此前静默
+  放行走错分支）。
+  回归：`tree_type_dispatch_test.go`（乱序分派/自定义 struct/bool vs
+  int 字面量/负向报错 4 用例）+ 语料
+  `test/macro_tree_type_dispatch.kl`、`test/macro_tree_order_dispatch.kl`
+  （default/sor 双口径全过）。
+
+### Fixed
 - **KBUG_SOR_DOWHILE_BREAK（严重正确性缺陷）**：scope 模式 KMM 区间用
   `kmm_v4_scope_push(); do { ... } while (0); kmm_v4_scope_pop()` 包裹，
   区间内的用户 break/continue 命中 do-while(0) 而非外层循环——跳过
