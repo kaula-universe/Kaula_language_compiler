@@ -33,7 +33,6 @@ import (
 
 	"kaula/internal/ast"
 	"kaula/internal/astutil"
-	"kaula/internal/comptime"
 )
 
 // macroExpansion 一次结构宏展开的产物
@@ -478,7 +477,11 @@ func (sg *StatementGenerator) ruleMatches(e *ast.PrefixCallExpression, sig *Macr
 		// 这是值域反哺宏分派的反向跨——comptime(shape_of(v)) 算出的字符串
 		// 能直接决定选中哪条规则。
 		if constraint.Value != "" {
-			ev := comptime.NewEvaluator()
+			// 注入 const 常量表：让 `const DEBUG = true` 这类编译期开关
+			// 能直接参与值约束分派，而不是因标识符求值失败静默 fallback
+			// 到第一条规则。未命中的 const（超出 comptime 能力）不注册，
+			// 求值仍会失败并走原 fallback，行为不变。
+			ev := sg.codegen.newConstEvaluator()
 			val, err := ev.Eval(value)
 				if err != nil || val == nil || val.String() != constraint.Value {
 				return false

@@ -323,6 +323,7 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 			sg.codegen.constTable[stmt.Name] = evaluated
 			return ""
 		}
+		sg.codegen.registerConstValue(stmt.Name, stmt.Value)
 		if stmt.Type == "" {
 			// 无显式类型的 const name = expr：无法求值则表达式注册到常量表
 			sg.codegen.constTable[stmt.Name] = sg.codegen.expressionGenerator.GenerateExpression(stmt.Value)
@@ -618,6 +619,7 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		if evaluated := sg.codegen.tryEvalConstExpr(stmt.Value); evaluated != "" {
 			sg.codegen.constTable[stmt.Name] = evaluated
 		}
+		sg.codegen.registerConstValue(stmt.Name, stmt.Value)
 	}
 
 	builder.WriteString(sg.generateVarDeclString(cType, stmt.Name))

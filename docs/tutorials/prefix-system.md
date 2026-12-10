@@ -355,6 +355,23 @@ fn main() {
 可叠加在同一参数上。这是「值域 → 宏分派」的反向跨，与 `shape_of`（形状 → 值域的
 正向跨）成对闭合。
 
+**const 当编译期开关**：实参也可以传 `const` 常量，分派时同样正确命中：
+
+```text
+const DEBUG = true
+
+#[prefix] fn Log(tree(mode = :false), mode) { /* 关闭分支 */ }
+#[prefix] fn Log(tree(mode = :true), mode)  { /* 开启分支 */ }
+
+@Log(mode = DEBUG)   # DEBUG=true，命中 :true 分支（值约束条件编译）
+```
+
+const 求值由 codegen 维护的强类型常量表（`constValues`）支持：按声明顺序
+经 comptime 求值，const 引用链（`const ALIAS = BOOL_ON`）自然成立；布尔、
+整数、字符串字面量均可作为开关。这使值约束分派具备与 `#ifdef` 等价的
+**编译期分支剔除**能力——未命中的规则分支不进入生成的 C。求值超出
+comptime 能力的 const（如函数调用结果）不参与分派，回退原有兜底行为。
+
 同名 `tree Name { ... }` 声明也可以作为签名来源，其根约束作用到 `$body`。
 
 ### 4. 表达式级宏：`@Name(...)` 可以出现在表达式位置

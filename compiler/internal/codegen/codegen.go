@@ -7,6 +7,7 @@ import (
 	"kaula/internal/ast"
 	"kaula/internal/astutil"
 	"kaula/internal/codegen/conc"
+	"kaula/internal/comptime"
 	"kaula/internal/config"
 	"kaula/internal/core"
 	"kaula/internal/sema"
@@ -552,6 +553,12 @@ type CodeGenerator struct {
 	// 编译期常量表：const 变量名 → 求值后的字面量
 	// 用于在 codegen 阶段将 const 引用内联为字面量，实现编译期常量求值
 	constTable map[string]string
+
+	// 编译期常量表（强类型版）：const 变量名 → comptime 求值结果。
+	// 与 constTable 并行维护：constTable 存 C 字面量字符串（供代码内联），
+	// constValues 存 comptime.Value（供值约束分派等需要类型化求值的场景）。
+	// 求值失败（表达式超出 comptime 能力）时不注册，回退走原路径。
+	constValues map[string]*comptime.Value
 
 	// 数组变量名 → 元素个数（spend 强制消费流的代码生成依据）
 	arrayLens map[string]int
@@ -2254,6 +2261,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		genericTypeCache:         make(map[string]string),
 		sourceMap:                NewSourceMap("", ""),
 		constTable:               make(map[string]string),
+		constValues:              make(map[string]*comptime.Value),
 		arrayLens:                make(map[string]int),
 		prefixLetKinds:           make(map[string]string),
 		sorInitSizes:             make(map[string]int),
@@ -2469,6 +2477,8 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 			if evaluated := cg.tryEvalConstExpr(varDecl.Value); evaluated != "" {
 				cg.constTable[varDecl.Name] = evaluated
 			}
+			// 强类型版：供值约束分派用 const 当编译期开关。
+			cg.registerConstValue(varDecl.Name, varDecl.Value)
 		}
 	}
 
@@ -5179,6 +5189,37 @@ func (cg *CodeGenerator) tryEvalConstExpr(expr ast.Expression) string {
 		return cg.tryEvalConstExpr(e.Inner)
 	}
 	return ""
+}
+
+// registerConstValue 把 const 声明求值为强类型 comptime.Value 并登记到
+// constValues（与 constTable 并行的强类型常量表）。
+//
+// 为什么需要它：值约束分派（ruleMatches）用 comptime 求值器判实参，而求值
+// 器原本只认字面量——`const DEBUG = true` 这种编译期开关传进去会因标识符
+// 解析失败静默 fallback 到第一条规则。注册成功后，前缀调用的值约束匹配
+// 经 newConstEvaluator() 能直接命中 const 开关。
+// 求值失败（表达式超出 comptime 能力，如函数调用）时静默跳过：constTable
+// 的字符串路径照旧，不引入新的编译失败面。
+func (cg *CodeGenerator) registerConstValue(name string, expr ast.Expression) {
+	if expr == nil || name == "" {
+		return
+	}
+	ev := cg.newConstEvaluator()
+	val, err := ev.Eval(expr)
+	if err != nil || val == nil {
+		return
+	}
+	cg.constValues[name] = val
+}
+
+// newConstEvaluator 返回一个注入了已登记 const 值的 comptime 求值器。
+// 引用链自然成立：后注册的 const 可以引用先注册的 const（按声明顺序遍历）。
+func (cg *CodeGenerator) newConstEvaluator() *comptime.Evaluator {
+	ev := comptime.NewEvaluator()
+	for name, val := range cg.constValues {
+		ev.SetConstant(name, val)
+	}
+	return ev
 }
 
 // resolveConstArraySizes 把 Kaula 类型字符串中引用 const 的数组尺寸替换为常量值。

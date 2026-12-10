@@ -9,6 +9,24 @@
 
 ## [Unreleased]
 
+### Fixed
+- **值约束分派支持 const 编译期开关（修复静默 fallback 走错分支）**：
+  comptime 求值器（`evalIdent`）此前只认字面量与内置 true/false/null，
+  `const DEBUG = true` 传入前缀调用的值约束（`tree(mode = :true)`）时
+  标识符求值失败 → 所有带约束规则不命中 → **静默 fallback 到第一条规则**，
+  编译期开关失效且无任何报错。修复：
+  - `comptime.Evaluator` 新增 `constants` 表与 `SetConstant`，`evalIdent`
+    按变量 → 常量 → 内置字面量顺序解析；
+  - codegen 维护与 `constTable` 并行的强类型常量表 `constValues`（顶层与
+    局部 const 声明经 comptime 求值登记，按声明顺序支持 const 引用链）；
+  - 值约束分派（`ruleMatches`）注入常量表后再求值；超出 comptime 能力的
+    const 不注册，回退原 fallback，不引入新的编译失败面。
+  - 效果：值约束分派 + const 字面量开关 = 与 `#ifdef` 等价的编译期分支
+    剔除，且更类型安全。
+  - 回归语料：`test/prefix_const_switch_regression.kl`（const 布尔/字符串
+    开关、const 引用链、字面量直传防回归，7 处分派逐一断言）；
+    文档：docs/tutorials/prefix-system.md §值约束。
+
 ### Added
 - **函数级增量编译缓存（Rust 式源码级缓存）+ 运行时组件版本标识**
   （docs/incremental-cache.md）：

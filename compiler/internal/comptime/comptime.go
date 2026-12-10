@@ -58,12 +58,27 @@ func (v *Value) TypeName() string {
 
 type Evaluator struct {
 	variables map[string]*Value
+	// constants 是注入的编译期常量表（const 声明）。
+	// evalIdent 命中顺序：variables（求值期局部）→ constants（外部注入）
+	// → 内置 true/false/null。没有它，`const DEBUG = true` 传入值约束
+	// 分派时会因标识符求值失败而静默 fallback 到第一条规则。
+	constants map[string]*Value
 }
 
 func NewEvaluator() *Evaluator {
 	return &Evaluator{
 		variables: make(map[string]*Value),
+		constants: make(map[string]*Value),
 	}
+}
+
+// SetConstant 注入一个编译期常量（const 声明的求值结果），供
+// evalIdent 在标识符解析时命中。重复注入后者覆盖前者。
+func (e *Evaluator) SetConstant(name string, val *Value) {
+	if e.constants == nil {
+		e.constants = make(map[string]*Value)
+	}
+	e.constants[name] = val
 }
 
 func (e *Evaluator) Eval(expr ast.Expression) (*Value, error) {
@@ -104,6 +119,10 @@ func (e *Evaluator) Eval(expr ast.Expression) (*Value, error) {
 
 func (e *Evaluator) evalIdent(expr *ast.Identifier) (*Value, error) {
 	if val, ok := e.variables[expr.Name]; ok {
+		return val, nil
+	}
+	// const 声明：由调用方注入的常量表（值约束分派、编译期开关）。
+	if val, ok := e.constants[expr.Name]; ok {
 		return val, nil
 	}
 	if expr.Name == "true" {
