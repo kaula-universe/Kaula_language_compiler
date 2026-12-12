@@ -323,6 +323,38 @@ func (t *PkgTarget) AddLocalPath(localPath, name string) (*PackageInfo, error) {
 	return info, nil
 }
 
+// AddRegistry 从内置注册源（gitee/github 双源择优）拉取包到全局包缓存。
+//
+// 与依赖声明（kaula.json 依赖 + pkg fetch）的行为对齐：
+//   - 仅需包名（裸名），自动在 gitee/github 双源间测速并选最快源拉取；
+//   - constraint 为 semver 版本约束（如 "1.2.3"、"^1.0"、"*"），空字符串表示任意版本；
+//   - 命中已解析锁（resolved.json）且版本满足约束时直接复用缓存，不重复联网；
+//   - 选中源克隆失败时按延迟顺序自动降级到下一个候选源。
+//
+// 与 AddGitRepo 的区别：不要求完整 Git URL；与 AddLocalPath 的区别：目标在
+// 全局包缓存（~/.kaula/pkglib）而非本地目录符号链接。拉取后与其它 Add* 一致，
+// 执行 inspect + autoBuildAndAnalyze。
+func (t *PkgTarget) AddRegistry(name, constraint string) (*PackageInfo, error) {
+	if name == "" {
+		return nil, fmt.Errorf("package name is required")
+	}
+	if constraint == "" {
+		constraint = "*"
+	}
+
+	fr, err := pkgmgr.Fetch(pkgmgr.DefaultRegistry, name, constraint)
+	if err != nil {
+		return nil, err
+	}
+
+	info := t.inspectPackage(fr.Dir)
+	if err := t.autoBuildAndAnalyze(fr.Dir, info); err != nil {
+		fmt.Printf("[pkg] warning: auto-build/analyze: %v\n", err)
+	}
+
+	return info, nil
+}
+
 // Build 手动构建指定包
 func (t *PkgTarget) Build(name string, force bool) (*stdlib.BuildResult, error) {
 	dst := filepath.Join(t.Root, name)

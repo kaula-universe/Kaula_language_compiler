@@ -1291,16 +1291,19 @@ func main() {
 	if pkgCmd != "" {
 		switch pkgCmd {
 		case "add":
-			// kaulac pkg add <git-url-or-http-archive> [--name <name>] [--ref <branch>] [-j <n>]
+			// kaulac pkg add <git-url | http-archive | local-path | package-name> [--name <name>] [--ref <branch>] [-j <n>]
 			if len(pkgArgs) == 0 {
-				fmt.Println("Usage: kaulac pkg add <git-url | http(s)-archive-url | local-path> [--name <name>] [--ref <branch>] [-j <n>]")
-				fmt.Println("  Add a package to pkglib from a Git repository, HTTP(S) archive, or local path.")
+				fmt.Println("Usage: kaulac pkg add <git-url | http(s)-archive-url | local-path | package-name> [--name <name>] [--ref <branch>] [-j <n>]")
+				fmt.Println("  Add a package to pkglib from a Git repository, HTTP(S) archive, local path,")
+				fmt.Println("  or by bare package name from the built-in registry (gitee/github fastest-source).")
 				fmt.Println("  Examples:")
 				fmt.Println("    kaulac pkg add https://github.com/user/lib.git")
 				fmt.Println("    kaulac pkg add https://github.com/user/lib.git --name mylib --ref main")
 				fmt.Println("    kaulac pkg add https://example.com/pkg/mylib-1.2.3.tar.gz")
 				fmt.Println("    kaulac pkg add https://example.com/project.zip --name mylib -j 8")
 				fmt.Println("    kaulac pkg add ../local-lib --name mylib")
+				fmt.Println("    kaulac pkg add tensor")
+				fmt.Println("    kaulac pkg add tensor --ref 1.2.3")
 				os.Exit(1)
 			}
 			target, err := pkgcmd.NewPkgTarget("")
@@ -1336,7 +1339,19 @@ func main() {
 				strings.HasPrefix(source, "git://") || strings.HasSuffix(source, ".git"):
 				info, err = target.AddGitRepo(source, name, ref)
 			default:
-				info, err = target.AddLocalPath(source, name)
+				// 裸名或本地路径：先判断 source 是否指向已存在的本地路径。
+				// 路径存在（目录或文件）→ 本地安装，保留原有校验语义（非目录报错）；
+				// 路径不存在 → 视为包名（裸名），走注册源双源择优解析（与 pkg fetch 对齐），
+				// --name 覆盖包名，--ref 作为 semver 版本约束。
+				if _, statErr := os.Stat(source); statErr == nil {
+					info, err = target.AddLocalPath(source, name)
+				} else {
+					pkgName := source
+					if name != "" {
+						pkgName = name
+					}
+					info, err = target.AddRegistry(pkgName, ref)
+				}
 			}
 			if err != nil {
 				fmt.Printf("Error: %v\n", err)
@@ -6263,7 +6278,7 @@ func printUsage(exe string) {
 	fmt.Printf("  kaulac workspace build [--release] [--debug]  构建所有成员\n")
 	fmt.Printf("  kaulac workspace test              运行所有成员的测试\n")
 	fmt.Printf("\nPackage Management (pkglib):\n")
-	fmt.Printf("  kaulac pkg add <url-or-path> [--name <name>] [--ref <branch>]\n")
+	fmt.Printf("  kaulac pkg add <url-or-path-or-name> [--name <name>] [--ref <branch>]\n")
 	fmt.Printf("                                    添加包到 pkglib（Git 仓库或本地路径）\n")
 	fmt.Printf("  kaulac pkg build <name> [--force]  构建指定包（C/C++ 库）\n")
 	fmt.Printf("  kaulac pkg analyze <name>          重新分析包并生成 JSON 配置\n")

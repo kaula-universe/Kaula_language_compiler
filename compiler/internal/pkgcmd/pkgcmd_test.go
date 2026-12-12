@@ -216,3 +216,15 @@ func TestInferNameFromURLArchive(t *testing.T) {
 		}
 	}
 }
+
+// TestAddRegistry_EmptyName 校验 AddRegistry 对空包名的边界处理：
+// 空包名必须立即报错，不得触发任何网络/注册源访问。
+func TestAddRegistry_EmptyName(t *testing.T) {
+	target := &PkgTarget{Root: t.TempDir()}
+	if _, err := target.AddRegistry("", ""); err == nil {
+		t.Fatal("AddRegistry with empty name should fail")
+	}
+	if _, err := target.AddRegistry("   ", ""); err == nil {
+		t.Fatal("AddRegistry with blank name should fail")
+	}
+}
