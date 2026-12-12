@@ -469,7 +469,7 @@ func (tg *TypeGenerator) GenerateClassStatement(stmt *ast.ClassStatement) string
 			returnType = "void"
 		}
 		selfStructType := kaulaStructTag(stmt.Name)
-		code.WriteString(fmt.Sprintf("static inline %s %s_%s(%s* self", returnType, stmt.Name, method.Name, selfStructType))
+		code.WriteString(fmt.Sprintf("%s%s %s_%s(%s* self", tg.methodLinkagePrefix(), returnType, stmt.Name, method.Name, selfStructType))
 		for _, param := range method.Params {
 			paramType := tg.convertType(param.Type, false)
 			code.WriteString(fmt.Sprintf(", %s %s", paramType, param.Name))
@@ -930,6 +930,20 @@ func (tg *TypeGenerator) GenerateGenericStructStatement(stmt *ast.StructStatemen
 	return code.String()
 }
 
+// methodLinkagePrefix 返回类方法声明的 C 链接前缀。
+//
+// 单 TU 模式：static inline（内部链接，允许激进内联、避免符号污染）；
+// 多 TU 模式：外部链接（无 static）。类方法被跨文件调用时（如 ml 库的
+// MLP_predict/Linear_forward 在 main.kl 调用、定义在 nn.kl），static 会导致
+// internal linkage —— 符号不出现在 .o 外部符号表，链接期 undefined reference。
+// 与构造函数保持一致（构造函数本就是外部链接，无 static）。
+func (tg *TypeGenerator) methodLinkagePrefix() string {
+	if tg.codegen.tuMode != "" {
+		return ""
+	}
+	return "static inline "
+}
+
 func (tg *TypeGenerator) GenerateMethodStatement(className string, method *ast.MethodStatement) string {
 	returnType := tg.convertType(method.ReturnType, false)
 	// 无显式返回类型的方法视为 void 返回
@@ -953,10 +967,17 @@ func (tg *TypeGenerator) GenerateMethodStatement(className string, method *ast.M
 	tg.codegen.indent++
 
 	var code strings.Builder
-	code.WriteString(fmt.Sprintf("static inline %s %s_%s(%s* self", returnType, className, method.Name, selfStructType))
+	// 签名同时用于「函数定义」与「接口头原型登记」（registerTUStatic），
+	// 必须一次性完整拼接（含 self 之外的全部形参）。此前定义处拼接了形参、
+	// 登记处却只写到 self 就截断，导致接口头里的方法原型丢失所有形参，
+	// 与定义处签名冲突（ml 库 Linear_set_momentum/MLP_predict/Conv2d_forward 等）。
+	sig := fmt.Sprintf("%s%s %s_%s(%s* self", tg.methodLinkagePrefix(), returnType, className, method.Name, selfStructType)
+	code.WriteString(sig)
 	for _, param := range method.Params {
 		paramType := tg.convertType(param.Type, false)
-		code.WriteString(fmt.Sprintf(", %s %s", paramType, param.Name))
+		paramDecl := fmt.Sprintf(", %s %s", paramType, param.Name)
+		code.WriteString(paramDecl)
+		sig += paramDecl
 	}
 	code.WriteString(") {\n")
 
@@ -974,7 +995,8 @@ func (tg *TypeGenerator) GenerateMethodStatement(className string, method *ast.M
 
 	// TU 拆分：本 TU 输出的文件作用域 static 函数原型登记到接口头，
 	// 供被 import 的调用方 TU 在自己的 TU 内补一份原型（static 不能跨 TU 引用）。
-	tg.codegen.registerTUStatic(fmt.Sprintf("static inline %s %s_%s(%s* self", returnType, className, method.Name, selfStructType))
+	// 复用上方的 sig（已含全部形参），与定义处签名保持一致。
+	tg.codegen.registerTUStatic(sig)
 
 	// 清理作用�?
 	tg.codegen.indent--
