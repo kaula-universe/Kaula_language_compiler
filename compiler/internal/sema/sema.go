@@ -1555,9 +1555,13 @@ func (sa *SemanticAnalyzer) analyzeRootTree(stmt *ast.TreeStatement) {
 }
 
 func (sa *SemanticAnalyzer) analyzePrefixTree(stmt *ast.TreeStatement) {
-	var prefixName string
-	if ident, ok := stmt.Root.(*ast.Identifier); ok {
-		prefixName = ident.Name
+	// 树名优先取 `tree Name { ... }` 的 Name 字段（新语法），
+	// 回退 `tree (root) { ... }` 旧语法的根标识符。
+	prefixName := stmt.Name
+	if prefixName == "" {
+		if ident, ok := stmt.Root.(*ast.Identifier); ok {
+			prefixName = ident.Name
+		}
 	}
 
 	tree := core.NewTreeWithName(prefixName)
@@ -1578,9 +1582,13 @@ func (sa *SemanticAnalyzer) analyzePrefixTree(stmt *ast.TreeStatement) {
 }
 
 func (sa *SemanticAnalyzer) analyzeOrphanTree(stmt *ast.TreeStatement) {
-	var treeName string
-	if ident, ok := stmt.Root.(*ast.Identifier); ok {
-		treeName = ident.Name
+	// 树名优先取 `tree Name { ... }` 的 Name 字段（新语法），
+	// 回退 `tree (root) { ... }` 旧语法的根标识符。
+	treeName := stmt.Name
+	if treeName == "" {
+		if ident, ok := stmt.Root.(*ast.Identifier); ok {
+			treeName = ident.Name
+		}
 	}
 
 	tree := core.NewTreeWithName(treeName)

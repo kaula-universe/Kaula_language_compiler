@@ -1443,10 +1443,16 @@ func (sg *StatementGenerator) generateRootTreeDefinition(stmt *ast.TreeStatement
 func (sg *StatementGenerator) generatePrefixTreeDefinition(stmt *ast.TreeStatement) string {
 	code := "/* tree: prefix */\n"
 
-	if stmt.Root != nil {
+	// 树名优先取 `tree Name { ... }` 的 Name 字段（新语法），
+	// 回退 `tree (root) { ... }` 旧语法的根标识符。
+	prefixName := stmt.Name
+	if prefixName == "" {
 		if ident, ok := stmt.Root.(*ast.Identifier); ok {
-			code += fmt.Sprintf("/* prefix: %s */\n", ident.Name)
+			prefixName = ident.Name
 		}
+	}
+	if prefixName != "" {
+		code += fmt.Sprintf("/* prefix: %s */\n", prefixName)
 	}
 
 	for _, bodyStmt := range stmt.Body {
