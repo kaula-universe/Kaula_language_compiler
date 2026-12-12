@@ -2451,7 +2451,7 @@ func (eg *ExpressionGenerator) inferTypeUncached(expr ast.Expression) string {
 			if prog := eg.codegen.getProgram(); prog != nil {
 				if fn := prog.FindFunction(funcName); fn != nil && fn.ReturnType != "" {
 					switch fn.ReturnType {
-					case "string", "str":
+					case "string", "str", "String":
 						return "s"
 					case "float", "float64", "float32", "f32", "f64", "double", "single":
 						return "f"
@@ -2468,7 +2468,7 @@ func (eg *ExpressionGenerator) inferTypeUncached(expr ast.Expression) string {
 			// 从预收集的返回类型映射回查
 			if rt, ok := eg.codegen.localImportReturns[funcName]; ok && rt != "" {
 				switch rt {
-				case "string", "str":
+				case "string", "str", "String":
 					return "s"
 				case "float", "float64", "float32", "f32", "f64", "double", "single":
 					return "f"
@@ -2484,7 +2484,7 @@ func (eg *ExpressionGenerator) inferTypeUncached(expr ast.Expression) string {
 			// 本地函数找不到再查 stdlib
 			if sym := eg.codegen.currentScope.GetSymbol(funcName); sym != nil {
 				switch sym.Type {
-				case "string", "str":
+				case "string", "str", "String":
 					return "s"
 				case "float", "float64", "float32", "f32", "f64", "double", "single":
 					return "f"
