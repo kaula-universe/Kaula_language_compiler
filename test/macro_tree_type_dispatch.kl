@@ -1,0 +1,27 @@
+// 宏回归：tree(类型名) 约束按静态类型分派（修复前标识符一律放行，多重载全命中第一条）
+// 预期输出：[Point] x= 10  y= 20 / [Color] r= 1  g= 2  b= 3 / [i64]  42
+import std.io
+
+struct Point { x: i64, y: i64 }
+struct Color { r: i64, g: i64, b: i64 }
+
+#[prefix] fn draw(tree(Point), v) {
+    Point pp = $v
+    std.io.println("[Point] x=", pp.x, " y=", pp.y)
+}
+#[prefix] fn draw(tree(Color), v) {
+    Color cc = $v
+    std.io.println("[Color] r=", cc.r, " g=", cc.g, " b=", cc.b)
+}
+#[prefix] fn draw(tree(i64), v) {
+    std.io.println("[i64] ", $v)
+}
+
+fn main() {
+    Point p = Point { x = 10, y = 20 }
+    Color c = Color { r = 1, g = 2, b = 3 }
+    i64 n = 42
+    @draw(v = p)
+    @draw(v = c)
+    @draw(v = n)
+}
