@@ -26,6 +26,19 @@
   - 回归语料：`test/prefix_const_switch_regression.kl`（const 布尔/字符串
     开关、const 引用链、字面量直传防回归，7 处分派逐一断言）；
     文档：docs/tutorials/prefix-system.md §值约束。
+- **KBUG_TREE_BODY_SECOND_STMT（解析器）**：`tree Name { ... }` 体的语句
+  循环在每条语句后多做一次无条件 `nextToken()`，吞掉下一条语句的首个
+  token——tree 体第 2 条语句的 `std.io.println` 被解析成 `io.println`
+  （sem 报 undefined 'io'），`n * 2` 被解析成残缺表达式。修复后与裸块
+  （parseBlockStatementIterative）共用同一循环约定。
+  回归：`parser/tree_body_second_stmt_test.go` + 语料
+  `test/tree_body_multi_stmt.kl`。
+- **KBUG_TREE_BODY_BARE_PARAM（宏展开）**：tree 体内对**已声明宏参数**
+  的裸名引用（不带 `$`）此前不做参数绑定，调用点内联展开时裸名原样
+  落进 C——外层无同名变量时直接崩 clang（`m * 2;` → unary '*'）。
+  修复后宏改写器对 tree 体走专用路径：裸参数名与 `$参数` 一样绑定到
+  调用点实参（与函数形态 `void draw(int64_t n)` 的裸参数语义一致）；
+  模板本地变量已先经 alpha 重命名，不会与之碰撞。
 
 ### Added
 - **函数级增量编译缓存（Rust 式源码级缓存）+ 运行时组件版本标识**

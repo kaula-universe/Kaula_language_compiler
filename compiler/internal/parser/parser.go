@@ -1384,10 +1384,16 @@ func (p *Parser) parseTreeStatementIterative() *ast.TreeStatement {
 			bodyStmt := p.parseStatementIterative()
 			if bodyStmt != nil {
 				stmt.Body = append(stmt.Body, bodyStmt)
-			}
-			if p.curTok.Type != lexer.TOKEN_RBRACE {
+			} else {
+				// 解析失败，跳过一个 token 避免死循环（与裸块循环一致）
 				p.nextToken()
 			}
+			// 注意：这里不能额外 nextToken()——parseStatementIterative 返回后
+			// curTok 已停在当前语句的最后一个 token 上，与裸块
+			// （parseBlockStatementIterative）的循环约定一致。此前的无条件
+			// nextToken() 会吞掉下一条语句的首个 token（例如 `std.io.println`
+			// 的 `std`），导致第二条语句被解析成 `io.println`，sem 期报
+			// undefined 'io'，代码生成期产出残缺 C。
 		}
 		if p.curTok.Type == lexer.TOKEN_RBRACE {
 			p.nextToken()

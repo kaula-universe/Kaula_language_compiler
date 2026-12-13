@@ -723,12 +723,65 @@ func boundAsStatement(e ast.Expression) ast.Statement {
 }
 
 func (r *macroRewriter) rewriteStmt(s ast.Statement) ast.Statement {
+	// tree 体走专用改写：裸参数名也做参数绑定（KBUG_TREE_BODY_BARE_PARAM）
+	if ts, ok := s.(*ast.TreeStatement); ok {
+		return r.rewriteTreeStmt(ts)
+	}
 	return astutil.RewriteStatementChildren(s, func(node ast.Node) ast.Node {
 		switch v := node.(type) {
 		case ast.Expression:
 			return r.rewriteExpr(v)
 		case ast.Statement:
 			return r.rewriteStmt(v)
+		}
+		return nil
+	})
+}
+
+// rewriteTreeStmt / rewriteTreeExpr：tree 体专用改写。
+//
+// KBUG_TREE_BODY_BARE_PARAM：模板体里对**已声明宏参数**的裸名引用
+// （不带 `$`，如 tree 体里的 `n * 2`、`n = n - 1`）此前不做参数绑定——
+// `$参数` 才会被替换。调用点内联展开时这些裸名原样落进 C，外层恰好
+// 没有同名变量就直接崩 clang（`m * 2;` → unary '*'）。
+// 而函数形态（跨文件复用的 `void draw(int64_t n)`）里裸参数名天然就是
+// 形参，语义应当一致：tree 体内引用已声明的宏参数 = 参数绑定。
+//
+// 模板本地变量在第 3 步已被 alpha 重命名（__kaula_m*），不会与此处
+// 的参数名碰撞；直引（跨域引用）由第 5 步 Frees 与 codegen 侧的
+// pushMacroFreeBindings 处理，同样先于本改写完成判定。
+func (r *macroRewriter) rewriteTreeStmt(s ast.Statement) ast.Statement {
+	if s == nil {
+		return nil
+	}
+	return astutil.RewriteStatementChildren(s, func(node ast.Node) ast.Node {
+		switch v := node.(type) {
+		case ast.Expression:
+			return r.rewriteTreeExpr(v)
+		case ast.Statement:
+			return r.rewriteTreeStmt(v)
+		}
+		return nil
+	})
+}
+
+func (r *macroRewriter) rewriteTreeExpr(e ast.Expression) ast.Expression {
+	if e == nil {
+		return nil
+	}
+	if id, ok := e.(*ast.Identifier); ok && !id.IsPrefixVar {
+		if bound, hasParam := r.exp.Params[id.Name]; hasParam && bound != nil {
+			clone := astutil.CloneExpression(bound)
+			clone.SetPosition(id.Pos)
+			return clone
+		}
+	}
+	return astutil.RewriteExpressionChildren(e, func(node ast.Node) ast.Node {
+		switch v := node.(type) {
+		case ast.Expression:
+			return r.rewriteTreeExpr(v)
+		case ast.Statement:
+			return r.rewriteTreeStmt(v)
 		}
 		return nil
 	})
