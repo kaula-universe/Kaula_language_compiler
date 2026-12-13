@@ -41,6 +41,23 @@
   模板本地变量已先经 alpha 重命名，不会与之碰撞。
 
 ### Added
+- **结构宏 `$x.type` 查询（只查不参数化）**：
+  模板体可用 `$参数.type` 在展开期查询调用点实参的静态类型名，结果物化为
+  字符串字面量（`i64` / `string` / `f64` / `bool` / `char`，静态类型未知为
+  `unknown`），不引入类型参数、不实例化模板。类型别名归一与 `tree(类型名)`
+  约束同口径（`int`/`int64`→`i64`、`str`→`string`，剥离指针/可空后缀）。
+  `$x.type` 在 let 绑定之前物化，兼容 C 函数形态同步处理，生成码不残留
+  `x.type` 成员访问。`comptime($x.type == "...")` 的条件在代码生成期求值，
+  `if comptime(...) { ... } else { ... }` 只生成命中分支，未命中分支不进入 C。
+  回归：`codegen/macro_type_query_test.go`、`parser/tree_body_second_stmt_test.go`
+  的解析用例；文档：`docs/tutorials/prefix-system.md`。
+- **结构宏展开错误双层定位栈**：
+  展开期错误现在附带「展开定位栈（内层 → 外层）」，每层同时给出宏定义处
+  与调用点处（`file:line:column`，内联源码为 `line:column`）。嵌套宏调用的
+  外层帧在模板改写时就记录，内层宏在外层展开返回后才展开也能接回完整链路，
+  不再只报内层一帧；递归超限等诊断也补上调用点。无位置信息的旧诊断保持原样。
+  回归：`codegen/macro_type_query_test.go` 单层/嵌套定位用例；文档：
+  `docs/tutorials/prefix-system.md`「展开期错误定位」。
 - **函数级增量编译缓存（Rust 式源码级缓存）+ 运行时组件版本标识**
   （docs/incremental-cache.md）：
   - 生成 C 按稳定标记切分为「上下文 TU + 逐函数片段 TU」，各自独立编译

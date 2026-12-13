@@ -3,6 +3,7 @@ package codegen
 import (
 	"fmt"
 	"kaula/internal/ast"
+	"kaula/internal/comptime"
 	"kaula/internal/core"
 	"math/big"
 	"os"
@@ -1531,6 +1532,19 @@ func (sg *StatementGenerator) generateObjectStatement(stmt *ast.ObjectStatement)
 
 // generateIfStatement 生成 if 语句代码
 func (sg *StatementGenerator) generateIfStatement(stmt *ast.IfStatement) string {
+	// 编译期分支剔除：`if comptime($x.type == "i64") { ... }` 这类条件在
+	// 展开后已是常量，只生成命中的分支——未命中的分支不进入 C，避免
+	// 分支里的类型专用代码在 clang 阶段报错。这是宏「按实参类型选分支」
+	// 的轻量实现，不实例化模板、不引入泛型参数。
+	if ce, ok := stmt.Condition.(*ast.ComptimeExpression); ok && sg.codegen.expressionGenerator != nil {
+		if val, err := sg.codegen.expressionGenerator.comptime.Eval(ce); err == nil && val.Kind == comptime.KindBool {
+			chosen := stmt.Body
+			if !val.BoolVal {
+				chosen = stmt.Else
+			}
+			return sg.generateBlockStatement(&ast.BlockStatement{Statements: chosen, Pos: stmt.Pos})
+		}
+	}
 	// 链构造器：分支内分配的节点属于整条返回链，绝不能在这里发射
 	// mark_restore / survivor checkpoint（分支退出时链还在被构建/返回）。
 	if sg.codegen.InChainFunction() {

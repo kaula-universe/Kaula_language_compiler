@@ -146,3 +146,70 @@ func TestTreeBodyMixedStatements(t *testing.T) {
 		t.Errorf("第 3 条语句限定链 = %v，期望 [println io std]（std.io.println）", got)
 	}
 }
+
+// TestPrefixVarTypeQueryPostfix：$x.type 必须解析成
+// MemberAccess(Identifier{IsPrefixVar:true}, "type")，而不是在 $x 处
+// 提前 return 导致 `expected ')' got DOT/TYPE`。
+func TestPrefixVarTypeQueryPostfix(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i64 n = 1\n" +
+		"    #[prefix] fn Show(v) { std.io.println(comptime($v.type)) }\n" +
+		"    @Show(v = n)\n" +
+		"}\n"
+	prog := parseTreeBodySrc(t, src)
+	fn := funcBodyNamed(t, prog, "Show")
+	if len(fn) != 1 {
+		t.Fatalf("Show 模板体应有 1 条语句，实际 %d", len(fn))
+	}
+	es, ok := fn[0].(*ast.ExpressionStatement)
+	if !ok {
+		t.Fatalf("Show 模板体语句类型 %T", fn[0])
+	}
+	call, ok := es.Expression.(*ast.CallExpression)
+	if !ok {
+		t.Fatalf("Show 模板体应为调用表达式，实际 %T", es.Expression)
+	}
+	if len(call.Args) != 1 {
+		t.Fatalf("println 实参数量 %d", len(call.Args))
+	}
+	ce, ok := call.Args[0].(*ast.ComptimeExpression)
+	if !ok {
+		t.Fatalf("第一个实参应为 comptime，实际 %T", call.Args[0])
+	}
+	ma, ok := ce.Inner.(*ast.MemberAccessExpression)
+	if !ok || ma.Member != "type" {
+		t.Fatalf("comptime 内部应为 .type 成员访问，实际 %T %+v", ce.Inner, ce.Inner)
+	}
+	id, ok := ma.Object.(*ast.Identifier)
+	if !ok || !id.IsPrefixVar || id.Name != "v" {
+		t.Fatalf(".type 的对象应为 $v，实际 %T %+v", ma.Object, ma.Object)
+	}
+}
+
+func funcBodyNamed(t *testing.T, prog *ast.Program, name string) []ast.Statement {
+	t.Helper()
+	var walk func([]ast.Statement) []ast.Statement
+	walk = func(stmts []ast.Statement) []ast.Statement {
+		for _, s := range stmts {
+			switch n := s.(type) {
+			case *ast.FunctionStatement:
+				if n.Name == name {
+					return n.Body
+				}
+				if r := walk(n.Body); r != nil {
+					return r
+				}
+			case *ast.BlockStatement:
+				if r := walk(n.Statements); r != nil {
+					return r
+				}
+			}
+		}
+		return nil
+	}
+	if body := walk(prog.Statements); body != nil {
+		return body
+	}
+	t.Fatalf("找不到函数 %s", name)
+	return nil
+}

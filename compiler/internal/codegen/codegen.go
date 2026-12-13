@@ -82,6 +82,13 @@ type CodeGenerator struct {
 	macroDepth int
 	// macroExpansionStack 正在展开的宏名栈（自内向外），诊断用
 	macroExpansionStack []string
+	// macroFrames 展开帧：每帧同时记录宏定义位置与调用点位置，
+	// 供展开期错误输出「宏定义 + 调用点」两层定位栈。
+	macroFrames []MacroFrame
+	// macroCallFrames 模板体里的嵌套宏调用 → 展开时捕获的外层定位栈。
+	// 嵌套调用常在外层展开返回后才被真正展开，届时 macroFrames 已出栈，
+	// 靠这张表把外层帧接回来。
+	macroCallFrames map[*ast.PrefixCallExpression][]MacroFrame
 
 	// macroRewriteDepth 改写阶段的递归层数。展开结果里如果又是宏调用
 	// （`prefix Loop { $v  @Loop($v) }`），会开一次新的展开；这条链跨越了

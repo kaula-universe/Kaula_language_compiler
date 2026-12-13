@@ -1154,7 +1154,9 @@ func (p *Parser) isTypeToken(tokenType lexer.TokenType) bool {
 
 // isIdentOrTypeToken 检查是否是标识符或类型关键字
 func (p *Parser) isIdentOrTypeToken(tokenType lexer.TokenType) bool {
-	return tokenType == lexer.TOKEN_IDENT ||
+	// TOKEN_TYPE 是 `type` 关键字：作为成员名时用于结构宏的
+	// `$x.type`（实参类型查询），必须允许出现在后缀链里。
+	return tokenType == lexer.TOKEN_IDENT || tokenType == lexer.TOKEN_TYPE ||
 		(tokenType >= lexer.TOKEN_TYPE_INT && tokenType <= lexer.TOKEN_TYPE_VOID)
 }
 
@@ -4263,12 +4265,17 @@ func (p *Parser) parsePrimaryExpressionIterative() ast.Expression {
 			return &ast.PrefixRepeatExpr{Fragment: fragment, Pos: pos}
 		}
 		if p.curTok.Type == lexer.TOKEN_IDENT {
+			pos := ast.Position{Line: p.curTok.Line, Column: p.curTok.Column, File: p.file}
 			ident := &ast.Identifier{
 				Name:        p.curTok.Value,
 				IsPrefixVar: true,
+				Pos:         pos,
 			}
 			p.nextToken()
-			return ident
+			// `$x.type` 类型查询（以及 $x 上的成员/调用后缀）必须走统一的
+			// 后缀链：此前直接 return ident，遇到 `.type` 会报
+			// expected ')' got DOT，宏体根本无法查询实参类型。
+			return p.parsePostfixChain(ident)
 		} else if p.curTok.Type == lexer.TOKEN_RBRACE {
 			p.error("expected identifier after prefix ref, got RBRACE")
 			return nil

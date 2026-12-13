@@ -60,10 +60,77 @@ type macroExpansion struct {
 	AllParams []string
 	// Errors 展开期发现的调用点/结构错误（由调用方上报，避免重复报错）
 	Errors []string
+	// Frames 展开期定位栈快照（内层 → 外层）：每帧含宏定义处与调用点
+	Frames []MacroFrame
 	// Lets 「实参只求值一次」的绑定计划：$参数名 → 临时变量名。
 	// 模板骨架里右值引用 ≥2 次、且从未作为赋值左值的参数，实参求值一次
 	// 绑到 __auto_type 临时变量，骨架里的引用改指临时变量（见第 5.5 步）。
 	Lets map[string]string
+}
+
+// MacroFrame 一层宏展开的定位信息：宏定义处 + 调用点处。
+// 每一层都带两个位置，错误信息因此能指回「哪条规则写了什么、在哪里被调用」。
+type MacroFrame struct {
+	Name   string
+	DefPos ast.Position
+	CallPos ast.Position
+}
+
+// macroCallPos 把调用点位置附加到诊断信息尾部（无位置的旧错误保持原样）。
+func macroCallPos(msg string, pos ast.Position) string {
+	if pos.Line <= 0 {
+		return msg
+	}
+	return fmt.Sprintf("%s（调用点 %s）", msg, formatMacroPos(pos))
+}
+
+// formatMacroPos 统一位置格式：带文件名时 file:line:column，否则 line:column。
+func formatMacroPos(p ast.Position) string {
+	if p.Line <= 0 {
+		return "<未知位置>"
+	}
+	if p.File != "" {
+		return fmt.Sprintf("%s:%d:%d", p.File, p.Line, p.Column)
+	}
+	return fmt.Sprintf("%d:%d", p.Line, p.Column)
+}
+
+// recordNestedCallFrames 在改写模板体时记录嵌套宏调用的外层定位栈。
+// 这样即使内层调用在外层展开结束之后才真正展开，错误仍能指回完整链路。
+func (cg *CodeGenerator) recordNestedCallFrames(e *ast.PrefixCallExpression, outer []MacroFrame) {
+	if e == nil {
+		return
+	}
+	if cg.macroCallFrames == nil {
+		cg.macroCallFrames = map[*ast.PrefixCallExpression][]MacroFrame{}
+	}
+	defPos := ast.Position{}
+	if fn := cg.findFunctionByName(e.Name); fn != nil {
+		defPos = fn.Pos
+	} else if ps := cg.findPrefixStatement(e.Name); ps != nil {
+		defPos = ps.Pos
+	}
+	cg.macroCallFrames[e] = append(append([]MacroFrame{}, outer...), MacroFrame{
+		Name: e.Name, DefPos: defPos, CallPos: e.Pos,
+	})
+}
+
+// macroError 上报展开期错误，附带「宏定义 + 调用点」两层栈。
+// frames 由 macroExpansion 在进入展开时快照，内层 → 外层排列。
+func (cg *CodeGenerator) macroError(message string, frames []MacroFrame) {
+	if len(frames) == 0 {
+		cg.error(message)
+		return
+	}
+	var b strings.Builder
+	b.WriteString(message)
+	b.WriteString("\n  展开定位栈（内层 → 外层）：")
+	for i := len(frames) - 1; i >= 0; i-- {
+		f := frames[i]
+		fmt.Fprintf(&b, "\n    #%d 宏 '%s'：定义 %s；调用点 %s",
+			len(frames)-i, f.Name, formatMacroPos(f.DefPos), formatMacroPos(f.CallPos))
+	}
+	cg.error(b.String())
 }
 
 // macroBodyInfo 描述一段内联进展开结果的调用体
@@ -110,6 +177,7 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 	var sig *MacroSignature
 	paramTypeDecls := map[string]string{}
 	found := false
+	var defPos ast.Position
 	if funcDecl != nil {
 		annotation := funcDecl.GetAnnotation()
 		if annotation != ast.TreeAnnotationPrefix &&
@@ -117,6 +185,7 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 			annotation != ast.TreeAnnotationTree {
 			return nil, false
 		}
+		defPos = funcDecl.Pos
 		tplBody = funcDecl.Body
 		for i, name := range funcDecl.Params {
 			if i < len(funcDecl.ParamTypes) && funcDecl.ParamTypes[i] != "" {
@@ -125,6 +194,7 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 		}
 		found = true
 	} else if prefixStmt := sg.codegen.findPrefixStatement(e.Name); prefixStmt != nil {
+		defPos = prefixStmt.Pos
 		tplBody = prefixStmt.Body
 		found = true
 	}
@@ -134,9 +204,32 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 	if err := sg.enterMacroExpansion(e.Name); err != nil {
 		exp := &macroExpansion{Name: e.Name, Renames: map[string]string{}, Params: map[string]ast.Expression{}}
 		exp.addError(err.Error())
+		exp.Frames = append(append([]MacroFrame{}, sg.codegen.macroFrames...), MacroFrame{
+			Name: e.Name, DefPos: defPos, CallPos: e.Pos,
+		})
 		return exp, true
 	}
-	defer sg.leaveMacroExpansion()
+	frame := MacroFrame{Name: e.Name, DefPos: defPos, CallPos: e.Pos}
+	baseFrames := sg.codegen.macroFrames
+	if recorded, ok := sg.codegen.macroCallFrames[e]; ok && len(baseFrames) == 0 {
+		// 预记录里已含当前调用帧时不再重复入栈
+		if len(recorded) > 0 && recorded[len(recorded)-1].Name == frame.Name &&
+			recorded[len(recorded)-1].CallPos == frame.CallPos {
+			baseFrames = nil
+			sg.codegen.macroFrames = append([]MacroFrame{}, recorded...)
+		} else {
+			baseFrames = recorded
+		}
+	}
+	if baseFrames != nil || len(sg.codegen.macroFrames) == 0 {
+		sg.codegen.macroFrames = append(append([]MacroFrame{}, baseFrames...), frame)
+	}
+	defer func() {
+		if n := len(sg.codegen.macroFrames); n > 0 {
+			sg.codegen.macroFrames = sg.codegen.macroFrames[:n-1]
+		}
+		sg.leaveMacroExpansion()
+	}()
 
 	// 结构签名：`tree(...)` / `struct(...)` 注解参数或同名 `tree Name { ... }`
 	sig = sg.macroSignatureFor(e.Name, funcDecl, nil)
@@ -157,6 +250,7 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 		Frees:          map[string]string{},
 		ParamTypeDecls: paramTypeDecls,
 		Sig:            sig,
+		Frames:         append([]MacroFrame{}, sg.codegen.macroFrames...),
 	}
 	for name := range declared {
 		exp.AllParams = append(exp.AllParams, name)
@@ -320,6 +414,12 @@ func (sg *StatementGenerator) expandStructureMacroIn(e *ast.PrefixCallExpression
 		}
 	}
 	exp.Params = paramTable
+
+	/* 第 4.5 步：`$x.type` 类型查询物化。
+	 * 必须早于第 5.5 步的 let 绑定——后者会把 `$x` 换成临时变量名，
+	 * 那时 `$x.type` 已经退化成 `temp.type`，再也无法识别成宏查询。
+	 * 这里只把查询节点换成类型名字符串，其他 $参数引用保持原样。 */
+	renamed = sg.materializeMacroTypeQueries(renamed, paramTable)
 
 	/* 第 5 步：直引重写。
 	 * 只对"既不是本层本地变量、也不是 $参数"的名字解析，因为这两类的语义
@@ -524,9 +624,9 @@ func (sg *StatementGenerator) generatePrefixCallBody(e *ast.PrefixCallExpression
 		if chain == "" {
 			chain = e.Name
 		}
-		sg.codegen.error(fmt.Sprintf(
+		sg.codegen.error(macroCallPos(fmt.Sprintf(
 			"前缀 '%s' 展开层数超过上限 %d（展开链：%s）；前缀模板里是否出现了自我调用或互相调用？",
-			e.Name, macroMaxDepth, chain))
+			e.Name, macroMaxDepth, chain), e.Pos))
 		return ""
 	}
 	sg.codegen.macroGenerateDepth++
@@ -547,7 +647,7 @@ func (sg *StatementGenerator) generatePrefixCallBody(e *ast.PrefixCallExpression
 		return ""
 	}
 	for _, msg := range exp.Errors {
-		sg.codegen.error(msg)
+		sg.codegen.macroError(msg, exp.Frames)
 	}
 
 	// 按普通块生成：作用域登记、liveness 与 survivor 回收都在块内完成
@@ -578,7 +678,7 @@ func (sg *StatementGenerator) expandMacroExpression(e *ast.PrefixCallExpression)
 	 * 若这里把它当表达式处理，脚本会因为"最后一条语句恰好是调用"而静默
 	 * 取到那个值，C 端则是一段不合法的初始值。直接给出错误更诚实。 */
 	if len(e.Body) > 0 {
-		sg.codegen.error(fmt.Sprintf("前缀 '%s' 在表达式位置使用，但携带了 `{ ... }` 调用体；调用体只能用于语句位置，表达式位置请去掉调用体并让模板体末尾给出要返回的表达式", e.Name))
+		sg.codegen.error(macroCallPos(fmt.Sprintf("前缀 '%s' 在表达式位置使用，但携带了 `{ ... }` 调用体；调用体只能用于语句位置，表达式位置请去掉调用体并让模板体末尾给出要返回的表达式", e.Name), e.Pos))
 		return "", true
 	}
 	if !sg.isPrefixTemplate(e.Name) {
@@ -589,10 +689,10 @@ func (sg *StatementGenerator) expandMacroExpression(e *ast.PrefixCallExpression)
 		return "", false
 	}
 	for _, msg := range exp.Errors {
-		sg.codegen.error(msg)
+		sg.codegen.macroError(msg, exp.Frames)
 	}
 	if len(exp.Stmts) == 0 {
-		sg.codegen.error(fmt.Sprintf("前缀 '%s' 在表达式位置展开后没有任何语句，无法提供返回值", e.Name))
+		sg.codegen.error(macroCallPos(fmt.Sprintf("前缀 '%s' 在表达式位置展开后没有任何语句，无法提供返回值", e.Name), e.Pos))
 		return "", true
 	}
 	/* 值从哪来：展开结果的最后一条语句，且它必须是**一条语句里带值**的
@@ -606,7 +706,7 @@ func (sg *StatementGenerator) expandMacroExpression(e *ast.PrefixCallExpression)
 	last := exp.Stmts[len(exp.Stmts)-1]
 	lastExpr, err := macroValueExpression(last)
 	if err != nil {
-		sg.codegen.error(fmt.Sprintf("前缀 '%s' 在表达式位置使用，但模板体没给出返回值：%s", e.Name, err.Error()))
+		sg.codegen.error(macroCallPos(fmt.Sprintf("前缀 '%s' 在表达式位置使用，但模板体没给出返回值：%s", e.Name, err.Error()), e.Pos))
 		return "", true
 	}
 
@@ -693,6 +793,11 @@ func (r *macroRewriter) expandParamStatement(id *ast.Identifier, pos ast.Positio
 		exp, ok := r.sg.expandStructureMacro(call)
 		r.sg.codegen.macroRewriteDepth--
 		if ok {
+			// 内层错误在这里上报：内层 exp.Frames 已在入栈时快照，
+			// 保留「内层宏定义/调用点 + 外层宏定义/调用点」完整两层栈。
+			for _, msg := range exp.Errors {
+				r.sg.codegen.macroError(msg, exp.Frames)
+			}
 			return exp.Stmts
 		}
 	}
@@ -765,9 +870,17 @@ func (r *macroRewriter) rewriteTreeStmt(s ast.Statement) ast.Statement {
 	})
 }
 
-func (r *macroRewriter) rewriteTreeExpr(e ast.Expression) ast.Expression {
+func (r *macroRewriter) rewriteTreeExpr(e ast.Expression) (result ast.Expression) {
+	defer func() {
+		if call, ok := result.(*ast.PrefixCallExpression); ok {
+			r.sg.codegen.recordNestedCallFrames(call, r.exp.Frames)
+		}
+	}()
 	if e == nil {
 		return nil
+	}
+	if name, isTypeQuery := macroTypeQuery(e); isTypeQuery {
+		return r.expandTypeQuery(name, e.GetPosition())
 	}
 	if id, ok := e.(*ast.Identifier); ok && !id.IsPrefixVar {
 		if bound, hasParam := r.exp.Params[id.Name]; hasParam && bound != nil {
@@ -788,9 +901,22 @@ func (r *macroRewriter) rewriteTreeExpr(e ast.Expression) ast.Expression {
 }
 
 // rewriteExpr 改写表达式：`$p` 内联实参 AST，其余下钻
-func (r *macroRewriter) rewriteExpr(e ast.Expression) ast.Expression {
+func (r *macroRewriter) rewriteExpr(e ast.Expression) (result ast.Expression) {
+	// 记录必须落在**改写后返回的新节点**上：RewriteExpressionChildren
+	// 会重建节点，原始指针不会出现在后续展开链路里。
+	defer func() {
+		if call, ok := result.(*ast.PrefixCallExpression); ok {
+			r.sg.codegen.recordNestedCallFrames(call, r.exp.Frames)
+		}
+	}()
 	if e == nil {
 		return nil
+	}
+	// `$x.type` 类型查询：物化为实参静态类型名的 string 字面量。
+	// 必须**先于** `$x` 的实参替换处理——否则 Object 会被换成实参
+	// 表达式（`5.type` / `n.type`），查询语义丢失。
+	if name, isTypeQuery := macroTypeQuery(e); isTypeQuery {
+		return r.expandTypeQuery(name, e.GetPosition())
 	}
 	if id, ok := e.(*ast.Identifier); ok && id.IsPrefixVar {
 		if bound, ok := r.exp.Params[id.Name]; ok && bound != nil {
@@ -809,6 +935,151 @@ func (r *macroRewriter) rewriteExpr(e ast.Expression) ast.Expression {
 		}
 		return nil
 	})
+}
+
+// materializeMacroTypeQueries 在 let 绑定之前把模板体里的 `$x.type` 换成
+// 实参静态类型名的 string 字面量（只查不参数化）。
+func (sg *StatementGenerator) materializeMacroTypeQueries(stmts []ast.Statement, params map[string]ast.Expression) []ast.Statement {
+	var rewriteStmt func(ast.Statement) ast.Statement
+	var rewriteExpr func(ast.Expression) ast.Expression
+	rewriteStmt = func(s ast.Statement) ast.Statement {
+		if s == nil {
+			return nil
+		}
+		return astutil.RewriteStatementChildren(s, func(node ast.Node) ast.Node {
+			switch v := node.(type) {
+			case ast.Expression:
+				return rewriteExpr(v)
+			case ast.Statement:
+				return rewriteStmt(v)
+			}
+			return nil
+		})
+	}
+	rewriteExpr = func(e ast.Expression) ast.Expression {
+		if e == nil {
+			return nil
+		}
+		if name, ok := macroTypeQuery(e); ok {
+			typeName := "unknown"
+			if bound, hasParam := params[name]; hasParam && bound != nil {
+				if resolved := sg.macroArgTypeName(bound); resolved != "" {
+					typeName = resolved
+				}
+			}
+			return &ast.StringLiteral{Value: typeName, Pos: e.GetPosition()}
+		}
+		return astutil.RewriteExpressionChildren(e, func(node ast.Node) ast.Node {
+			switch v := node.(type) {
+			case ast.Expression:
+				return rewriteExpr(v)
+			case ast.Statement:
+				return rewriteStmt(v)
+			}
+			return nil
+		})
+	}
+	out := make([]ast.Statement, 0, len(stmts))
+	for _, s := range stmts {
+		out = append(out, rewriteStmt(s))
+	}
+	return out
+}
+
+// macroTypeQuery 识别 `$x.type` 形态：`$x` 解析成
+// MemberAccess(Object=Identifier{IsPrefixVar:true}, Member="type")。
+func macroTypeQuery(e ast.Expression) (string, bool) {
+	ma, ok := e.(*ast.MemberAccessExpression)
+	if !ok || ma.Member != "type" {
+		return "", false
+	}
+	id, ok := ma.Object.(*ast.Identifier)
+	if !ok || !id.IsPrefixVar || id.Name == "" {
+		return "", false
+	}
+	return id.Name, true
+}
+
+// expandTypeQuery 把 `$x.type` 物化为实参静态类型名的字符串字面量。
+//
+// 这是「只查不参数化」的轻量类型查询：不引入类型参数、不实例化模板，
+// 只把调用点实参的静态类型名交给宏体（comptime 比较 / 条件分派）。
+// 静态类型未知时返回 "unknown"——保守查询，不影响展开，绝不猜错。
+func (r *macroRewriter) expandTypeQuery(name string, pos ast.Position) ast.Expression {
+	typeName := "unknown"
+	if bound, ok := r.exp.Params[name]; ok && bound != nil {
+		if resolved := r.sg.macroArgTypeName(bound); resolved != "" {
+			typeName = resolved
+		}
+	}
+	return &ast.StringLiteral{Value: typeName, Pos: pos}
+}
+
+// macroArgTypeName 解析宏实参的静态类型名（结构宏查询用）。
+// 与 tree 类型名约束共用符号表解析，但输出的是面向用户的规范名：
+// 内建别名归一（int64→i64、str→string），自定义类型保留原写法。
+func (sg *StatementGenerator) macroArgTypeName(value ast.Expression) string {
+	if value == nil {
+		return ""
+	}
+	if t := sg.macroArgStaticType(value); t != "" && !isMacroTempType(t) {
+		if normalized := normalizeMacroQueryType(t); normalized != "" {
+			return normalized
+		}
+	}
+	switch value.(type) {
+	case *ast.IntegerLiteral:
+		return "i64"
+	case *ast.CharLiteral:
+		return "char"
+	case *ast.FloatLiteral:
+		return "f64"
+	case *ast.StringLiteral:
+		return "string"
+	case *ast.BooleanLiteral:
+		return "bool"
+	}
+	if sg.codegen.expressionGenerator != nil {
+		if t := sg.codegen.expressionGenerator.inferType(value); t != "" && t != "void" && t != "unknown" {
+			return normalizeMacroQueryType(t)
+		}
+	}
+	return ""
+}
+
+// normalizeMacroQueryType 去掉指针/可空后缀并归一内建别名；
+// 复杂形态（数组/泛型/函数指针）原样返回，交给用户自行比较。
+func normalizeMacroQueryType(t string) string {
+	t = strings.TrimSpace(t)
+	for strings.HasSuffix(t, "*") || strings.HasSuffix(t, "?") {
+		t = strings.TrimSuffix(t, "*")
+		t = strings.TrimSuffix(t, "?")
+		t = strings.TrimSpace(t)
+	}
+	if t == "" {
+		return ""
+	}
+	switch strings.ToLower(t) {
+	case "int", "int64":
+		return "i64"
+	case "int32":
+		return "i32"
+	case "int16":
+		return "i16"
+	case "int8":
+		return "i8"
+	case "uint", "uint64":
+		return "u64"
+	case "uint32":
+		return "u32"
+	case "float", "double", "float64":
+		return "f64"
+	case "float32":
+		return "f32"
+	case "str":
+		return "string"
+	}
+	return t
 }
 
 /* ── 「实参只求值一次」（let 绑定）── */
@@ -1661,6 +1932,15 @@ func (cg *CodeGenerator) rewritePrefixBodyStatement(stmt ast.Statement, params m
 func (cg *CodeGenerator) rewritePrefixBodyExpression(e ast.Expression, params map[string]bool) ast.Expression {
 	if e == nil {
 		return nil
+	}
+	// `$x.type` 在兼容函数体里没有调用点实参可查：用形参自己的声明类型
+	// 物化为字符串字面量；未知则 "unknown"。绝不能留成 C 的 `x.type`。
+	if name, ok := macroTypeQuery(e); ok {
+		typeName := "unknown"
+		if sym := cg.GetSymbol(name); sym != nil && sym.Type != "" {
+			typeName = normalizeMacroQueryType(sym.Type)
+		}
+		return &ast.StringLiteral{Value: typeName, Pos: e.GetPosition()}
 	}
 	if id, ok := e.(*ast.Identifier); ok && id.IsPrefixVar && params[id.Name] {
 		return &ast.Identifier{Name: id.Name, Pos: id.Pos}
