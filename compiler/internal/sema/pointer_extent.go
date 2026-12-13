@@ -252,19 +252,29 @@ func (sa *SemanticAnalyzer) checkPointerIndexBounds(expr *ast.IndexExpression) {
 	if ext <= 0 {
 		return
 	}
-	lit, ok := expr.Index.(*ast.IntegerLiteral)
-	if !ok {
+	// 索引取值：字面量直接可用；标识符则查常量传播表（i64 idx = N 的 N）。
+	// 两者都拿不到编译期常量 → 静默放行（运行期护栏兜底，见 codegen）。
+	var idxVal uint64
+	if lit, ok := expr.Index.(*ast.IntegerLiteral); ok {
+		idxVal = lit.Value
+	} else if idxID, ok := expr.Index.(*ast.Identifier); ok {
+		v, tracked := sa.constIntVals[idxID.Name]
+		if !tracked {
+			return
+		}
+		idxVal = v
+	} else {
 		return
 	}
 	if sa.varMayReallocToMallocLike(id.Name) {
 		return
 	}
-	if lit.Value >= 0 && uint64(lit.Value) < uint64(ext) {
+	if idxVal < uint64(ext) {
 		return
 	}
 	sa.errorCollector.AddSemanticError(
 		fmt.Sprintf("指针 '%s' 索引越界：index %d 超出分配容量 %d 个 %s 元素（%d 字节）",
-			id.Name, lit.Value, ext, base, ext*elemSize),
+			id.Name, idxVal, ext, base, ext*elemSize),
 		expr.Pos.Line, expr.Pos.Column,
 		"pointer_index_out_of_bounds",
 		"分配点容量由 malloc-like 调用的字节数换算（bytes/sizeof(elem)）；加大分配或改小索引",

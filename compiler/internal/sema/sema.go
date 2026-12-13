@@ -82,6 +82,14 @@ type SemanticAnalyzer struct {
 	pointerExtentsLocal  map[string]int
 	pointerExtentsGlobal map[string]int
 
+	// constIntVals 常量整数追踪（constant propagation）：局部变量名 → 编译期
+	// 已知的整数字面量值。仅在「声明即整数字面量」且此后未被任何赋值/取地址
+	// 触碰时有效；任何赋值（含复合赋值）或取地址都会删除该名字。函数作用域，
+	// 在 analyzeFunctionBody 开始时清空（与 pointerExtentsLocal 一致，防跨函数
+	// 同名污染）。用于把 p[idx] 中「先 i64 idx = N 再索引」的变量索引提升为
+	// 编译期常量，从而在 --release 下同样拦截越界（见 checkPointerIndexBounds）。
+	constIntVals map[string]uint64
+
 	// 前端严格化（redeclaration / missing_return）：块路径跟踪。
 	// Kaula 的 if/while/for 体不创建新符号表作用域（变量函数内全程可见），
 	// 仅靠符号表无法区分「同一可见作用域重复声明」（必须报错）和「兄弟控制流块
@@ -308,6 +316,7 @@ func NewSemanticAnalyzerWithConfig(configPath string, errorCollector *errors.Err
 		declBlocks:           make(map[string][]int),
 		pointerExtentsLocal:  make(map[string]int),
 		pointerExtentsGlobal: make(map[string]int),
+		constIntVals:         make(map[string]uint64),
 	}
 }
 
@@ -466,6 +475,7 @@ func (sa *SemanticAnalyzer) analyzeFunctionBody(stmt *ast.FunctionStatement) {
 	// 有界指针：清空局部容量表（防上一函数/类的同名局部污染；
 	// 全局表不受影响）
 	sa.pointerExtentsLocal = make(map[string]int)
+	sa.constIntVals = make(map[string]uint64)
 
 	oldFunction := sa.currentFunction
 	sa.currentFunction = stmt
@@ -1999,6 +2009,15 @@ func (sa *SemanticAnalyzer) analyzeVariableDeclaration(stmt *ast.VariableDeclara
 	// 1.5 有界指针：登记 malloc-like 常量分配的元素容量（pointer_extent.go）
 	sa.registerPointerExtentFromDecl(stmt)
 
+	// 常量传播：登记「整数类型 × 整数字面量」的编译期常量值。
+	// 仅声明即字面量才记录；此后任何赋值都会在 analyzeBinaryExpression
+	// 中删除该名字（宁可漏报不误报）。
+	if stmt.Value != nil {
+		if lit, ok := stmt.Value.(*ast.IntegerLiteral); ok && isIntegerType(stmt.Type) {
+			sa.constIntVals[stmt.Name] = lit.Value
+		}
+	}
+
 	// 2. 添加变量到符号表
 	// 前端严格化：同作用域重复声明（redeclaration），规则见 checkRedeclaration。
 	sa.checkRedeclaration(stmt.Name, stmt.Pos.Line, stmt.Pos.Column)
@@ -2196,6 +2215,11 @@ func (sa *SemanticAnalyzer) analyzeAutoDeclaration(stmt *ast.VariableDeclaration
 
 	// 分析表达式
 	sa.analyzeExpression(stmt.Value)
+
+	// 常量传播：auto 声明若右值是整数字面量则记录编译期常量值。
+	if lit, ok := stmt.Value.(*ast.IntegerLiteral); ok {
+		sa.constIntVals[stmt.Name] = lit.Value
+	}
 
 	// 推导类型
 	inferredType := sa.inferExpressionType(stmt.Value)
@@ -3866,6 +3890,9 @@ func (sa *SemanticAnalyzer) analyzeBinaryExpression(expr *ast.BinaryExpression) 
 	if isAssignmentOperator(expr.Operator) {
 		// 赋值左值: 标记写入但不标记读取(只写不读检测用)
 		if id, ok := expr.Left.(*ast.Identifier); ok {
+			// 常量传播：任何赋值（含复合赋值 += 等）都使该名字的编译期
+			// 常量值失效（保守：即便右侧仍是字面量也不更新，宁可漏报不误报）。
+			delete(sa.constIntVals, id.Name)
 			if sym := sa.symbolTable.GetSymbol(id.Name); sym != nil {
 				sym.Written = true
 				// 自己赋给自己 (clang -Wself-assign)
@@ -4048,6 +4075,13 @@ func (sa *SemanticAnalyzer) analyzeBinaryExpression(expr *ast.BinaryExpression) 
 func (sa *SemanticAnalyzer) analyzeUnaryExpression(expr *ast.UnaryExpression) {
 	if expr == nil {
 		return
+	}
+	// 常量传播：&x 取地址后，x 可能经指针被改写，编译期常量值不再可信，
+	// 删除以保守（宁可漏报不误报）。
+	if expr.Operator == "&" {
+		if id, ok := expr.Right.(*ast.Identifier); ok {
+			delete(sa.constIntVals, id.Name)
+		}
 	}
 	sa.analyzeExpression(expr.Right)
 }

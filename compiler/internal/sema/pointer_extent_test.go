@@ -108,3 +108,60 @@ func TestPointerBounds_ClassHandlesExempt(t *testing.T) {
 		t.Fatalf("class 句柄被误判为裸指针：%+v", ec.Errors())
 	}
 }
+
+// TestPointerBounds_ConstantPropagatedOOB 常量传播：先 i64 idx = 100 再用
+// p[idx] 索引，编译期应识别 idx 的常量值并报越界（--release 同样生效，
+// 这是编译期保证而非 debug 专属）。
+func TestPointerBounds_ConstantPropagatedOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 100\n" +
+		"    p[idx] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("常量传播后的越界索引必须报 pointer_index_out_of_bounds，实际错误：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ConstantPropagatedInBounds 常量传播的边界内索引不得误报。
+func TestPointerBounds_ConstantPropagatedInBounds(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 2\n" +
+		"    p[idx] = 7\n" +
+		"    std.io.println(p[idx])\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("常量传播的边界内索引被误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ConstantPropagatedReassignKills 常量传播遇重新赋值即失效：
+// idx 声明为 100 后被重新赋值，编译期不再用旧值检查（保守漏报不误报）。
+func TestPointerBounds_ConstantPropagatedReassignKills(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 100\n" +
+		"    idx = 2\n" +
+		"    p[idx] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("重新赋值后不得用旧常量值检查（误报）：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ConstantPropagatedAuto auto 声明 := 整数字面量同样参与传播。
+func TestPointerBounds_ConstantPropagatedAuto(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    idx := 100\n" +
+		"    p[idx] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("auto 声明的常量索引越界必须报错，实际：%+v", ec.Errors())
+	}
+}
