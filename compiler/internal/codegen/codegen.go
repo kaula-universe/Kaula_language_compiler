@@ -1630,6 +1630,16 @@ func (cg *CodeGenerator) IsAssignEscaped(name string) bool {
 	return cg.assignEscapedVars[name]
 }
 
+// UnmarkAssignEscaped 清除变量的逃逸标记。
+// 用于临时抑制某段代码的 per-object 回收后恢复原状：结构宏表达式在生成
+// statement expression 内部回收时，会把返回值引用的变量临时标成已逃逸，
+// 生成完回收代码后必须恢复，避免污染调用方后续的作用域判定。
+func (cg *CodeGenerator) UnmarkAssignEscaped(name string) {
+	if name != "" {
+		delete(cg.assignEscapedVars, name)
+	}
+}
+
 // === 结构化所有权基础层扩展（从 SOR 下移的能力）===
 
 // IsExternFunc 查询函数名是否为 extern 声明的函数

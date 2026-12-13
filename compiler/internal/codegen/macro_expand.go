@@ -583,7 +583,7 @@ func (sg *StatementGenerator) ruleMatches(e *ast.PrefixCallExpression, sig *Macr
 			// 求值仍会失败并走原 fallback，行为不变。
 			ev := sg.codegen.newConstEvaluator()
 			val, err := ev.Eval(value)
-				if err != nil || val == nil || val.String() != constraint.Value {
+			if err != nil || val == nil || val.String() != constraint.Value {
 				return false
 			}
 		}
@@ -715,20 +715,71 @@ func (sg *StatementGenerator) expandMacroExpression(e *ast.PrefixCallExpression)
 		return sg.codegen.expressionGenerator.GenerateExpression(lastExpr), true
 	}
 
-	// 多条语句：语句表达式里逐条生成，保证局部变量作用域封闭
+	// 多条语句：包成 GNU 语句表达式 `({ ... })`，整体是一个表达式，可参与
+	// 算术与实参传递。
+	//
+	// 语句表达式里的局部变量只在 `({ ... })` 内可见，因此这里必须建立独立的
+	// 符号作用域：若把宏局部变量登记进调用方作用域，调用方块尾的 per-object
+	// 回收会把 free 发射到表达式**外**，引用一个仅在表达式内存在的名字，
+	// C 端直接报未声明。回收同样必须在表达式内部完成，让宏内非逃逸对象在
+	// 表达式结束前归还，避免泄漏。
+	//
+	// 返回值是唯一例外：它逃逸给调用方持有者，不能在表达式内被回收，否则
+	// 调用方拿到已释放对象。做法与函数 return 路径一致——先用 __typeof__ 把
+	// 返回值求值提升到临时变量，再回收其余对象，最后返回该临时变量。
 	prevInFunction := sg.codegen.inFunctionBody
 	sg.codegen.inFunctionBody = false
-	code := "({ "
 	prevIndent := sg.codegen.indent
 	sg.codegen.indent = 0
-	for _, s := range exp.Stmts {
+
+	sg.codegen.EnterScope("macro_expr")
+
+	var b strings.Builder
+	b.WriteString("({ ")
+
+	// 最后一条语句提供返回值，单独按"提升 + 回收 + 返回"处理；其余语句照常生成。
+	for _, s := range exp.Stmts[:len(exp.Stmts)-1] {
 		gen := sg.codegen.generateStatement(s)
-		code += strings.TrimSpace(gen) + " "
+		b.WriteString(strings.TrimSpace(gen))
+		b.WriteString(" ")
 	}
+
+	retCode := sg.codegen.expressionGenerator.GenerateExpression(lastExpr)
+	sg.codegen.retHoistSeq++
+	retTemp := fmt.Sprintf("__kaula_macro_ret%d", sg.codegen.retHoistSeq)
+	b.WriteString("__typeof__(")
+	b.WriteString(retCode)
+	b.WriteString(") ")
+	b.WriteString(retTemp)
+	b.WriteString(" = ")
+	b.WriteString(retCode)
+	b.WriteString("; ")
+
+	// 只有"返回值就是某个局部变量本身"时，该变量的所有权才随返回值交给
+	// 调用方，必须从表达式内的回收中排除。若返回值是 q[0]、p+1 这类从局部
+	// 变量派生出的**值**，所有权仍在表达式内：值已被 __typeof__ 提升到临时
+	// 变量，局部变量应在返回前照常回收，否则会泄漏。
+	escapeVar := macroDirectLocal(lastExpr)
+	escapeMarked := escapeVar != "" &&
+		(sg.isPointerTyped(escapeVar) || sg.isStringTyped(escapeVar)) &&
+		!sg.codegen.IsAssignEscaped(escapeVar)
+	if escapeMarked {
+		sg.codegen.MarkAssignEscaped(escapeVar)
+	}
+
+	b.WriteString(strings.TrimSpace(sg.generateSurvivorFreeForScope()))
+	b.WriteString(" ")
+	b.WriteString(retTemp)
+	b.WriteString("; })")
+
+	if escapeMarked {
+		sg.codegen.UnmarkAssignEscaped(escapeVar)
+	}
+
+	sg.codegen.ExitScope()
 	sg.codegen.indent = prevIndent
 	sg.codegen.inFunctionBody = prevInFunction
-	code += "})"
-	return code, true
+	return b.String(), true
 }
 
 // macroRewriter 在克隆后的骨架上做参数替换、参数展开与调用体作用域处理
@@ -1807,6 +1858,30 @@ func macroValueExpression(stmt ast.Statement) (ast.Expression, error) {
 		return s.Source, nil
 	default:
 		return nil, fmt.Errorf("最后一个语句是 %s，它不产生值；请把要返回的表达式写在模板体末尾", describeMacroStmt(stmt))
+	}
+}
+
+// macroDirectLocal 剥离括号与显式转型后，若表达式就是单个标识符（局部变量），
+// 返回其名字；否则返回空串。
+//
+// 表达式宏的返回值有两种形态，所有权语义不同：
+//   - 直接是局部变量 `p`：p 的对象整体交给调用方，表达式内不得回收；
+//   - 从局部变量派生的值 `q[0]` / `p + 1`：值本身无所有权，局部变量仍应在
+//     表达式结束前回收。
+//
+// 这里只识别第一种，避免把第二种里被引用的变量误判成逃逸而泄漏。
+func macroDirectLocal(expr ast.Expression) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpression:
+			expr = e.Inner
+		case *ast.TypeCastExpression:
+			expr = e.Expression
+		case *ast.Identifier:
+			return e.Name
+		default:
+			return ""
+		}
 	}
 }
 

@@ -1,0 +1,29 @@
+// 表达式级结构宏：模板内局部变量参与 survivor 回收的边界用例。
+// 关注点：局部变量的回收必须留在语句表达式内部，返回值逃逸给调用方后
+// 不得在表达式内被释放，否则 C 端会出现未声明标识符或双重释放。
+
+import std.memory
+import std.io
+
+#[prefix]
+fn AllocZeroed(n: i64) -> i32* {
+    i32* p = as<i32*>(std.memory.kmm_v4_calloc($n, 4))
+    p
+}
+
+#[prefix]
+fn Pair(n: i64) -> i32* {
+    i32* q = as<i32*>(std.memory.kmm_v4_calloc($n, 4))
+    i32* p = as<i32*>(std.memory.kmm_v4_calloc($n, 4))
+    q[0] = 7
+    p
+}
+
+fn main() {
+    i32* a = @AllocZeroed(n = 16)
+    a[0] = 11
+    i32* b = @Pair(n = 16)
+    b[0] = 22
+    std.io.println(a[0])
+    std.io.println(b[0])
+}
