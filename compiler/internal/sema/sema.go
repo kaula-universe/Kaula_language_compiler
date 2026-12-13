@@ -2606,8 +2606,12 @@ func (sa *SemanticAnalyzer) analyzeIfStatement(stmt *ast.IfStatement) {
 	snap := sa.snapshotNullChecked()
 	// 2. 从条件中提取 then/else 分支应标记的变量
 	thenChecked, elseChecked := sa.extractNullConditions(stmt.Condition)
+	// 值域分析：从条件提取 then/else 分支的区间收缩（快照用于分支后恢复）
+	ivSnap := sa.snapshotVarIntervals()
+	thenIv, elseIv := sa.extractIntervalConditions(stmt.Condition)
 	// 3. 应用 then 标记，分析 then 体，记录 then 结束时的状态
 	sa.applyNullChecked(thenChecked)
+	sa.applyIntervalConditions(thenIv)
 	sa.pushBlock() // if then 体：块路径跟踪（redeclaration 区分用）
 	for _, bodyStmt := range stmt.Body {
 		sa.analyzeStatement(bodyStmt)
@@ -2616,8 +2620,10 @@ func (sa *SemanticAnalyzer) analyzeIfStatement(stmt *ast.IfStatement) {
 	thenState := sa.collectNullChecked()
 	// 4. 恢复快照，应用 else 标记，分析 else 体，记录 else 结束时的状态
 	sa.restoreNullChecked(snap)
+	sa.restoreVarIntervals(ivSnap)
 	hasElse := len(stmt.Else) > 0
 	sa.applyNullChecked(elseChecked)
+	sa.applyIntervalConditions(elseIv)
 	sa.pushBlock() // if else 体：块路径跟踪（redeclaration 区分用）
 	for _, elseStmt := range stmt.Else {
 		// else-if 嵌套: 作为链的一部分, 跳过独立检测
@@ -2632,6 +2638,7 @@ func (sa *SemanticAnalyzer) analyzeIfStatement(stmt *ast.IfStatement) {
 	}
 	elseState := sa.collectNullChecked()
 	sa.popBlock()
+	sa.restoreVarIntervals(ivSnap)
 	// 5. 恢复快照，合并状态
 	//    - 提前返回优化：如果 then 分支以 return 结束，则 if 后的代码一定在 else 路径上，
 	//      无 else 时应用 else 标记，有 else 时直接用 elseState
@@ -2921,12 +2928,17 @@ func (sa *SemanticAnalyzer) analyzeWhileStatement(stmt *ast.WhileStatement) {
 	snap := sa.snapshotNullChecked()
 	thenChecked, _ := sa.extractNullConditions(stmt.Condition)
 	sa.applyNullChecked(thenChecked)
+	// 值域分析：循环条件为真时收缩区间，循环后恢复（循环可能不执行）
+	ivSnap := sa.snapshotVarIntervals()
+	thenIv, _ := sa.extractIntervalConditions(stmt.Condition)
+	sa.applyIntervalConditions(thenIv)
 	sa.pushBlock() // while 体：块路径跟踪（redeclaration 区分用）
 	for _, bodyStmt := range stmt.Body {
 		sa.analyzeStatement(bodyStmt)
 	}
 	sa.popBlock()
 	sa.restoreNullChecked(snap)
+	sa.restoreVarIntervals(ivSnap)
 }
 
 // validateCondition 校验 if/while 条件的合法性。
@@ -3069,12 +3081,18 @@ func (sa *SemanticAnalyzer) analyzeForInStatement(stmt *ast.ForInStatement) {
 	}
 	// 路径敏感空安全：for-in 循环体可能不执行，循环体内的标记不应带到循环后
 	snap := sa.snapshotNullChecked()
+	// 值域分析：range(...) 循环变量在循环体内的编译期区间可证
+	ivSnap := sa.snapshotVarIntervals()
+	if rv, ok := sa.rangeVariableInterval(stmt.Iterable); ok && stmt.Variable != nil {
+		sa.varIntervals[stmt.Variable.Name] = rv
+	}
 	sa.pushBlock() // for-in 体：块路径跟踪（redeclaration 区分用）
 	for _, bodyStmt := range stmt.Body {
 		sa.analyzeStatement(bodyStmt)
 	}
 	sa.popBlock()
 	sa.restoreNullChecked(snap)
+	sa.restoreVarIntervals(ivSnap)
 }
 
 // isRangeCallExpr 判断表达式是否为 range(...) 调用

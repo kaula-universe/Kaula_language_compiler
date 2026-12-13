@@ -230,3 +230,121 @@ func TestPointerBounds_CrossBoundaryNoFalsePositive(t *testing.T) {
 		t.Fatalf("跨边界区间不得误报：%+v", ec.Errors())
 	}
 }
+
+// TestPointerBounds_ExtentAlias 别名继承：i32* q = p 后 q[100] 应继承 p 的容量并报越界。
+func TestPointerBounds_ExtentAlias(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i32* q = p\n" +
+		"    q[100] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("别名继承后越界必须报错，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_BitwiseMask 位与掩码 idx&3 收紧到 [0,3]，容量 4 内不误报。
+func TestPointerBounds_BitwiseMask(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 10\n" +
+		"    p[idx & 3] = 7\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("idx&3 边界内不得误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_IfElseNarrow 路径敏感收缩：idx=100 的 else 分支越界必须报。
+func TestPointerBounds_IfElseNarrow(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 100\n" +
+		"    if idx < 4 {\n" +
+		"        p[idx] = 1\n" +
+		"    } else {\n" +
+		"        p[idx] = 2\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("else 分支越界必须报错，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_DeadBranchNoFalsePositive 不可达分支不误报：idx=3 的 else 分支收缩后为空。
+func TestPointerBounds_DeadBranchNoFalsePositive(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 3\n" +
+		"    if idx < 4 {\n" +
+		"        p[idx] = 1\n" +
+		"    } else {\n" +
+		"        p[idx] = 2\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("不可达分支不得误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ForInRangeOOB range(4,10) 循环变量区间 [4,9] 起点越界必须报。
+func TestPointerBounds_ForInRangeOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    for i in range(4, 10) {\n" +
+		"        p[i] = i\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("range 循环变量越界必须报错，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ForInRangeNeg range(-3,-1) 负数区间必须报越界。
+func TestPointerBounds_ForInRangeNeg(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    for i in range(-3, -1) {\n" +
+		"        p[i] = i\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("range 负数循环变量必须报越界，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ForInRangeSafe range(4) 循环变量 [0,3] 边界内不误报。
+func TestPointerBounds_ForInRangeSafe(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    for i in range(4) {\n" +
+		"        p[i] = i\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("range(4) 边界内不得误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_RangeIfCombo range(100)+if i<4 组合收缩后安全，不误报。
+func TestPointerBounds_RangeIfCombo(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    for i in range(100) {\n" +
+		"        if i < 4 {\n" +
+		"            p[i] = i\n" +
+		"        }\n" +
+		"    }\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("range+if 收缩后不得误报：%+v", ec.Errors())
+	}
+}

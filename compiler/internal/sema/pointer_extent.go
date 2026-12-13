@@ -70,6 +70,24 @@ func rawPointerElemBase(t string) (string, bool) {
 	return base, true
 }
 
+// aliasSourceName 若 expr 是「标识符」（可被 as<T>()/括号包裹），返回该
+// 标识符名；否则返回 false。用于 i32* q = p 的 extent 别名继承。
+func aliasSourceName(expr ast.Expression) (string, bool) {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpression:
+			expr = e.Inner
+		case *ast.TypeCastExpression:
+			expr = e.Expression
+		case *ast.Identifier:
+			return e.Name, true
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
 // unwrapMallocLike 穿透 as<T>() / 括号包装，取出 malloc 类调用表达式。
 func unwrapMallocLike(expr ast.Expression) *ast.CallExpression {
 	for expr != nil {
@@ -149,6 +167,19 @@ func (sa *SemanticAnalyzer) registerPointerExtentFromDecl(stmt *ast.VariableDecl
 	}
 	bytes := sa.mallocLikeConstantBytes(stmt.Value)
 	if bytes <= 0 || bytes%elemSize != 0 {
+		// 别名传播：i32* q = p / q = as<i32*>(p)，继承 p 的元素容量。
+		// 若来源 p 在函数内被 malloc-like 重新赋值，容量随赋值变化、
+		// 静态不可证，则不继承（保守漏报不误报）。
+		if srcName, ok := aliasSourceName(stmt.Value); ok {
+			if srcExt := sa.pointerExtentFor(srcName); srcExt > 0 &&
+				!sa.varMayReallocToMallocLike(srcName) {
+				if sa.variableDeclScope() == "global" {
+					sa.pointerExtentsGlobal[stmt.Name] = srcExt
+				} else {
+					sa.pointerExtentsLocal[stmt.Name] = srcExt
+				}
+			}
+		}
 		return
 	}
 	ext := bytes / elemSize
@@ -368,6 +399,192 @@ func (sa *SemanticAnalyzer) intervalOfBinary(e *ast.BinaryExpression) (intInterv
 			return intInterval{-(m - 1), m - 1}, true
 		}
 		return intInterval{}, false
+	case "&":
+		// 位与掩码：x & mask（mask 为常量非负）结果落在 [0, mask]。
+		// 仅当左区间非负才成立（负数按位与结果仍可能为负，保守放弃）。
+		if r.lo == r.hi && r.lo >= 0 && l.lo >= 0 {
+			return intInterval{0, r.lo}, true
+		}
+		return intInterval{}, false
+	}
+	return intInterval{}, false
+}
+
+// intersect 两个区间的交集；为空返回 ok=false。
+func (a intInterval) intersect(b intInterval) (intInterval, bool) {
+	lo := a.lo
+	if b.lo > lo {
+		lo = b.lo
+	}
+	hi := a.hi
+	if b.hi < hi {
+		hi = b.hi
+	}
+	if lo > hi {
+		return intInterval{}, false
+	}
+	return intInterval{lo, hi}, true
+}
+
+// snapshotVarIntervals 浅拷贝当前值域表（条件收缩前的快照）。
+func (sa *SemanticAnalyzer) snapshotVarIntervals() map[string]intInterval {
+	snap := make(map[string]intInterval, len(sa.varIntervals))
+	for k, v := range sa.varIntervals {
+		snap[k] = v
+	}
+	return snap
+}
+
+// restoreVarIntervals 用快照整体恢复值域表。
+func (sa *SemanticAnalyzer) restoreVarIntervals(snap map[string]intInterval) {
+	sa.varIntervals = make(map[string]intInterval, len(snap))
+	for k, v := range snap {
+		sa.varIntervals[k] = v
+	}
+}
+
+// applyIntervalConditions 将分支约束收缩到值域表：
+//   - 变量已有区间 → 取交集；交集为空 → 分支不可达，删除该变量（放行）；
+//   - 变量无区间   → 用约束构造单侧区间（另一端用 Min/MaxInt64 表示无界）。
+//
+// 只收紧、绝不扩大（宁可漏报不误报）。
+func (sa *SemanticAnalyzer) applyIntervalConditions(conds map[string]intInterval) {
+	for name, c := range conds {
+		cur, ok := sa.varIntervals[name]
+		if !ok {
+			sa.varIntervals[name] = c
+			continue
+		}
+		if iv, ok := cur.intersect(c); ok {
+			sa.varIntervals[name] = iv
+		} else {
+			// 交集为空：分支不可达，删除以放行（避免死代码误报）
+			delete(sa.varIntervals, name)
+		}
+	}
+}
+
+// extractIntervalConditions 从布尔条件提取 then/else 分支的变量区间收缩。
+// 仅处理「变量 比较 常量」与「常量 比较 变量」的单个比较（不含 &&/||）。
+// 返回 then 分支收缩、else 分支收缩（else 即条件取反后的区间）。
+func (sa *SemanticAnalyzer) extractIntervalConditions(cond ast.Expression) (map[string]intInterval, map[string]intInterval) {
+	then := map[string]intInterval{}
+	els := map[string]intInterval{}
+	bin, ok := cond.(*ast.BinaryExpression)
+	if !ok {
+		return then, els
+	}
+	// 提取「标识符」与「常量」两侧；常量用区间收紧必须 lo==hi。
+	var idName string
+	var c intInterval
+	var idLeft bool // id 在左操作数
+	if lid, ok := bin.Left.(*ast.Identifier); ok {
+		if civ, ok := sa.intervalOf(bin.Right); ok && civ.lo == civ.hi {
+			idName, c, idLeft = lid.Name, civ, true
+		}
+	} else if rid, ok := bin.Right.(*ast.Identifier); ok {
+		if civ, ok := sa.intervalOf(bin.Left); ok && civ.lo == civ.hi {
+			idName, c, idLeft = rid.Name, civ, false
+		}
+	}
+	if idName == "" {
+		return then, els
+	}
+	n := c.lo
+	// 统一为「id 与 n」的比较，按 id 在左/右规整 operator。
+	op := bin.Operator
+	if !idLeft {
+		// 常量在左：翻转方向（N < id 等价 id > N）
+		switch op {
+		case "<":
+			op = ">"
+		case "<=":
+			op = ">="
+		case ">":
+			op = "<"
+		case ">=":
+			op = "<="
+		}
+	}
+	switch op {
+	case "<": // id < n → then hi=n-1；else lo=n
+		if hi, ok := subI64(n, 1); ok {
+			then[idName] = intInterval{math.MinInt64, hi}
+			els[idName] = intInterval{n, math.MaxInt64}
+		}
+	case "<=": // id <= n → then hi=n；else lo=n+1
+		if lo, ok := addI64(n, 1); ok {
+			then[idName] = intInterval{math.MinInt64, n}
+			els[idName] = intInterval{lo, math.MaxInt64}
+		}
+	case ">": // id > n → then lo=n+1；else hi=n
+		if lo, ok := addI64(n, 1); ok {
+			then[idName] = intInterval{lo, math.MaxInt64}
+			els[idName] = intInterval{math.MinInt64, n}
+		}
+	case ">=": // id >= n → then lo=n；else hi=n-1
+		if hi, ok := subI64(n, 1); ok {
+			then[idName] = intInterval{n, math.MaxInt64}
+			els[idName] = intInterval{math.MinInt64, hi}
+		}
+	}
+	return then, els
+}
+
+// rangeVariableInterval 求 for..in range(...) 循环变量的编译期区间。
+// range(N) → [0, N)；range(s, e) → [s, e)；range(s, e, step) 步长可负。
+// 仅 start/end/step 均为编译期常量时返回 ok=true。
+func (sa *SemanticAnalyzer) rangeVariableInterval(iterable ast.Expression) (intInterval, bool) {
+	call, ok := iterable.(*ast.CallExpression)
+	if !ok {
+		return intInterval{}, false
+	}
+	id, ok := call.Function.(*ast.Identifier)
+	if !ok || id.Name != "range" {
+		return intInterval{}, false
+	}
+	constOf := func(e ast.Expression) (int64, bool) {
+		iv, ok := sa.intervalOf(e)
+		if !ok || iv.lo != iv.hi {
+			return 0, false
+		}
+		return iv.lo, true
+	}
+	switch len(call.Args) {
+	case 1: // range(N)
+		end, ok := constOf(call.Args[0])
+		if !ok || end <= 0 || end == math.MinInt64 {
+			return intInterval{}, false
+		}
+		return intInterval{0, end - 1}, true
+	case 2, 3: // range(s, e[, step])
+		start, ok := constOf(call.Args[0])
+		if !ok || start == math.MinInt64 {
+			return intInterval{}, false
+		}
+		end, ok := constOf(call.Args[1])
+		if !ok || end == math.MinInt64 {
+			return intInterval{}, false
+		}
+		step := int64(1)
+		if len(call.Args) == 3 {
+			s, ok := constOf(call.Args[2])
+			if !ok || s == 0 {
+				return intInterval{}, false
+			}
+			step = s
+		}
+		if step > 0 {
+			if start >= end {
+				return intInterval{}, false // 空区间
+			}
+			return intInterval{start, end - 1}, true
+		}
+		// step < 0：倒序 [end+1, start]
+		if start <= end {
+			return intInterval{}, false
+		}
+		return intInterval{end + 1, start}, true
 	}
 	return intInterval{}, false
 }
