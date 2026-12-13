@@ -46,8 +46,8 @@ p[5] = 1                                          // 5 < 16 字节？越界无�
    已登记**常量**容量（malloc-like 常量字节数 ÷ 元素大小）；
 2. 索引是**字面量**，或「声明即整数表达式、此后未被赋值/取地址」的
    整型变量（**值域分析**推导编译期区间，见下）；
-3. 该变量在函数体内**没有 malloc-like 重新赋值**（反射扫描——容量随
-   赋值变化则静态不可证）。
+3. 该变量在函数体内**没有 malloc-like 重新赋值或 libc realloc 重赋值**
+   （反射扫描——容量随赋值变化则静态不可证）。
 
 越界 → `pointer_index_out_of_bounds` 编译错误：
 
@@ -61,6 +61,13 @@ p[5] = 1                                          // 5 < 16 字节？越界无�
 指针 `p` 的元素容量，因此 `q[100]` 同样在编译期被拦截；若源指针在
 函数内被 malloc-like 重新赋值（容量随赋值变化、静态不可证），则不
 继承（保守漏报不误报）。
+
+**libc realloc 容量失效**：`realloc(ptr, size)` 是双参、首参是旧指针
+而非大小，故**不进入** malloc-like 容量来源集合（该集合契约是「首参
+即大小」）；但 `p = realloc(p, N)` 会改变容量（缩/扩均可能、size 可能
+为变量），属于「容量失效」信号——命中后跳过该变量的编译期检查（运行
+期护栏仍按赋值跟踪兜底）。realloc **他人**（`q = realloc(q, N)`）不
+影响 `p` 的 extent。
 
 **值域分析（interval / constant propagation）**：除字面量外，编译器
 还会把索引推导为编译期整数区间 `[lo, hi]`，凡能证明「确定越界」的
@@ -248,11 +255,11 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 
 ## 6. 验证
 
-- Go 单测 24 项（编译期 OOB/放行/重分配跳过/class 豁免；常量传播 OOB/
+- Go 单测 26 项（编译期 OOB/放行/重分配跳过/class 豁免；常量传播 OOB/
   传播边界内/传播重赋值失效/传播 auto 声明；负数索引/变量负数/算术区间
   OOB/取模收紧/跨边界放行；extent 别名继承/位与掩码/if-else 收缩/死分支
-  不误报/range 循环变量 OOB·负数·安全·if 组合；debug 发射/release 零发射/
-  容量换算）+ 扩展实测。
+  不误报/range 循环变量 OOB·负数·安全·if 组合；realloc 容量失效/realloc
+  他人不失效；debug 发射/release 零发射/容量换算）+ 扩展实测。
 - 语料：`test/pointer_bounds_safety.kl`（双模式）、
   `test/errors/p10_pointer_oob.kl`（负向 expect-fail）。
 - 全量回归：150/150（双模式）——现有语料零破坏，无误报。

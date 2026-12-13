@@ -348,3 +348,33 @@ func TestPointerBounds_RangeIfCombo(t *testing.T) {
 		t.Fatalf("range+if 收缩后不得误报：%+v", ec.Errors())
 	}
 }
+
+// TestPointerBounds_ReallocInvalidatesExtent libc realloc（双参）不属于
+// malloc-like 容量来源，但会使容量静态不可证：p = realloc(p, 64) 后
+// 编译期不得再用旧 extent 检查（宁可漏报不误报）。
+func TestPointerBounds_ReallocInvalidatesExtent(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    p = realloc(p, 64)\n" +
+		"    p[100] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("realloc 重赋值后不得用旧容量检查（误报）：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ReallocOtherVarNoEffect realloc 别的指针不影响 p 的
+// extent——p 仍按原始容量检查。
+func TestPointerBounds_ReallocOtherVarNoEffect(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i32* q = as<i32*>(std.memory.kmm_v4_alloc(64))\n" +
+		"    q = realloc(q, 128)\n" +
+		"    p[100] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("realloc 他人不影响 p，p[100] 越界必须报：%+v", ec.Errors())
+	}
+}

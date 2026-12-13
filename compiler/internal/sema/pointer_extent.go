@@ -115,6 +115,36 @@ func unwrapMallocLike(expr ast.Expression) *ast.CallExpression {
 	return nil
 }
 
+// isReallocCall 检测表达式是否为 libc realloc 调用（穿透 as<T>()/括号）。
+//
+// realloc 是双参（ptr, size），首参是旧指针而非大小，故**不进入**
+// semaMallocLikeSet（该集合契约是「首参即大小」，见 mallocLikeConstantBytes）。
+// 但 realloc 会改变指针容量（缩/扩均可能，size 可能为变量 → 静态不可证），
+// 因此它属于「容量失效」信号而非「容量来源」：p = realloc(p, N) 后 p 的
+// 编译期 extent 不再可信，须跳过静态检查（运行期护栏仍按赋值跟踪兜底）。
+func isReallocCall(expr ast.Expression) bool {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpression:
+			expr = e.Inner
+		case *ast.TypeCastExpression:
+			expr = e.Expression
+		case *ast.CallExpression:
+			fnName := ""
+			switch f := e.Function.(type) {
+			case *ast.Identifier:
+				fnName = f.Name
+			case *ast.MemberAccessExpression:
+				fnName = f.Member
+			}
+			return fnName == "realloc"
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // mallocLikeConstantBytes 提取 malloc 类调用的常量字节数（0 = 未知）。
 // 支持：单参函数的字面量 / sizeof(标量)；kmm_v4_calloc(n, size) 双参乘积。
 func (sa *SemanticAnalyzer) mallocLikeConstantBytes(expr ast.Expression) int {
@@ -202,7 +232,8 @@ func (sa *SemanticAnalyzer) pointerExtentFor(name string) int {
 }
 
 // varMayReallocToMallocLike 反射扫描当前函数体：变量 name 是否存在
-// malloc-like 重新赋值（p = kmm_v4_alloc(...) / p = as<T*>(alloc(...))）。
+// 容量失效式重赋值——malloc-like 重新赋值（p = kmm_v4_alloc(...) /
+// p = as<T*>(alloc(...))）或 libc realloc（p = realloc(p, N)）。
 // 命中则容量随赋值变化，编译期静态不可证 → 跳过该变量的编译期检查
 // （运行期护栏由 codegen 按赋值顺序动态跟踪，仍能兜底）。
 func (sa *SemanticAnalyzer) varMayReallocToMallocLike(name string) bool {
@@ -234,7 +265,8 @@ func scanMallocReassign(v reflect.Value, name string, hazard *bool) {
 		if bin, ok := v.Interface().(*ast.BinaryExpression); ok {
 			if bin.Operator == "=" || bin.Operator == "ASSIGN" {
 				if id, ok := bin.Left.(*ast.Identifier); ok && id.Name == name {
-					if unwrapMallocLike(bin.Right) != nil {
+					// malloc-like 重分配 或 realloc（双参，容量失效而非来源）
+					if unwrapMallocLike(bin.Right) != nil || isReallocCall(bin.Right) {
 						*hazard = true
 						return
 					}
