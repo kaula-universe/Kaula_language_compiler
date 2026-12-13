@@ -165,3 +165,68 @@ func TestPointerBounds_ConstantPropagatedAuto(t *testing.T) {
 		t.Fatalf("auto 声明的常量索引越界必须报错，实际：%+v", ec.Errors())
 	}
 }
+
+// TestPointerBounds_NegativeIndex 负数索引（字面量 -1）必须在编译期报越界。
+func TestPointerBounds_NegativeIndex(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    p[-1] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("负数索引必须报越界，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_NegativeIndexViaVar 负数索引经变量传播同样报越界。
+func TestPointerBounds_NegativeIndexViaVar(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = -1\n" +
+		"    p[idx] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("负数索引经变量传播必须报越界，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ArithmeticOOB 常量算术（100 + 1）推导区间后报越界。
+func TestPointerBounds_ArithmeticOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 idx = 100 + 1\n" +
+		"    p[idx] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("常量算术越界必须报错，实际：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_ModuloInBounds 取模按除数收紧到 [0,m-1]，边界内不误报。
+func TestPointerBounds_ModuloInBounds(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 n = 10\n" +
+		"    p[n % 4] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("n%%4 边界内不得误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_CrossBoundaryNoFalsePositive 区间跨边界（n%8 → [0,7] 覆盖
+// 容量 4 又超出）无法静态确定，必须放行而非误报。
+func TestPointerBounds_CrossBoundaryNoFalsePositive(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n" +
+		"    i64 n = 10\n" +
+		"    p[n % 8] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("跨边界区间不得误报：%+v", ec.Errors())
+	}
+}

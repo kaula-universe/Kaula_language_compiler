@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 
@@ -224,6 +225,153 @@ func scanMallocReassign(v reflect.Value, name string, hazard *bool) {
 	}
 }
 
+// ==== 值域分析（interval / constant propagation）====
+//
+// 把 p[idx] 的索引 idx 推导为编译期可证的整数区间 [lo, hi]，使 --release
+// 下同样拦截「变量索引」越界（不只字面量 p[100]），并补上负数索引。
+//
+// 覆盖：字面量（含 -N）、整型变量（varIntervals）、括号、+、-、*、
+// %（按除数收紧）。除法/类型转换/函数调用等返回 unknown（放行）。
+//
+// 保守正确性：所有算术做 int64 溢出检测，溢出即 unknown；区间跨边界
+// （如 [0,100] 覆盖 [0,4) 又超出）一律放行——宁可漏报，绝不误报。
+
+// intInterval 编译期整数区间 [lo, hi]（含端点）。
+type intInterval struct {
+	lo int64
+	hi int64
+}
+
+// addI64/subI64/mulI64 溢出安全算术：任一溢出返回 ok=false。
+func addI64(a, b int64) (int64, bool) {
+	s := a + b
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return s, true
+}
+
+func subI64(a, b int64) (int64, bool) {
+	if b == math.MinInt64 {
+		return 0, false // -MinInt64 溢出
+	}
+	return addI64(a, -b)
+}
+
+func mulI64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == math.MinInt64 || b == math.MinInt64 {
+		return 0, false // 保守：MinInt64 乘法易溢出，证不出即放行
+	}
+	r := a * b
+	if r/b != a {
+		return 0, false
+	}
+	return r, true
+}
+
+// intervalOf 递归推导表达式的编译期整数区间；拿不到返回 ok=false。
+func (sa *SemanticAnalyzer) intervalOf(expr ast.Expression) (intInterval, bool) {
+	switch e := expr.(type) {
+	case *ast.IntegerLiteral:
+		if e.Value > math.MaxInt64 {
+			return intInterval{}, false
+		}
+		v := int64(e.Value)
+		return intInterval{v, v}, true
+	case *ast.ParenExpression:
+		return sa.intervalOf(e.Inner)
+	case *ast.Identifier:
+		if iv, ok := sa.varIntervals[e.Name]; ok {
+			return iv, true
+		}
+		return intInterval{}, false
+	case *ast.UnaryExpression:
+		switch e.Operator {
+		case "-":
+			in, ok := sa.intervalOf(e.Right)
+			if !ok || in.lo == math.MinInt64 {
+				return intInterval{}, false
+			}
+			lo, ok1 := subI64(0, in.hi)
+			hi, ok2 := subI64(0, in.lo)
+			if !ok1 || !ok2 {
+				return intInterval{}, false
+			}
+			return intInterval{lo, hi}, true
+		case "+":
+			return sa.intervalOf(e.Right)
+		}
+		return intInterval{}, false
+	case *ast.BinaryExpression:
+		return sa.intervalOfBinary(e)
+	}
+	return intInterval{}, false
+}
+
+// intervalOfBinary 二元运算的区间推导（保守，溢出/不支持即 unknown）。
+func (sa *SemanticAnalyzer) intervalOfBinary(e *ast.BinaryExpression) (intInterval, bool) {
+	l, ok := sa.intervalOf(e.Left)
+	if !ok {
+		return intInterval{}, false
+	}
+	r, ok := sa.intervalOf(e.Right)
+	if !ok {
+		return intInterval{}, false
+	}
+	switch e.Operator {
+	case "+":
+		lo, ok1 := addI64(l.lo, r.lo)
+		hi, ok2 := addI64(l.hi, r.hi)
+		if !ok1 || !ok2 {
+			return intInterval{}, false
+		}
+		return intInterval{lo, hi}, true
+	case "-":
+		lo, ok1 := subI64(l.lo, r.hi)
+		hi, ok2 := subI64(l.hi, r.lo)
+		if !ok1 || !ok2 {
+			return intInterval{}, false
+		}
+		return intInterval{lo, hi}, true
+	case "*":
+		var lo, hi int64
+		first := true
+		for _, a := range [2]int64{l.lo, l.hi} {
+			for _, b := range [2]int64{r.lo, r.hi} {
+				p, ok := mulI64(a, b)
+				if !ok {
+					return intInterval{}, false
+				}
+				if first {
+					lo, hi, first = p, p, false
+				} else {
+					if p < lo {
+						lo = p
+					}
+					if p > hi {
+						hi = p
+					}
+				}
+			}
+		}
+		return intInterval{lo, hi}, true
+	case "%":
+		// 取模：结果绝对值 < |除数|。仅除数为常量正数时收紧。
+		if r.lo == r.hi && r.lo > 0 {
+			m := r.lo
+			if l.lo >= 0 {
+				return intInterval{0, m - 1}, true
+			}
+			return intInterval{-(m - 1), m - 1}, true
+		}
+		return intInterval{}, false
+	}
+	return intInterval{}, false
+}
+
 // checkPointerIndexBounds 有界指针的编译期边界验证（analyzeIndexExpression 调用点）。
 // 全部条件都满足才验证：标识符对象 + 标量基指针 + 已登记常量容量 +
 // 字面量索引 + 函数内无 malloc-like 重新赋值。任一不满足 → 静默放行
@@ -252,31 +400,42 @@ func (sa *SemanticAnalyzer) checkPointerIndexBounds(expr *ast.IndexExpression) {
 	if ext <= 0 {
 		return
 	}
-	// 索引取值：字面量直接可用；标识符则查常量传播表（i64 idx = N 的 N）。
-	// 两者都拿不到编译期常量 → 静默放行（运行期护栏兜底，见 codegen）。
-	var idxVal uint64
-	if lit, ok := expr.Index.(*ast.IntegerLiteral); ok {
-		idxVal = lit.Value
-	} else if idxID, ok := expr.Index.(*ast.Identifier); ok {
-		v, tracked := sa.constIntVals[idxID.Name]
-		if !tracked {
-			return
-		}
-		idxVal = v
-	} else {
+	// 索引取值：值域分析推导编译期区间 [lo, hi]；拿不到 → 静默放行
+	// （运行期护栏兜底，见 codegen）。
+	iv, ok := sa.intervalOf(expr.Index)
+	if !ok {
 		return
 	}
 	if sa.varMayReallocToMallocLike(id.Name) {
 		return
 	}
-	if idxVal < uint64(ext) {
+	// 区间判定：
+	//   [0, hi<ext) → 可证安全，放行
+	//   hi < 0      → 负数索引，一定越界
+	//   lo >= ext   → 下界已超容量，一定越界
+	//   其余（跨边界）→ 无法静态确定，放行（保守漏报不误报）
+	if iv.lo >= 0 && iv.hi < int64(ext) {
 		return
 	}
-	sa.errorCollector.AddSemanticError(
-		fmt.Sprintf("指针 '%s' 索引越界：index %d 超出分配容量 %d 个 %s 元素（%d 字节）",
-			id.Name, idxVal, ext, base, ext*elemSize),
-		expr.Pos.Line, expr.Pos.Column,
-		"pointer_index_out_of_bounds",
-		"分配点容量由 malloc-like 调用的字节数换算（bytes/sizeof(elem)）；加大分配或改小索引",
-	)
+	if iv.hi < 0 {
+		sa.errorCollector.AddSemanticError(
+			fmt.Sprintf("指针 '%s' 索引越界：index 区间 [%d,%d] 为负（数组索引从 0 开始）",
+				id.Name, iv.lo, iv.hi),
+			expr.Pos.Line, expr.Pos.Column,
+			"pointer_index_out_of_bounds",
+			"负数索引一定越界；改用非负索引",
+		)
+		return
+	}
+	if iv.lo >= int64(ext) {
+		sa.errorCollector.AddSemanticError(
+			fmt.Sprintf("指针 '%s' 索引越界：index 区间 [%d,%d] 超出分配容量 %d 个 %s 元素（%d 字节）",
+				id.Name, iv.lo, iv.hi, ext, base, ext*elemSize),
+			expr.Pos.Line, expr.Pos.Column,
+			"pointer_index_out_of_bounds",
+			"分配点容量由 malloc-like 调用的字节数换算（bytes/sizeof(elem)）；加大分配或改小索引",
+		)
+		return
+	}
+	// 跨边界：无法确定，放行
 }
