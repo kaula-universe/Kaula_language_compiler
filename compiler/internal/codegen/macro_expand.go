@@ -897,11 +897,16 @@ func (r *macroRewriter) rewriteStmt(s ast.Statement) ast.Statement {
 // rewriteTreeStmt / rewriteTreeExpr：tree 体专用改写。
 //
 // KBUG_TREE_BODY_BARE_PARAM：模板体里对**已声明宏参数**的裸名引用
-// （不带 `$`，如 tree 体里的 `n * 2`、`n = n - 1`）此前不做参数绑定——
-// `$参数` 才会被替换。调用点内联展开时这些裸名原样落进 C，外层恰好
-// 没有同名变量就直接崩 clang（`m * 2;` → unary '*'）。
+// （不带 `$`，如 tree 体里的 `n * 2`、`n = n - 1`）此前不做参数绑定，
+// 只有 `$参数` 才会被替换。调用点内联展开时这些裸名原样落进 C，外层
+// 恰好没有同名变量就直接崩 clang（`m * 2;` → unary '*'）。
 // 而函数形态（跨文件复用的 `void draw(int64_t n)`）里裸参数名天然就是
 // 形参，语义应当一致：tree 体内引用已声明的宏参数 = 参数绑定。
+//
+// 注意：`$n` 与裸名 `n` 必须走同一套参数表绑定。此前 rewriteTreeExpr
+// 用 `!id.IsPrefixVar` 把 `$n` 挡在门外，tree 体里 `$n * 2` 会原样落进
+// C（`n * 2;`），gcc 报 unknown type name 'n'。去掉该条件后，两种写法
+// 在 tree 体内语义一致（与文档「两种等价写法」一致）。
 //
 // 模板本地变量在第 3 步已被 alpha 重命名（__kaula_m*），不会与此处
 // 的参数名碰撞；直引（跨域引用）由第 5 步 Frees 与 codegen 侧的
@@ -933,7 +938,7 @@ func (r *macroRewriter) rewriteTreeExpr(e ast.Expression) (result ast.Expression
 	if name, isTypeQuery := macroTypeQuery(e); isTypeQuery {
 		return r.expandTypeQuery(name, e.GetPosition())
 	}
-	if id, ok := e.(*ast.Identifier); ok && !id.IsPrefixVar {
+	if id, ok := e.(*ast.Identifier); ok {
 		if bound, hasParam := r.exp.Params[id.Name]; hasParam && bound != nil {
 			clone := astutil.CloneExpression(bound)
 			clone.SetPosition(id.Pos)
