@@ -10,6 +10,23 @@
 ## [Unreleased]
 
 ### Fixed
+- **泛型嵌套类型替换（修复泛型函数形参/返回类型里的类型参数不替换）**：
+  此前 sema 只对裸 `T` 形参放行（isTypeParameterName 分支），形如
+  `Pair<T>`/`Vec<T>`/`Entry<K,V>`/`T*` 的泛型类型构造器不作替换——调用点传
+  `Pair<i32>` 时与形参 `Pair<T>` 判不等，导致 `fn swap<T>(p: Pair<T>)` 这类
+  签名完全无法使用（误报 arg_type_mismatch / assign_type_mismatch），直接卡死
+  容器（Vec<T>/LinkedList<T>/HashMap<K,V>）自举。
+  修复：sema 在解析本地函数签名（localFuncSignatureForCall / paramTypeAt）与
+  表达式返回类型推断（inferExpressionType）时，用调用点显式类型实参对形参/返回
+  类型做标识符边界的递归替换（substituteTypeParams），`Pair<T>` → `Pair<i32>`。
+  附带修复：泛型类型实参的空格不再影响类型同一性——`Entry<K, V>` 与
+  `Entry<K,V>` 比较前统一规范化（normalizeGenericTypeArgs），否则泛型函数体内
+  return 一个泛型 struct 值会因空格差异误报 return_type_mismatch。
+  错误类型实参（如 `swap<string>(Pair<i32>)`）照旧在编译期拦截。
+  回归：`sema/generic_nested_subst_test.go` 5 用例（struct 形参/返回、多类型
+  参数、指针形参、错误类型实参、泛型 struct return）；语料
+  `test/generic_nested.kl`（debug/release 双模式）与负向
+  `test/errors/p10d_generic_wrong_typearg.kl`。
 - **有界指针 malloc-like 名单统一（修复 calloc / kmm5 系分配的编译期漏检）**：
   越界护栏的 malloc-like 识别名单此前在 sema（编译期，release 也生效）、
   codegen 声明路径（C 文本）、codegen 赋值路径（AST）三处不一致，导致

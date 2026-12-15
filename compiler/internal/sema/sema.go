@@ -5144,6 +5144,63 @@ func (sa *SemanticAnalyzer) isNonNullExpression(expr ast.Expression) bool {
 	return false
 }
 
+// isIdentChar 判断字符是否为标识符组成（字母/数字/下划线）。
+func isIdentChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// substituteTypeParams 把类型字符串中的泛型类型参数名替换为调用点提供的类型实参。
+// 按标识符边界做替换，避免误伤形如 Pair<T> 中的基名 Pair（T 若与 Pair 前缀重叠
+// 不会命中，因为前一个字符 'r' 是标识符字符）。类型参数名按 TypeParams 顺序匹配，
+// 结果确定。
+// 例：substituteTypeParams("Pair<T>", [T], [i32]) → "Pair<i32>"
+//
+//	substituteTypeParams("T*", [T], [i32])      → "i32*"
+//	substituteTypeParams("HashMap<K,V>", [K,V], [string,i32]) → "HashMap<string,i32>"
+func substituteTypeParams(typeStr string, typeParams []*ast.TypeParameter, typeArgs []string) string {
+	if len(typeParams) == 0 || len(typeArgs) == 0 {
+		return typeStr
+	}
+	var b strings.Builder
+	b.Grow(len(typeStr) + 8)
+	i := 0
+	for i < len(typeStr) {
+		matched := false
+		for pi := range typeParams {
+			tp := typeParams[pi]
+			if tp == nil || tp.Name == "" || pi >= len(typeArgs) {
+				continue
+			}
+			name := tp.Name
+			if strings.HasPrefix(typeStr[i:], name) {
+				end := i + len(name)
+				prevOK := i == 0 || !isIdentChar(typeStr[i-1])
+				nextOK := end >= len(typeStr) || !isIdentChar(typeStr[end])
+				if prevOK && nextOK {
+					b.WriteString(typeArgs[pi])
+					i = end
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			b.WriteByte(typeStr[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// substituteTypeParamsList 对形参类型列表逐个做 substituteTypeParams。
+func substituteTypeParamsList(paramTypes []string, typeParams []*ast.TypeParameter, typeArgs []string) []string {
+	out := make([]string, len(paramTypes))
+	for i, pt := range paramTypes {
+		out[i] = substituteTypeParams(pt, typeParams, typeArgs)
+	}
+	return out
+}
+
 // localFuncSignatureForCall 解析被调用方的本地签名（仅当被调用方是本文件
 // 顶层函数或本文件 class 方法时返回 ok=true）。
 //
@@ -5160,7 +5217,16 @@ func (sa *SemanticAnalyzer) localFuncSignatureForCall(expr *ast.CallExpression) 
 	case *ast.Identifier:
 		for _, stmt := range sa.program.Statements {
 			if fn, isFn := stmt.(*ast.FunctionStatement); isFn && fn.Name == f.Name {
-				return append([]string{}, fn.ParamTypes...), fn.ReturnType, fn.Name, true
+				pts := append([]string{}, fn.ParamTypes...)
+				ret := fn.ReturnType
+				// 泛型函数：用调用点显式类型实参替换形参/返回类型里的类型参数。
+				// 否则 fn swap<T>(p: Pair<T>) 的形参保持 Pair<T>，传 Pair<i32>
+				// 会被 typesCompatible 误判为 arg_type_mismatch；返回类型同理。
+				if fn.IsGeneric() && len(expr.TypeArgs) > 0 {
+					pts = substituteTypeParamsList(pts, fn.TypeParams, expr.TypeArgs)
+					ret = substituteTypeParams(ret, fn.TypeParams, expr.TypeArgs)
+				}
+				return pts, ret, fn.Name, true
 			}
 		}
 	case *ast.MemberAccessExpression:
@@ -5196,7 +5262,11 @@ func (sa *SemanticAnalyzer) paramTypeAt(expr *ast.CallExpression, i int) string 
 	case *ast.Identifier:
 		for _, stmt := range sa.program.Statements {
 			if fn, ok := stmt.(*ast.FunctionStatement); ok && fn.Name == f.Name && i < len(fn.ParamTypes) {
-				return fn.ParamTypes[i]
+				pt := fn.ParamTypes[i]
+				if fn.IsGeneric() && len(expr.TypeArgs) > 0 {
+					pt = substituteTypeParams(pt, fn.TypeParams, expr.TypeArgs)
+				}
+				return pt
 			}
 		}
 	case *ast.MemberAccessExpression:
@@ -5487,6 +5557,14 @@ func (sa *SemanticAnalyzer) inferExpressionType(expr ast.Expression) string {
 				return sa.inferExpressionType(e.Args[0])
 			}
 			if retType, ok := sa.funcReturnTypes[ident.Name]; ok && retType != "" {
+				// 泛型函数调用：返回类型里可能含类型参数（如 Vec<T>），
+				// 用调用点显式类型实参替换，否则赋值/表达式推导会拿到
+				// 未替换的 Vec<T>，与 Vec<i32> 判不等，误报 assign_type_mismatch。
+				if len(e.TypeArgs) > 0 {
+					if fn := sa.program.FindFunction(ident.Name); fn != nil && fn.IsGeneric() {
+						retType = substituteTypeParams(retType, fn.TypeParams, e.TypeArgs)
+					}
+				}
 				return retType
 			}
 			symbol := sa.symbolTable.GetSymbol(ident.Name)
@@ -5761,6 +5839,12 @@ func typesAssignable(expected, actual string) bool {
 	// 去可空后缀做裸类型比较
 	e = strings.TrimSuffix(e, "?")
 	a = strings.TrimSuffix(a, "?")
+	// 泛型类型实参的空格不影响类型同一性：Entry<K, V> 与 Entry<K,V> 是
+	// 同一类型。比较前统一规范化，否则泛型函数体内 return 一个泛型 struct
+	// 值（变量类型被记录为 Entry<K,V>）会对不上声明的 Entry<K, V>，误报
+	// return_type_mismatch。
+	e = normalizeGenericTypeArgs(e)
+	a = normalizeGenericTypeArgs(a)
 	if e == a {
 		return true
 	}
@@ -5792,6 +5876,25 @@ func typesAssignable(expected, actual string) bool {
 	}
 	// 其余情况（string → i32、struct A → struct B 等）保守拒绝
 	return false
+}
+
+// normalizeGenericTypeArgs 规范化泛型类型实参的空格：Entry<K, V> → Entry<K,V>。
+// 仅当字符串以 ">" 结尾且含 "<"（形如 Name<...>）时处理，避免误伤非泛型类型。
+// 顶层逗号按 splitTopLevelCommasSem 拆分（< 计入深度，嵌套泛型 Pair<A,B> 不会
+// 被误拆）。
+func normalizeGenericTypeArgs(t string) string {
+	t = strings.TrimSpace(t)
+	lt := strings.Index(t, "<")
+	if lt <= 0 || !strings.HasSuffix(t, ">") {
+		return t
+	}
+	base := t[:lt]
+	inner := t[lt+1 : len(t)-1]
+	parts := splitTopLevelCommasSem(inner)
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return base + "<" + strings.Join(parts, ",") + ">"
 }
 
 // normalizeClosureType 规范化闭包类型：拆分顶层逗号并去除各参数两端空格，
