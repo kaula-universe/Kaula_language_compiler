@@ -44,11 +44,11 @@ def strip_ansi(s: str) -> str:
 
 # 顶层声明起始前缀（这些行必须留在函数外）
 TOPLEVEL_RE = re.compile(
-    r"^\s*(import\b|extern\s+fn\b|extern\s+block\b|fn\b|pub\s+fn\b|"
+    r"^\s*(#\[[^\]]*\]|import\b|extern\s+fn\b|extern\s+block\b|fn\b|pub\s+fn\b|"
     r"struct\b|pub\s+struct\b|enum\b|pub\s+enum\b|"
     r"type\b|pub\s+type\b|const\b|pub\s+const\b|"
     r"pub\b|use\b|impl\b|trait\b|interface\b|class\b|"
-    r"prefix\b|sor\b)\b"
+    r"prefix\b|sor\b)"
 )
 
 

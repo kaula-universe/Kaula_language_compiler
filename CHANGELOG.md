@@ -79,6 +79,23 @@
   修复后宏改写器对 tree 体走专用路径：裸参数名与 `$参数` 一样绑定到
   调用点实参（与函数形态 `void draw(int64_t n)` 的裸参数语义一致）；
   模板本地变量已先经 alpha 重命名，不会与之碰撞。
+- **KBUG_TREE_BODY_DOLLAR_PARAM（宏展开，补全裸名修复）**：tree 体内
+  `$参数` 形式（带 `$`）在 KBUG_TREE_BODY_BARE_PARAM 修复后反而被排除——
+  `rewriteTreeExpr` 用 `!id.IsPrefixVar` 只放行裸名，`$n`（IsPrefixVar==true）
+  被挡在参数表绑定之外，内联展开时原样落进 C（`n * 2;`），gcc 报
+  unknown type name 'n'，与裸名行为不一致，违背文档「两种等价写法」的承诺。
+  修复：去掉 `!id.IsPrefixVar` 条件，`$参数` 与裸名在 tree 体内统一走
+  参数表绑定（命中参数表才替换，模板本地变量已 alpha 重命名、直引走 Frees，
+  不会误伤）。回归：`codegen/tree_body_bare_param_test.go`
+  `TestTreeBodyDollarParamBinding`（$参数 绑定到实参、无裸 m 残留）。
+- **教程语料校验包装规则（verify_tutorials.py，修复 CI 红）**：顶层声明
+  正则 `TOPLEVEL_RE` 此前只认关键字开头（import/fn/struct/enum/...），
+  `#[prefix] fn draw(...)` 这类属性注解开头的声明不被识别为顶层，被
+  缩进塞进自动 main()，编译报 undefined_prefix。修复：正则补 `#\[[^\]]*\]`
+  分支，`#[prefix]`/`#[prefix,tree]`/`#[tree]` 等注解行均按顶层声明处理；
+  同时去掉分组外的 `\b`（`#` 后无词边界，原 `\b` 会使属性分支失配）。
+  验证：`verify_tutorials.py --only prefix-system` 20/20、全量教程 107/107
+  通过（含之前卡住的 prefix-system#12）。
 
 ### Added
 - **结构宏 `$x.type` 查询（只查不参数化）**：
