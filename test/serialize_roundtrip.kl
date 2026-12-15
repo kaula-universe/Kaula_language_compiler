@@ -1,0 +1,113 @@
+# serialize_roundtrip.kl —— std.serialize 签名登记回归语料
+#
+# 回归背景：std.serialize 的 C 实现（serializer_*/deserializer_* 共 45 个函数）
+# 早已完成并链接进 libkaula_std.a，但 stdlib.json 只登记了 header、无函数签名，
+# 语言层完全无法调用（签名检查缺失）。
+#
+# 本语料锁定：签名登记后写入/读出的完整 round-trip 一致性，覆盖标量、
+# 字符串、二进制、数组、map、tag、文件 IO 与 peek_type/at_end 边界。
+
+import std.io
+import std.string
+import std.serialize
+import std.fs
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    # —— 写入：标量 + 字符串 + 二进制 + 数组 + map ——
+    Serializer* s = std.serialize.serializer_create()
+    std.serialize.serializer_write_i64(s, 1234567890123)
+    std.serialize.serializer_write_f64(s, 2.5)
+    std.serialize.serializer_write_bool(s, true)
+    std.serialize.serializer_write_string(s, "kaula-serialize-payload")
+    u8 raw = 42
+    std.serialize.serializer_write_u8(s, raw)
+    std.serialize.serializer_begin_array(s, 3)
+    std.serialize.serializer_write_i32(s, 1)
+    std.serialize.serializer_write_i32(s, 2)
+    std.serialize.serializer_write_i32(s, 3)
+    std.serialize.serializer_begin_map(s, 2)
+    std.serialize.serializer_write_key(s, "name")
+    std.serialize.serializer_write_string(s, "kaula")
+    std.serialize.serializer_write_key(s, "version")
+    std.serialize.serializer_write_i32(s, 1)
+    std.serialize.serializer_write_tag(s, "tagged-block")
+    std.serialize.serializer_write_null(s)
+
+    u64 bufLen = 0
+    u8* buf = std.serialize.serializer_get_buffer(s, &bufLen)
+    bool bufOk = buf != null
+    check(bufOk, "get_buffer non-null")
+    check(bufLen > 0, "get_buffer length > 0")
+    # 临时文件用相对路径（工作目录 = 仓库根），不硬编码 POSIX 的 "/tmp/..."：
+    # Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在 Windows CI 上是红的。
+    bool saved = std.serialize.serializer_to_file(s, "kaula_serialize_roundtrip.bin")
+    check(saved, "serializer_to_file")
+    u64 bufLenSnapshot = bufLen
+    std.serialize.serializer_destroy(s)
+
+    # —— 读出：逐项还原并比对 ——
+    Deserializer* d = std.serialize.deserializer_create(buf, bufLenSnapshot)
+    check(std.serialize.deserializer_read_i64(d) == 1234567890123, "i64 round-trip")
+    f64 fv = std.serialize.deserializer_read_f64(d)
+    check(fv > 2.499 && fv < 2.501, "f64 round-trip")
+    bool bval = std.serialize.deserializer_read_bool(d)
+    check(bval, "bool round-trip")
+    String text = std.serialize.deserializer_read_string(d)
+    check(std.string.string_equals(text, std.string.create("kaula-serialize-payload")), "string round-trip")
+    check(std.serialize.deserializer_read_u8(d) == 42, "u8 round-trip")
+    u64 arrCount = std.serialize.deserializer_begin_array(d)
+    check(as<i64>(arrCount) == 3, "array header count")
+    check(std.serialize.deserializer_read_i32(d) == 1, "array item 1")
+    check(std.serialize.deserializer_read_i32(d) == 2, "array item 2")
+    check(std.serialize.deserializer_read_i32(d) == 3, "array item 3")
+    u64 mapCount = std.serialize.deserializer_begin_map(d)
+    check(as<i64>(mapCount) == 2, "map header count")
+    String k1 = std.serialize.deserializer_read_key(d)
+    check(std.string.string_equals(k1, std.string.create("name")), "map key 1")
+    check(std.string.string_equals(std.serialize.deserializer_read_string(d), std.string.create("kaula")), "map value 1")
+    String k2 = std.serialize.deserializer_read_key(d)
+    check(std.string.string_equals(k2, std.string.create("version")), "map key 2")
+    check(std.serialize.deserializer_read_i32(d) == 1, "map value 2")
+    String tag = std.serialize.deserializer_read_tag(d)
+    check(std.string.string_equals(tag, std.string.create("tagged-block")), "tag round-trip")
+    bool isNull = std.serialize.deserializer_is_null(d)
+    check(isNull, "null round-trip")
+    # is_null 是 peek（不消费游标），null 字节仍待读 → 此刻未到末尾
+    bool atEnd = std.serialize.deserializer_at_end(d)
+    check(!atEnd, "peek does not consume cursor")
+
+    # —— 文件 IO 路径 ——
+    Deserializer* fd = std.serialize.deserializer_from_file("kaula_serialize_roundtrip.bin")
+    bool fdOk = fd != null
+    check(fdOk, "deserializer_from_file")
+    check(std.serialize.deserializer_read_i64(fd) == 1234567890123, "file i64 round-trip")
+    std.serialize.deserializer_destroy(fd)
+
+    # —— peek_type 边界 ——
+    Serializer* s2 = std.serialize.serializer_create()
+    std.serialize.serializer_write_string(s2, "peek")
+    u64 l2 = 0
+    u8* b2 = std.serialize.serializer_get_buffer(s2, &l2)
+    Deserializer* d2 = std.serialize.deserializer_create(b2, l2)
+    # SER_STRING 在 SerializeType 枚举中的序数是 12（NULL=0, BOOL=1,
+    # INT8..64=2-5, UINT8..64=6-9, F32=10, F64=11, STRING=12）
+    SerializeType pt = std.serialize.deserializer_peek_type(d2)
+    check(as<i64>(pt) == 12, "peek_type string (SER_STRING=12)")
+    std.serialize.deserializer_destroy(d2)
+    std.serialize.serializer_destroy(s2)
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+
+    std.fs.fs_remove(std.string.create("kaula_serialize_roundtrip.bin"))
+
+
+    std.io.println("done")
+}

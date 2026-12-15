@@ -1,0 +1,9 @@
+// kaulac:expect-fail pointer_index_out_of_bounds
+// 有界指针负向语料：常量分配（16B / sizeof(i32)=4 → 容量 4 元素）上的
+// 常量越界索引必须在编译期拦截（--release 同样生效）。
+import std.memory
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))
+    p[5] = 1
+}

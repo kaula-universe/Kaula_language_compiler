@@ -1,0 +1,74 @@
+# pointer_bounds_safety.kl —— 有界指针（Extent-Tracked Raw Pointers）回归语料
+#
+# 创新点：指针保持裸形态（零 ABI 变化、零胖指针、零新语法），但编译器把
+# 分配点已知的字节数（malloc-like 调用的 size 实参是分配器契约的一部分）
+# 穿透到使用点 p[i] 做边界验证：
+#   - 编译期：常量索引 × 常量容量 → 越界直接编译错误（--release 也生效）；
+#     可证明安全的访问零检查；
+#   - debug 运行期：不可证明的访问走 kaula_bounds_idx 护栏，越界 FATAL；
+#   - --release：不发射任何护栏（与溢出检查同一开关），零运行时开销。
+#
+# 保守口径（本语料同时锁定防误报）：仅标量基类型指针参与；class 句柄
+# （SOR 托管引用）不参与；extern 来源/别名赋值/重新分配变量不参与。
+
+import std.io
+import std.memory
+import std.string
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    # 1. 常量分配（16B / sizeof(i32)=4 → 容量 4 元素），边界内访问
+    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))
+    p[0] = 7
+    p[3] = 9
+    check(p[0] == 7, "bounds: p[0] write/read")
+    check(p[3] == 9, "bounds: p[3] at last slot")
+
+    # 2. 运行期索引（debug 护栏覆盖；--release 由编译期保证兜底）
+    i64 idx = 2
+    p[idx] = 8
+    check(p[2] == 8, "bounds: runtime index read")
+    check(as<i64>(p[idx]) == 8, "bounds: runtime index write")
+
+    # 3. 容量按分配字节数换算（64B / sizeof(i64)=8B → 8 元素）
+    i64* q = as<i64*>(std.memory.kmm_v4_alloc(64))
+    q[0] = 100
+    q[7] = 700
+    check(q[0] + q[7] == 800, "bounds: byte-to-element conversion")
+
+    # 4. 重新分配：容量随赋值动态跟踪（64B i32 → 16 元素）
+    p = as<i32*>(std.memory.kmm_v4_alloc(64))
+    p[15] = 15
+    check(p[15] == 15, "bounds: extent follows re-allocation")
+
+    # 5. char 指针：sizeof(char)=1，字节即元素
+    char* buf = as<char*>(std.memory.kmm_v4_alloc(8))
+    buf[0] = 'k'
+    buf[7] = 'a'
+    check(buf[0] == 'k' && buf[7] == 'a', "bounds: char buffer")
+
+    # 6. class 句柄不参与（SOR 托管），正常分配与索引
+    i32* slots = as<i32*>(std.memory.kmm_v4_alloc(32))
+    for i in range(8) {
+        slots[i] = i * 2
+    }
+    i64 sum = 0
+    for i in range(8) {
+        sum = sum + as<i64>(slots[i])
+    }
+    check(sum == 56, "bounds: loop with runtime indices")
+
+    # 7. 别名赋值不登记容量（保守放行，不误报）
+    i32* alias = p
+    alias[0] = 42
+    check(p[0] == 42, "bounds: alias assignment unaffected")
+
+    std.io.println("done")
+}

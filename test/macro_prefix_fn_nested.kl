@@ -1,0 +1,13 @@
+// 宏回归：#[prefix] fn（tree 约束）嵌套进 $body（修复前 C 层 conflicting types for Tag）
+// 预期输出：[box] [tag] hello [/box]
+import std.io
+prefix Box { std.io.println("[box]"); $body; std.io.println("[/box]") }
+
+#[prefix]
+fn Tag(tree(literal), x) { std.io.println("[tag] ", $x) }
+
+fn main() {
+    @Box {
+        @Tag(x = "hello")
+    }
+}
