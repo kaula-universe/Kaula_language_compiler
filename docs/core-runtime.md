@@ -803,7 +803,14 @@ SSO 变量间赋值边不动点传播）不进堆——函数级 wrapper、survi
 回归语料：`internal/codegen/kmm_precision_test.go`（含安全下界反例）。
 
 已知边界（Phase 3）：KL 分配闭包按源码函数名匹配；extern 与程序外符号保守
-视为分配；`#[no_kmm]` 行为不变。Phase 4 已把类方法纳入闭包（见 2.4.3）。
+视为分配；`#[no_kmm]` 函数一律视为「不分配、不回收」，见下条。Phase 4 已把类方法纳入闭包（见 2.4.3）。
+
+**`#[no_kmm]` 强化语义**：标注函数的函数体内不再发射任何 KMM 生命周期代码——
+函数级/块级作用域（checkpoint/`KMM_V4_SCOPE`/rewind）、逐对象回收
+（`survivor_free`/深释放/`string_survivor_free`）、跨作用域提升
+（`promote`/`string_clone_global`）、region 自动配对回收（`kmm5_region_free`）
+全部不生成，内存交回用户显式管理。回归：`compiler/internal/codegen/no_kmm_scope_test.go`
+与 `test/no_kmm_manual_management.kl`。
 
 ### 2.4.3 方法闭包与 match SSO（Phase 4）
 

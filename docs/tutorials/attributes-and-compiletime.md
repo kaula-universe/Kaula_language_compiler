@@ -38,12 +38,40 @@ fn main() {
 
 ### #[no_kmm] 详解
 
-`#[no_kmm]` 属性在特定函数中禁用 KMM V4 内存管理：
+`#[no_kmm]` 的属性语义是「**该函数体内不自动发射任何 KMM 代码**」，
+整段 KMM 生命周期记账都不进来：
 
-- 函数内不插入 `kmm_v4_scope_push()`/`kmm_v4_scope_pop()`
-- 堆分配走系统 malloc 而非 KMM 池
-- 适用于需要手动管理内存生命周期的场景（如 C 库互操作、裸机）
+- 函数级与块级作用域都不套壳：没有 `kmm_v4_survivor_checkpoint` /
+  `KMM_V4_SCOPE_START…END` / `kmm_v4_survivor_rewind`，if/else、while/for、
+  裸块内部同样没有；
+- 没有逐对象回收：`kmm_v4_survivor_free`、`string_survivor_free`、
+  深释放回调 `__kaula_deepfree_*` 全部不发射；
+- 没有跨作用域提升：`kmm_v4_scope_promote_p` / `string_clone_global` 不发射，
+  返回局部指针或 String 时按原样交出去（不会再因"分配大小未知"报逃逸错误）；
+- 没有 region 自动配对回收：`kmm5_region_free` 不自动收尾。
 
+```kaula
+import std.memory
+
+#[no_kmm]
+fn raw_buffer(i64 n) void* {
+    void* buf = std.memory.std_malloc(n)   // 系统 malloc，语义不变
+    return buf                             // 自己管理，用完 std_free
+}
+```
+
+边界：
+
+- 分配器不变——`std_malloc` 仍是系统 malloc，class 实例与字符串助手的内层
+  分配仍来自 KMM 池；属性只关掉编译器插入的记账与回收；
+- `std_malloc` 出来的局部缓冲仍在作用域出口发射系统 `free(p)`（libc 语义，
+  不是 KMM 回收）；
+- 没有逐对象回收，也没有深释放：函数内创建的池对象随外层 KMM 作用域统一
+  回卷，所以别把指向它们的指针留到作用域之外；要跨作用域存活就用
+  `std_malloc` + `std_free`；
+- 只作用于自身函数体：嵌套函数、lambda 体各自独立，不继承。
+
+适用于需要手动管理内存生命周期的场景（C 库互操作、裸机、驱动收口函数）。
 这是面向底层/互操作的属性，普通业务代码不需要；完整语义见
 [高级属性扩展](../attributes.md)。
 

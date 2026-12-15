@@ -439,6 +439,12 @@ fn test_config_defaults() {
 
 Kaula 已支持的属性（函数/变量/类型级）不受影响：
 - 函数：`inline`、`naked`、`section`、`weak`、`deprecated`、`asm`、`no_kmm`、`sor`、`prefix`、`tree`、`root`
+
+> `#[no_kmm]` 的语义是「该函数体内不自动发射任何 KMM 代码」：函数级/块级作用域、
+> 逐对象回收（`survivor_free`/深释放/`string_survivor_free`）、跨作用域提升
+> （`promote`/`string_clone_global`）与 region 自动配回收（`kmm5_region_free`）
+> 全部不生成，内存由用户显式管理。分配器本身不变（`std_malloc` 仍是系统 malloc）。
+> 详见 [代码生成](../code-generation.md#no_kmm-属性)。
 - 变量：`volatile`、`aligned`、`section`、`weak`、`deprecated`
 - 类型：`packed`、`aligned`、`transparent`
 

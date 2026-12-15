@@ -1585,9 +1585,9 @@ func (sg *StatementGenerator) generateIfStatement(stmt *ast.IfStatement) string 
 	sg.codegen.indent++
 	sg.codegen.EnterScope("if_body")
 
-	useKMM := sg.shouldUseKMMScopeForBody(stmt.Body)
+	useKMM := sg.blockNeedsKMMScope(stmt.Body)
 	// 相邻 scope 合并优化：如果 body 包含 KMM 池分配调用，使用 offset_save/restore 代替 scope_push/pop
-	useOffset := !useKMM && bodyContainsAllocation(stmt.Body, sg.codegen.IsFreestanding())
+	useOffset := sg.blockNeedsOffsetScope(stmt.Body)
 
 	if useKMM {
 		sg.codegen.EnterKMMScope()
@@ -1675,8 +1675,8 @@ func (sg *StatementGenerator) generateIfStatement(stmt *ast.IfStatement) string 
 		sg.codegen.indent++
 		sg.codegen.EnterScope("else_body")
 
-		useKMMElse := sg.shouldUseKMMScopeForBody(stmt.Else)
-		useOffsetElse := !useKMMElse && bodyContainsAllocation(stmt.Else, sg.codegen.IsFreestanding())
+		useKMMElse := sg.blockNeedsKMMScope(stmt.Else)
+		useOffsetElse := sg.blockNeedsOffsetScope(stmt.Else)
 
 		if useKMMElse {
 			sg.codegen.EnterKMMScope()
@@ -1851,9 +1851,12 @@ func (sg *StatementGenerator) generateWhileStatement(stmt *ast.WhileStatement) s
 	// Phase 2：函数级已有 checkpoint 时，循环内 survivor 变量降级为 offset 回收
 	//   （函数级 checkpoint 在函数出口统一回收所有 survivor 对象，
 	//    循环内 offset_restore 只回收 bump 区域，不影响 survivor 区域）
-	hasSurvivor := bodyHasSurvivorType(stmt.Body, sg.codegen)
-	hasBumpAlloc := bodyContainsAllocation(stmt.Body, sg.codegen.IsFreestanding())
-	funcLevelCheckpoint := sg.codegen.funcHasKMMCheckpoint
+	// #[no_kmm]：循环体同样不得开任何 KMM 区间（survivor checkpoint /
+	// offset_save 都是 KMM 池操作），两路判定一起清零。
+	noKMM := sg.codegen.IsFuncNoKMM()
+	hasSurvivor := !noKMM && bodyHasSurvivorType(stmt.Body, sg.codegen)
+	hasBumpAlloc := !noKMM && bodyContainsAllocation(stmt.Body, sg.codegen.IsFreestanding())
+	funcLevelCheckpoint := !noKMM && sg.codegen.funcHasKMMCheckpoint
 
 	var useKMM, useOffset bool
 	if funcLevelCheckpoint && hasSurvivor {
@@ -2072,6 +2075,26 @@ func bodyContainsAllocation(stmts []ast.Statement, isFreestanding bool) bool {
 		}
 	}
 	return false
+}
+
+// blockNeedsKMMScope 块级（if/else/while/for/裸块）KMM 作用域判定。
+// #[no_kmm] 函数体内恒为 false：本函数的全部内存由用户显式管理，
+// 编译器不得替它开任何作用域。
+func (sg *StatementGenerator) blockNeedsKMMScope(bodyStmts []ast.Statement) bool {
+	if sg.codegen.IsFuncNoKMM() {
+		return false
+	}
+	return sg.shouldUseKMMScopeForBody(bodyStmts)
+}
+
+// blockNeedsOffsetScope 块级 offset_save/restore 轻量回收判定。
+// offset 回收同样是 KMM 池操作（kmm_v4_mark_save/restore），#[no_kmm] 下恒为 false。
+func (sg *StatementGenerator) blockNeedsOffsetScope(bodyStmts []ast.Statement) bool {
+	if sg.codegen.IsFuncNoKMM() {
+		return false
+	}
+	return !sg.shouldUseKMMScopeForBody(bodyStmts) &&
+		bodyContainsAllocation(bodyStmts, sg.codegen.IsFreestanding())
 }
 
 // bodyHasSurvivorType 递归检测语句列表中是否声明了需要 survivor 管理的类型变量
@@ -2432,6 +2455,10 @@ func isAllocCall(fn ast.Expression, isFreestanding bool) bool {
 // 优先使用 SOR 作用域决策（如果已注册），否则回退到变量级别判断
 // 额外检测动态分配调用（kmm_v4_malloc 等），在内存热点处插入 KMM scope 削平峰值
 func (sg *StatementGenerator) shouldUseKMMScopeForBody(bodyStmts []ast.Statement) bool {
+	// #[no_kmm]：函数体内任何块级作用域都不发射 KMM
+	if sg.codegen.IsFuncNoKMM() {
+		return false
+	}
 	// 作用域合并：外层已有 KMM scope 时，内层跳过
 	if sg.codegen.IsInKMMScope() {
 		return false
@@ -2894,9 +2921,12 @@ func (sg *StatementGenerator) generateForRangeStatement(stmt *ast.ForInStatement
 	// KMM scope 处理：与 while 循环一致，循环体内分配的内存在每次迭代结束时回卷
 	// Phase 1+2 优化：区分 survivor 类型变量和 bump 分配
 	// Phase 2：函数级已有 checkpoint 时，循环内 survivor 变量降级为 offset 回收
-	hasSurvivor := bodyHasSurvivorType(stmt.Body, sg.codegen)
-	hasBumpAlloc := bodyContainsAllocation(stmt.Body, sg.codegen.IsFreestanding())
-	funcLevelCheckpoint := sg.codegen.funcHasKMMCheckpoint
+	// #[no_kmm]：循环体同样不得开任何 KMM 区间（survivor checkpoint /
+	// offset_save 都是 KMM 池操作），两路判定一起清零。
+	noKMM := sg.codegen.IsFuncNoKMM()
+	hasSurvivor := !noKMM && bodyHasSurvivorType(stmt.Body, sg.codegen)
+	hasBumpAlloc := !noKMM && bodyContainsAllocation(stmt.Body, sg.codegen.IsFreestanding())
+	funcLevelCheckpoint := !noKMM && sg.codegen.funcHasKMMCheckpoint
 
 	var useKMM, useOffset bool
 	if funcLevelCheckpoint && hasSurvivor {
@@ -3511,7 +3541,7 @@ func (sg *StatementGenerator) generateBlockStatement(stmt *ast.BlockStatement) s
 	adapter := sg.codegen.GetSORAdapter()
 	needsKMM := false
 	if adapter != nil && adapter.IsActive {
-		needsKMM = sg.shouldUseKMMScopeForBody(stmt.Statements)
+		needsKMM = sg.blockNeedsKMMScope(stmt.Statements)
 	}
 
 	if needsKMM {
@@ -3550,6 +3580,10 @@ func (sg *StatementGenerator) generateBlockStatement(stmt *ast.BlockStatement) s
 	// 修复 #20：删除批量 bump 优化路径（_batch_ptr 空转问题）
 	// per-thread heap 已实现单次 CAS 批量获取的效果，无需额外优化
 	_, _, mallocCount := sg.analyzeBlockMallocs(stmt.Statements)
+	// #[no_kmm]：mallocCount 启发式同样不得触发 offset_save/restore
+	if sg.codegen.IsFuncNoKMM() {
+		mallocCount = 0
+	}
 
 	if mallocCount >= 1 {
 		code := "{\n"
@@ -3930,6 +3964,11 @@ func (sg *StatementGenerator) generateEarlyFreeForStmtIndex(lastUse map[string]i
 			}
 			// Phase 3：SSO-only String 跳过（载荷内联，释放是纯 no-op 噪音）
 			if sg.codegen.IsSSOOnlyStringVar(name) {
+				freed[name] = true
+				continue
+			}
+			// #[no_kmm]：String 载荷回收属 KMM 原语，本函数内不发射
+			if sg.codegen.IsFuncNoKMM() {
 				freed[name] = true
 				continue
 			}
@@ -5075,7 +5114,9 @@ func (sg *StatementGenerator) deepFreeCBFor(name string) string {
 func (sg *StatementGenerator) emitSurvivorFreeWithDeep(name, origin string) (string, bool) {
 	var b strings.Builder
 	indent := sg.codegen.indentString()
-	if cb := sg.deepFreeCBFor(name); cb != "" {
+	// #[no_kmm]：深释放 cb 内部全是 survivor_free 递归，同样属于 KMM 回收，
+	// 本函数内不发射（子树的内存由用户显式管理）。
+	if cb := sg.deepFreeCBFor(name); cb != "" && !sg.codegen.IsFuncNoKMM() {
 		b.WriteString(indent)
 		b.WriteString(cb)
 		b.WriteString("(")
@@ -5096,6 +5137,16 @@ func (sg *StatementGenerator) emitSurvivorFreeWithDeep(name, origin string) (str
 		b.WriteString(" (extern-origin, ownership opaque) */\n")
 		return b.String(), false
 	default:
+		// #[no_kmm]：survivor_free 是回收原语，本函数内一律不发射
+		// （内存归用户所有）。不是"条件跳过"而是"根本不生成"——用户加了
+		// no_kmm 就是要看到生成代码里没有 KMM 痕迹。
+		if sg.codegen.IsFuncNoKMM() {
+			b.WriteString(indent)
+			b.WriteString("/* #[no_kmm]: skip auto reclaim for ")
+			b.WriteString(name)
+			b.WriteString(" (manual memory management) */\n")
+			return b.String(), false
+		}
 		// OriginKmm 与 unknown 来源：survivor_free（对非 survivor 指针
 		// 是安全 no-op——bump 区对象由 mark_restore/scope_pop 回卷回收）
 		b.WriteString(indent)
@@ -5278,6 +5329,10 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 					continue
 				}
 			}
+		}
+		// #[no_kmm]：String 载荷回收（string_survivor_free）同属 KMM 原语，跳过
+		if sg.codegen.IsFuncNoKMM() {
+			continue
 		}
 		// String 类型：SSO 感知释放（只有 len>15 才释放堆指针）
 		if sg.isStringTyped(name) {
@@ -5693,6 +5748,12 @@ func (sg *StatementGenerator) isPromotableAggregate(name string) bool {
 //	commentTag：注释尾部 tag（"promote on return"/"promote cross-scope"/"promote arg into callee"）
 //	promotedSrc：仅调试/注释用，源对象的变量名或代码
 func (sg *StatementGenerator) emitPromoteForType(targetCVar, sizeExpr, commentTag, promotedSrc string) string {
+	// #[no_kmm]：promote 是"把对象从 KMM 池拷到幸存段"的操作，本函数不在
+	// KMM 池里分配、也没有任何作用域会回卷它，提升既是纯开销又会引入
+	// kmm_v4_scope_promote_p 调用 —— 直接不发射。
+	if sg.codegen.IsFuncNoKMM() {
+		return ""
+	}
 	// 任务③：extern 返回值来源的对象强制拒绝跨作用域 promote。
 	// extern 对 SOR 是 opaque：没有字段类型信息、没有分配器归属（可能是 libc/OS 内存），
 	// 任何形式的自动 promote 都无法保证内部指针和释放语义正确。必须：
@@ -5935,6 +5996,11 @@ func (sg *StatementGenerator) structuralNeedsReturnPromote(name string) bool {
 // 基础层 structuralNeedsReturnPromote 决定是否需要；SOR 活跃时可用 sorNeedsReturnPromote
 // 做更精确的否决（如变量已被提升过、DropAction=None 等）。
 func (sg *StatementGenerator) needsReturnPromote(name string) bool {
+	// #[no_kmm]：没有任何 KMM 作用域会在函数返回时回卷，局部对象本来就能
+	// 直接交给调用方；不提升，也不会因为"分配大小未知"误报 return escape。
+	if sg.codegen.IsFuncNoKMM() {
+		return false
+	}
 	if !sg.structuralNeedsReturnPromote(name) {
 		return false
 	}

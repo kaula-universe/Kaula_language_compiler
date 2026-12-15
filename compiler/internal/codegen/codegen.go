@@ -318,6 +318,13 @@ type CodeGenerator struct {
 
 	kmmScopeDepth    int
 	offsetScopeDepth int // 跟踪 offset_save/restore scope 嵌套深度，用于相邻 scope 合并优化
+
+	// funcNoKMM：正在生成的函数体是否带 #[no_kmm]。
+	// 语义是"本函数内不自动发射任何 KMM 代码"——不是"少发一个 scope_push"：
+	// 函数级/块级作用域、survivor checkpoint/rewind、per-object survivor_free、
+	// promote、region 自动配对回收一律不发射，内存全部由用户显式管理。
+	// 进入函数体前置位、退出后恢复（嵌套函数/闭包各自独立，互不继承）。
+	funcNoKMM bool
 	tryAssignCounter int // := 错误传播赋值的临时变量计数器
 
 	// kmmUseMark：当前函数用 base 感知的 kmm_v4_mark_save/restore 替代
@@ -1349,6 +1356,22 @@ func (cg *CodeGenerator) SetSourceFile(filename string) {
 	cg.sourceFile = filename
 }
 
+// SetFuncNoKMM 标记当前正在生成的函数体是否来自 #[no_kmm]，返回旧值供调用方恢复。
+// 必须在函数体生成之前调用，并 defer 恢复——嵌套函数体有自己的标记，
+// 不能继承外层（外层 no_kmm 不代表内层函数也不做托管）。
+func (cg *CodeGenerator) SetFuncNoKMM(v bool) bool {
+	prev := cg.funcNoKMM
+	cg.funcNoKMM = v
+	return prev
+}
+
+// IsFuncNoKMM 报告当前函数体是否为 #[no_kmm]。
+// 所有 KMM 自动发射点（作用域、checkpoint、survivor_free、promote、
+// region 回收）都必须先问它，命中即完全不发射。
+func (cg *CodeGenerator) IsFuncNoKMM() bool {
+	return cg.funcNoKMM
+}
+
 // EnterKMMScope 进入 KMM 作用域
 func (cg *CodeGenerator) EnterKMMScope() {
 	cg.kmmScopeDepth++
@@ -1393,6 +1416,11 @@ func (cg *CodeGenerator) KMMMarkName(prefix string) string {
 // KMMStart 生成 KMM 区间起始代码（mark 模式产出 mark save + 裸块，
 // 否则产出 KMM_V4_SCOPE_START/NAMED + do 块）。owner 非空表示函数级命名作用域。
 func (cg *CodeGenerator) KMMStart(owner string) string {
+	// #[no_kmm]：整个函数不发射任何 KMM 代码，作用域边界退化为空的 C 块
+	// （调用方写的是 KMM_START + body + KMM_END 三明治，这里整体让位）。
+	if cg.funcNoKMM {
+		return ""
+	}
 	// 块级（owner == ""）只有在函数级已经开出 mark（kmmFnMark 非空）时才跟随
 	// mark 模式。否则（如闭包/嵌套函数体这类没有函数级包裹的路径）退回
 	// scope 模式，避免出现"块级 mark 却没有函数级 mark"的半吊子状态。
@@ -1418,6 +1446,9 @@ func (cg *CodeGenerator) KMMStart(owner string) string {
 
 // KMMEnd 生成 KMM 区间结束代码（与 KMMStart 配对，mark 模式回卷到栈顶 mark）
 func (cg *CodeGenerator) KMMEnd() string {
+	if cg.funcNoKMM {
+		return ""
+	}
 	if cg.kmmUseMark && len(cg.kmmMarkStack) > 0 {
 		name := cg.kmmMarkStack[len(cg.kmmMarkStack)-1]
 		cg.kmmMarkStack = cg.kmmMarkStack[:len(cg.kmmMarkStack)-1]
@@ -1430,6 +1461,9 @@ func (cg *CodeGenerator) KMMEnd() string {
 // 非 mark 模式沿用"按 kmmScopeDepth 逐层 pop"；mark 模式只需一次回卷到
 // 函数入口 mark——由内向外逐层回卷的净效果就是把 offset 恢复到函数入口。
 func (cg *CodeGenerator) KMMExitToFunctionMark() string {
+	if cg.funcNoKMM {
+		return ""
+	}
 	if cg.kmmUseMark {
 		if cg.kmmFnMark != "" {
 			return "kmm_v4_mark_restore(" + cg.kmmFnMark + ");\n"
@@ -1445,6 +1479,9 @@ func (cg *CodeGenerator) KMMExitToFunctionMark() string {
 
 // KMMNeedsExitPop 提前退出路径是否需要发射区间回卷代码
 func (cg *CodeGenerator) KMMNeedsExitPop() bool {
+	if cg.funcNoKMM {
+		return false
+	}
 	if cg.kmmUseMark {
 		return cg.kmmFnMark != ""
 	}

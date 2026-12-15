@@ -133,6 +133,9 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	savedEmitsPromote := cg.funcEmitsPromote
 	savedHasCheckpoint := cg.funcHasKMMCheckpoint
 	savedStopScope := cg.survivorStopScope
+	// #[no_kmm] 同理不跨作用域继承：lambda 体是独立 C 函数，按自己的
+	// 生命周期管理规则处理（默认开启常规 KMM 骨架），生成完恢复外层状态。
+	savedNoKMM := cg.SetFuncNoKMM(false)
 	cg.kmmScopeDepth = 0
 	cg.funcEmitsPromote = false
 	cg.funcHasKMMCheckpoint = false
@@ -181,6 +184,7 @@ func (eg *ExpressionGenerator) GenerateLambdaExpression(e *ast.LambdaExpression)
 	cg.regionAutoVars = savedRegionAutoVars
 	cg.regionAutoScopes = savedRegionAutoScopes
 	cg.regionAutoOrder = savedRegionAutoOrder
+	cg.SetFuncNoKMM(savedNoKMM)
 	cg.kmmScopeDepth = savedKmmDepth
 	cg.funcEmitsPromote = savedEmitsPromote
 	cg.funcHasKMMCheckpoint = savedHasCheckpoint

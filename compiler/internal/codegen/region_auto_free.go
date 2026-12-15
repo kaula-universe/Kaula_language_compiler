@@ -699,6 +699,12 @@ func (cg *CodeGenerator) registerRegionAutoVar(name string) {
 // continue 路径（这些路径与其后同作用域的出口钩子在执行上互斥：跳转语句
 // 之后的钩子文本不可达，钩子必须照常发射给**不走跳转**的路径）。
 func (cg *CodeGenerator) emitRegionAutoFreeForScope(scope *symbol.SymbolTable, keepRegistration bool) string {
+	// #[no_kmm]：region 自动配对回收是编译器插入的 KMM 生命周期代码
+	// （kmm5_region_free），本函数内一律不发射；region 句柄的生命周期
+	// 交回给调用者显式管理。
+	if cg.IsFuncNoKMM() {
+		return ""
+	}
 	if scope == nil || len(cg.regionAutoOrder) == 0 {
 		return ""
 	}

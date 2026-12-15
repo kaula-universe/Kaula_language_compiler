@@ -547,15 +547,62 @@ auto s = std.memory.kmm_v4_strdup("hello")
 
 ### #[no_kmm] 属性
 
-使用 `#[no_kmm]` 属性可以在特定函数中禁用 KMM 作用域管理（但 `std_malloc` 仍保持系统 malloc 语义）：
+`#[no_kmm]` 的语义是「**这个函数体内不自动发射任何 KMM 代码**」——不是
+只关函数级作用域，而是整个 KMM 生命周期记账都不进来。适用于与 C 库对接、
+裸机/驱动代码、以及自己成套管理内存的收口函数。
+
+具体不发射的内容：
+
+| 发射点 | 关闭后 |
+| --- | --- |
+| 函数级作用域 | 无 `kmm_v4_survivor_checkpoint` / `KMM_V4_SCOPE_START…END` / `kmm_v4_survivor_rewind` |
+| 块级作用域（if/else、while/for、裸块） | 同上，块内也不套壳，没有 `__else_surv_cp` 之类 |
+| per-object 回收 | 无 `kmm_v4_survivor_free`、`string_survivor_free`、深释放回调 `__kaula_deepfree_*` |
+| 跨作用域提升 | 无 `kmm_v4_scope_promote_p` / `..._deep` / `string_clone_global` |
+| region 自动配对回收 | 无 `kmm5_region_free` 自动收尾 |
 
 ```kaula
+import std.memory
+
 #[no_kmm]
-fn raw_buffer() void* {
-    // 此函数内不插入 scope_push/pop
-    return std.memory.std_malloc(1024)
+fn raw_buffer(i64 n) void* {
+    void* buf = std.memory.std_malloc(n)   // 系统 malloc，语义不变
+    return buf                              // 没有作用域会回卷，直接交出去
+}
+
+#[no_kmm]
+fn pick(bool flag) i64 {
+    if flag {                               // 块级也不再套 KMM 作用域
+        void* tmp = std.memory.std_malloc(32)
+        std.memory.std_free(tmp)
+        return 1
+    }
+    return 0
 }
 ```
+
+边界（加了这个属性要自己负责的部分）：
+
+- **分配器不变**：`std_malloc`/`std_free` 仍是系统 malloc/free；class 实例
+  （`X_new`）仍来自 KMM 池，运行期字符串助手（`string_concat`、
+  `string_create` 等）的载荷也仍由 KMM 池分配。属性只关掉**编译器插入的**
+  记账与回收，不改变底层分配器——裸机（freestanding）没有 libc 时
+  `std_malloc` 依旧映射到 KMM 静态池（`kmm_v4_alloc_auto`）并且**不再被逐
+  对象回收**，随外层 KMM 作用域统一回卷；裸机下要跨作用域交出的内存请直接
+  用 `kmm_v4_global_alloc` + `kmm_v4_global_free`。
+- **系统 free 仍在**：`std_malloc` 出来的局部缓冲在作用域出口照旧发射
+  `free(p)`（系统 free，不是 KMM 回收），这是 libc 语义的一部分，不受
+  `#[no_kmm]` 影响。
+- **不再逐对象回收**：函数内创建的对象不会被单独归还，池对象随外层
+  KMM 作用域结束统一回卷。因此**不要把指向池对象的指针交到外层作用域之外**
+  （例如存进全局容器或返回给别的 KMM 函数长期持有）；跨作用域存活的对象
+  请用 `std_malloc` 分配并显式 `std_free`。
+- **不再自动深释放**：聚合对象（链表/树）的子树回收也不会发生，链式结构
+  需要自己遍历释放。
+- **不提升即不拷贝**：返回 String 时不生成 `string_clone_global`，返回值与
+  函数内对象共享同一份载荷，调用方负责其生命周期。
+- **只作用于自身函数体**：嵌套函数、闭包（lambda 体）各自按自己的规则生成，
+  不继承外层的 `#[no_kmm]`。
 
 ### SOR 模式下的集成
 

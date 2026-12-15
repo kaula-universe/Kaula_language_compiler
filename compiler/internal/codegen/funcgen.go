@@ -160,6 +160,10 @@ func (fg *FunctionGenerator) exprHasAllocCall(expr ast.Expression) bool {
 // shouldUseKMMScopeForFunc 函数级别的 KMM 判断，结合跨函数分析
 // 如果 SOR 跨函数分析确定函数是纯函数且函数体无 KMM 变量，则跳过 KMM
 func (fg *FunctionGenerator) shouldUseKMMScopeForFunc(funcName string, bodyStmts []ast.Statement) bool {
+	// #[no_kmm]：本函数不参与任何 KMM 托管，函数级作用域一律不发射
+	if fg.codegen.IsFuncNoKMM() {
+		return false
+	}
 	// 作用域合并：外层已有 KMM scope 时，内层跳过
 	if fg.codegen.IsInKMMScope() {
 		return false
@@ -626,6 +630,13 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 	// 必须在 useKMM 判定之前完成——bodyHasSurvivorType 依赖它豁免
 	// 「全程仅字面量赋值」的局部 String 变量。
 	fg.codegen.ScanStringVarOrigins(stmt.Body)
+
+	// #[no_kmm]：整段函数体生成期间禁止一切 KMM 自动发射（作用域、
+	// checkpoint/rewind、per-object survivor_free、promote、region 回收）。
+	// 必须在 RunStaticAnalysis / shouldUseKMMScope 之前置位，且 defer 恢复，
+	// 保证嵌套函数体不继承外层标记。
+	restoreNoKMM := fg.codegen.SetFuncNoKMM(stmt.NoKMM)
+	defer func() { fg.codegen.SetFuncNoKMM(restoreNoKMM) }()
 
 	shouldUseKMM := !stmt.NoKMM && !stmt.Inline
 	// 尾调用改写状态是"每函数"的：先取出外层（可能来自嵌套调用栈）的状态清空，
@@ -1125,6 +1136,10 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 
 	// Phase 3：main 的 SSO-only String 来源扫描（与普通函数同语义）
 	fg.codegen.ScanStringVarOrigins(stmt.Body)
+
+	// #[no_kmm]：main 同样受"函数内不发射任何 KMM 代码"约束
+	restoreNoKMM := fg.codegen.SetFuncNoKMM(stmt.NoKMM)
+	defer func() { fg.codegen.SetFuncNoKMM(restoreNoKMM) }()
 
 	// 作用域合并优化：先预判断，如果需要 KMM 则 EnterKMMScope 再生成 body
 	useKMM := !stmt.NoKMM && fg.shouldUseKMMScopeForBody(stmt.Body)
