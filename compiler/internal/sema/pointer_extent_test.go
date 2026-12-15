@@ -378,3 +378,72 @@ func TestPointerBounds_ReallocOtherVarNoEffect(t *testing.T) {
 		t.Fatalf("realloc 他人不影响 p，p[100] 越界必须报：%+v", ec.Errors())
 	}
 }
+
+// TestPointerBounds_CallocCompileTimeOOB calloc(count, size) 的常量越界必须在
+// 编译期拦截：kmm_v4_calloc(16, 4) = 64 字节 = 16 个 i32，p[20] 越界。
+// 此前 unwrapMallocLike 未识别 calloc，导致 mallocLikeConstantBytes 的乘积
+// 分支成为死代码（编译期漏检，仅 debug 护栏兜底）。
+func TestPointerBounds_CallocCompileTimeOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_calloc(16, 4))\n" +
+		"    p[20] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("calloc 常量越界必须报 pointer_index_out_of_bounds，实际错误：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_CallocInBoundsAccepted calloc 边界内索引（p[15] 为最后
+// 合法槽）不得误报。
+func TestPointerBounds_CallocInBoundsAccepted(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_calloc(16, 4))\n" +
+		"    p[0] = 1\n" +
+		"    p[15] = 9\n" +
+		"    std.io.println(p[0], p[15])\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("calloc 边界内索引被误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_CallocNonConstCountsPassthrough calloc 运行期 count
+// （kmm_v4_calloc(n, 4)，n 为变量）无法静态确定字节数，必须保守放行不误报。
+func TestPointerBounds_CallocNonConstCountsPassthrough(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i64 n = 16\n" +
+		"    i32* p = as<i32*>(std.memory.kmm_v4_calloc(n, 4))\n" +
+		"    p[20] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if boundsErrorFound(ec) {
+		t.Fatalf("calloc 运行期 count 不得静态误报：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_Kmm5AllocCompileTimeOOB kmm5_alloc（单参 size）的常量越界
+// 必须在编译期拦截：kmm5_alloc(16) = 4 个 i32，p[5] 越界。
+func TestPointerBounds_Kmm5AllocCompileTimeOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm5_alloc(16))\n" +
+		"    p[5] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("kmm5_alloc 常量越界必须报 pointer_index_out_of_bounds，实际错误：%+v", ec.Errors())
+	}
+}
+
+// TestPointerBounds_Kmm5AllocZeroCompileTimeOOB kmm5_alloc_zero 常量越界拦截。
+func TestPointerBounds_Kmm5AllocZeroCompileTimeOOB(t *testing.T) {
+	src := "fn main() {\n" +
+		"    i32* p = as<i32*>(std.memory.kmm5_alloc_zero(8))\n" +
+		"    p[2] = 1\n" +
+		"}\n"
+	ec := analyzeForBounds(t, src)
+	if !boundsErrorFound(ec) {
+		t.Fatalf("kmm5_alloc_zero 常量越界必须报 pointer_index_out_of_bounds，实际错误：%+v", ec.Errors())
+	}
+}

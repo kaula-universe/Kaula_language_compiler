@@ -25,6 +25,9 @@ kaulac test test/errors
 | p7_redecl.kl | redeclaration | 同作用域重复声明（错误） |
 | p8_call_nonfn.kl | calling_non_callable | 调用非函数标识符 |
 | p9_missing_return.kl | missing_return | 非 void 函数存在不经过 return 的路径 |
+| p10_pointer_oob.kl | pointer_index_out_of_bounds | 有界指针：常量分配 × 常量越界索引 |
+| p10b_calloc_oob.kl | pointer_index_out_of_bounds | 有界指针：calloc 双参乘积越界拦截 |
+| p10c_kmm5_alloc_oob.kl | pointer_index_out_of_bounds | 有界指针：kmm5_alloc 越界拦截 |
 
 > 兄弟控制流块里各自声明同名变量是**合法**写法（仅警告），正向回归见
 > `test/redecl_sibling_blocks.kl`。

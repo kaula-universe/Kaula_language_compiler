@@ -42,10 +42,13 @@ var codegenPrimitiveElemSize = map[string]int{
 	"int": 8, "float": 4, "double": 8,
 }
 
-// codegenMallocLikeNames malloc-like 分配函数的 C 名（含 std.memory 胶水最终形态）
+// codegenMallocLikeNames malloc-like 分配函数的 C 名（含 std.memory 胶水最终形态）。
+// 契约：**首参即字节数**（size）。kmm_v4_calloc 是双参（count, size），首参是
+// 元素个数而非字节数，故不在此表——由 extractAllocBytesFromText 单独处理乘积。
 var codegenMallocLikeNames = []string{
 	"kmm_v4_alloc_global(", "kmm_v4_global_alloc(", "kmm_v4_alloc_auto(", "kmm_v4_alloc(",
 	"kmm_v4_malloc(", "kmm_v4_bump(", "std_malloc(",
+	"kmm5_alloc_zero(", "kmm5_alloc_in(", "kmm5_alloc(",
 }
 
 // primitivePointerBase 若 kaulaType 是标量基类型的指针（i32*/char* 等），
@@ -81,6 +84,16 @@ func rawPointerTypeBase(t string) (string, bool) {
 // extractAllocBytesFromText 从生成的 C 初始化文本中提取 malloc-like 调用的
 // 常量字节数（0 = 未知）。识别字面量与 sizeof(<C 标量>) 两种实参形态。
 func extractAllocBytesFromText(initValue string) int {
+	// calloc 双参：首参是元素个数（count），须与 size 相乘才得到字节数。
+	// 单独走乘积路径，不能落入下方「首参即大小」的单参通用逻辑。
+	if idx := strings.Index(initValue, "kmm_v4_calloc("); idx >= 0 {
+		start := idx + len("kmm_v4_calloc(")
+		end := matchingCloseParen(initValue, start)
+		if end >= 0 {
+			return extractCallocBytesFromText(initValue[start:end])
+		}
+		return 0
+	}
 	for _, fn := range codegenMallocLikeNames {
 		idx := strings.Index(initValue, fn)
 		if idx < 0 {
@@ -104,6 +117,70 @@ func extractAllocBytesFromText(initValue string) int {
 		return 0 // 非常量实参（运行期大小）：本实现不追踪，保守放行
 	}
 	return 0
+}
+
+// matchingCloseParen 从 openIdx（已指向左括号之后）起扫描，返回与之匹配的
+// 右括号下标；找不到返回 -1。用于 calloc 这类实参内可含 sizeof(...) 的提取。
+func matchingCloseParen(s string, openIdx int) int {
+	depth := 1
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// topLevelCommaIndex 找平衡括号之外的第一个顶层逗号下标；找不到返回 -1。
+func topLevelCommaIndex(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// extractCallocBytesFromText 从 calloc 的实参文本（"count, size"，不含外层括号）
+// 提取常量字节数 count*size；任一实参无法静态确定即返回 0（保守放行）。
+func extractCallocBytesFromText(argsText string) int {
+	argsText = strings.TrimSpace(argsText)
+	if argsText == "" {
+		return 0
+	}
+	comma := topLevelCommaIndex(argsText)
+	if comma < 0 {
+		return 0
+	}
+	countArg := strings.TrimSpace(argsText[:comma])
+	sizeArg := strings.TrimSpace(argsText[comma+1:])
+	count, ok := parseDecimalPrefix(countArg)
+	if !ok || count <= 0 {
+		return 0
+	}
+	size := 0
+	if n, ok := parseDecimalPrefix(sizeArg); ok && n > 0 {
+		size = n
+	} else if sz, ok := cSizeofBytes(sizeArg); ok && sz > 0 {
+		size = sz
+	} else {
+		return 0
+	}
+	return count * size
 }
 
 // parseDecimalPrefix 解析十进制数字前缀；bool = 是否整个字符串都是数字。
@@ -428,7 +505,6 @@ func hasSurvivorOrigin(initValue string) bool {
 		strings.Contains(initValue, "kmm_v4_global_alloc(")
 }
 
-
 // clearExtentsForFunctionScope 函数体生成开始时清理容量登记：
 // 局部变量的容量与函数绑定（跨函数同名会污染）；成员键（"obj.field"）
 // 的宿主是局部对象时同样绑定函数；全局变量（含全局对象的成员）保留。
@@ -471,6 +547,7 @@ func (cg *CodeGenerator) clearExtentsForMemberInstance(obj string) {
 //     拷贝源容量值；
 //   - class 句柄：为每个标量指针字段发射成员影子声明（=0），并清理该
 //     实例名的旧成员登记。
+//
 // 返回需要前置的声明行（"" = 无）。
 func (cg *CodeGenerator) registerPointerExtentFromDeclFull(name, kaulaType string, initValue string, value ast.Expression, indent string) string {
 	var lines strings.Builder
@@ -531,13 +608,13 @@ func (cg *CodeGenerator) registerPointerExtentFromDeclFull(name, kaulaType strin
 	return lines.String()
 }
 
-
 // pointerExtentAssignPrefix 赋值语句的容量跟踪前缀（stmtgen 调用点：
 // generateAssignEscapeStatement 之后、普通赋值生成之前/之后组合）。
 // 覆盖三种 RHS 形态：
-//   1. malloc-like 常量分配 → 直接登记常量容量（无前缀行）；
-//   2. malloc-like 运行期分配 → 影子赋值 + 影子表达式登记；
-//   3. 别名（标识符/成员读出）→ 源容量值拷贝（复制赋值时刻的容量）。
+//  1. malloc-like 常量分配 → 直接登记常量容量（无前缀行）；
+//  2. malloc-like 运行期分配 → 影子赋值 + 影子表达式登记；
+//  3. 别名（标识符/成员读出）→ 源容量值拷贝（复制赋值时刻的容量）。
+//
 // 前缀行发射后由调用方拼接正常的赋值生成（不截断既有机制）。
 func (sg *StatementGenerator) pointerExtentAssignPrefix(stmt *ast.ExpressionStatement) string {
 	bin, ok := stmt.Expression.(*ast.BinaryExpression)
@@ -690,7 +767,6 @@ func (sg *StatementGenerator) pointerExtentAssignIdentPrefix(name string, rhs as
 	return ""
 }
 
-
 // cgUnwrapMalloc / constMallocBytes / cgMallocSizeText / hasSurvivorOriginExpr
 // ——赋值路径的辅助（与声明路径共用判定）。
 func cgUnwrapMalloc(cg *CodeGenerator, expr ast.Expression) *ast.CallExpression {
@@ -753,10 +829,11 @@ func hasSurvivorOriginExpr(expr ast.Expression, cg *CodeGenerator) bool {
 	return false
 }
 
-
 // declAliasSource 声明初始化式的别名源容量键：
-//   q = p        → "p"
-//   q = s.samples → "s.samples"
+//
+//	q = p        → "p"
+//	q = s.samples → "s.samples"
+//
 // 非别名（malloc-like/表达式）返回 ""。
 func declAliasSource(value ast.Expression) string {
 	expr := value
@@ -779,7 +856,6 @@ func declAliasSource(value ast.Expression) string {
 	}
 	return ""
 }
-
 
 // ---------------------------------------------------------------------------
 // 窄类型截断检查（item5，debug 模式；与溢出检查同一开关）

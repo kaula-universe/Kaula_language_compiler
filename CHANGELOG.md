@@ -10,6 +10,29 @@
 ## [Unreleased]
 
 ### Fixed
+- **有界指针 malloc-like 名单统一（修复 calloc / kmm5 系分配的编译期漏检）**：
+  越界护栏的 malloc-like 识别名单此前在 sema（编译期，release 也生效）、
+  codegen 声明路径（C 文本）、codegen 赋值路径（AST）三处不一致，导致
+  同一分配在不同路径/构建模式下漏检：
+  - `kmm_v4_calloc(count, size)` 是双参（首参为元素个数，非字节数），
+    不能进「首参即大小」的单参名单。此前 sema 的 `unwrapMallocLike`
+    未单独识别 calloc，使 `mallocLikeConstantBytes` 的 count*size 乘积
+    分支成为**死代码**——calloc 分配的常量越界在编译期完全不拦（仅
+    debug 护栏兜底，release 漏检）。修复：`unwrapMallocLike` 单独识别
+    `kmm_v4_calloc`；codegen 声明路径新增 calloc 乘积提取
+    （`extractCallocBytesFromText` + 平衡括号扫描，支持 `sizeof(标量)`
+    作为 size 实参）。
+  - `kmm5_alloc / kmm5_alloc_zero / kmm5_alloc_in`（V5 分配器，单参或
+    首参即 size）此前 sema 与 codegen 声明路径均未登记——release 漏检。
+    修复：三处名单统一补入 kmm5 系。
+  效果：calloc/kmm5 系的常量越界现在在编译期拦截（`--release` 同样
+  生效），debug 下运行期索引走护栏；边界内访问与运行期 count 保守放行，
+  零误报。
+  回归：`sema/pointer_extent_test.go` 5 用例（calloc 常量越界/边界内/
+  运行期 count 放行、kmm5 系越界）、`codegen/pointer_extents_alloc_family_test.go`
+  4 用例（calloc/kmm5 护栏容量 + release 零发射）；语料
+  `test/pointer_bounds_alloc_family.kl`（双模式）与负向
+  `test/errors/p10b_calloc_oob.kl`、`test/errors/p10c_kmm5_alloc_oob.kl`。
 - **值约束分派支持 const 编译期开关（修复静默 fallback 走错分支）**：
   comptime 求值器（`evalIdent`）此前只认字面量与内置 true/false/null，
   `const DEBUG = true` 传入前缀调用的值约束（`tree(mode = :true)`）时

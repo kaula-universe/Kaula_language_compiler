@@ -46,10 +46,14 @@ var kaulaPrimitiveElemSize = map[string]int{
 	"i64_t": 8, "u64_t": 8,
 }
 
-// semaMallocLikeSet 单参 malloc 类分配函数（与 codegen IsMallocLikeCall 同口径）
+// semaMallocLikeSet 单参 malloc 类分配函数（与 codegen IsMallocLikeCall 同口径）。
+// 契约：**首参即字节数**（size）。kmm_v4_calloc 是双参（count, size），
+// 首参是元素个数而非字节数，故**不在此集合**，由 unwrapMallocLike 单独识别
+// 后交给 mallocLikeConstantBytes 的 calloc 分支做乘积换算。
 var semaMallocLikeSet = map[string]bool{
 	"std_malloc": true, "kmm_v4_malloc": true, "kmm_v4_alloc": true,
 	"kmm_v4_alloc_auto": true, "kmm_v4_bump": true, "kmm_v4_global_alloc": true,
+	"kmm5_alloc": true, "kmm5_alloc_zero": true, "kmm5_alloc_in": true,
 }
 
 // rawPointerElemBase 若 t 是裸指针类型标注（T* 或 *T），返回基类型名。
@@ -104,7 +108,7 @@ func unwrapMallocLike(expr ast.Expression) *ast.CallExpression {
 			case *ast.MemberAccessExpression:
 				fnName = f.Member
 			}
-			if semaMallocLikeSet[fnName] {
+			if semaMallocLikeSet[fnName] || fnName == "kmm_v4_calloc" {
 				return e
 			}
 			return nil
