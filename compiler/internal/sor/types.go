@@ -112,6 +112,10 @@ type SORObject struct {
 	// ResourceKind 表示资源种类（如 "file", "socket", "lock", "memory" 等）。
 	// 用于错误信息和资源特定的处理逻辑。
 	ResourceKind string
+
+	// IsBorrow 标记该对象是指向已有内存的借用指针（指针算术 / 取址 / 成员访问 / 索引派生），
+	// 不持有独立分配，作用域结束无需释放。内存决策据此输出 Stack+None。
+	IsBorrow bool
 }
 
 // ============================================================================

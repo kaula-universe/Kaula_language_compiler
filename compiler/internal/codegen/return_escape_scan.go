@@ -57,6 +57,10 @@ type ReturnEscapeScan struct {
 	// 函数名 → 变量名集合。这些变量只做只读/借用，不会把链带出当前
 	// bump 区，因此 codegen 对它们同样跳过 promote / per-object free。
 	Receivers map[string]map[string]bool
+	// BorrowReturnFns 返回借用指针的本地函数集合（迭代到不动点）。
+	// 识别"指针算术/取址/解引用/成员访问/索引派生指针，或透传此类值"的函数；
+	// 调用点结果据此标记借用，不 promote 不 free（见 computeBorrowReturnFns）。
+	BorrowReturnFns map[string]bool
 }
 
 // 链构造器允许的 bump 分配入口。刻意排除 kmm_v4_alloc_global / promote：
@@ -104,6 +108,10 @@ func ScanReturnEscapeChains(program *ast.Program) *ReturnEscapeScan {
 	}
 
 	borrowOnly := computeBorrowOnlyFunctions(fns)
+
+	// 返回借用指针函数集合（跨函数借用返回传播，default 模式同样生效）：
+	// 供 recordPointerBorrowFromAST 识别 `T* p = fn(...)` 的借用结果。
+	scan.BorrowReturnFns = computeBorrowReturnFns(fns)
 
 	// 步骤 2：链构造器最大不动点。每轮把新确认的函数加入集合，直到不再增长。
 	for {
@@ -724,6 +732,193 @@ func unwrapBareIdentifier(expr ast.Expression) (string, bool) {
 }
 
 // ---------------------------------------------------------------------------
+// 返回借用指针的函数不动点（跨函数借用返回传播）
+// ---------------------------------------------------------------------------
+
+// computeBorrowReturnFns 迭代到不动点，识别"返回借用指针"的本地函数。
+//
+// 判据：返回类型含 "*"，且所有非空 return 值都指向已有内存——
+//   1. 借用表达式（指针算术 / 取址 / 解引用 / 成员访问 / 索引）；
+//   2. 函数体内由借用表达式或借用函数调用初始化的局部指针；
+//   3. 指针形参透传；
+//   4. 调用已知返回借用的函数（跨函数传播）。
+// 存在任何非借用 return（如 return kmm_v4_alloc(...)）则保守地不标记。
+// 对 DAG 依赖自底向上收敛；对递归/循环依赖保守地不标记（安全，宁漏勿错）。
+func computeBorrowReturnFns(fns map[string]*ast.FunctionStatement) map[string]bool {
+	result := make(map[string]bool)
+	for {
+		changed := false
+		for name, fn := range fns {
+			if result[name] || name == "main" {
+				continue
+			}
+			if borrowReturnFn(fn, result) {
+				result[name] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return result
+}
+
+func borrowReturnFn(fn *ast.FunctionStatement, known map[string]bool) bool {
+	if fn == nil || !strings.Contains(fn.ReturnType, "*") {
+		return false
+	}
+	locals := borrowReturnLocals(fn.Body, known)
+	params := make(map[string]bool)
+	for i, p := range fn.Params {
+		if i < len(fn.ParamTypes) && isPointerDeclType(fn.ParamTypes[i]) {
+			params[p] = true
+		}
+	}
+	returns := collectReturnExprs(fn.Body)
+	if len(returns) == 0 {
+		return false
+	}
+	for _, rv := range returns {
+		if rv == nil {
+			continue
+		}
+		if isBorrowReturnExpr(rv) {
+			continue
+		}
+		if id, ok := rv.(*ast.Identifier); ok && id != nil {
+			if locals[id.Name] || params[id.Name] {
+				continue
+			}
+		}
+		if call, ok := rv.(*ast.CallExpression); ok && call != nil {
+			if known[calledFuncName(call.Function)] {
+				continue
+			}
+		}
+		return false // 存在非借用 return
+	}
+	return true
+}
+
+// isBorrowReturnExpr 判断表达式是否"定位已有内存"的借用指针——不产生新分配。
+// 覆盖：指针算术（ptr +/- int）、取址（&x）、解引用（*p）、成员访问（obj.field）、
+// 数组下标（arr[i]），以及这些形式的强转/括号包装。
+// 刻意排除 CallExpression（alloc/new/构造是真实分配，不是借用）与字面量。
+func isBorrowReturnExpr(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case nil:
+		return false
+	case *ast.TypeCastExpression:
+		return isBorrowReturnExpr(e.Expression)
+	case *ast.ParenExpression:
+		return isBorrowReturnExpr(e.Inner)
+	case *ast.BinaryExpression:
+		if e.Operator == "+" || e.Operator == "PLUS" {
+			return isBorrowReturnExpr(e.Left) || isBorrowReturnExpr(e.Right)
+		}
+		if e.Operator == "-" || e.Operator == "MINUS" {
+			return isBorrowReturnExpr(e.Left)
+		}
+		return false
+	case *ast.UnaryExpression:
+		return e.Operator == "&" || e.Operator == "*"
+	case *ast.MemberAccessExpression:
+		return true
+	case *ast.MemberExpression:
+		return true
+	case *ast.IndexExpression:
+		return true
+	default:
+		return false
+	}
+}
+
+// borrowReturnLocals 递归收集函数体内"由借用来源初始化的指针局部变量"。
+func borrowReturnLocals(body []ast.Statement, known map[string]bool) map[string]bool {
+	locals := make(map[string]bool)
+	var walk func([]ast.Statement)
+	walk = func(stmts []ast.Statement) {
+		for _, st := range stmts {
+			if st == nil {
+				continue
+			}
+			switch v := st.(type) {
+			case *ast.VariableDeclaration:
+				for _, d := range v.AllDeclarators() {
+					if d == nil || !isPointerDeclType(d.Type) {
+						continue
+					}
+					if isBorrowReturnExpr(d.Value) {
+						locals[d.Name] = true
+					} else if call, ok := d.Value.(*ast.CallExpression); ok && call != nil {
+						if known[calledFuncName(call.Function)] {
+							locals[d.Name] = true
+						}
+					}
+				}
+			case *ast.IfStatement:
+				if v != nil {
+					walk(v.Body)
+					walk(v.Else)
+				}
+			case *ast.WhileStatement:
+				if v != nil {
+					walk(v.Body)
+				}
+			case *ast.ForStatement:
+				if v != nil {
+					walk(v.Body)
+				}
+			case *ast.BlockStatement:
+				if v != nil {
+					walk(v.Statements)
+				}
+			}
+		}
+	}
+	walk(body)
+	return locals
+}
+
+// collectReturnExprs 递归收集函数体内所有 return 语句的返回值表达式。
+func collectReturnExprs(body []ast.Statement) []ast.Expression {
+	var rets []ast.Expression
+	var walk func([]ast.Statement)
+	walk = func(stmts []ast.Statement) {
+		for _, st := range stmts {
+			if st == nil {
+				continue
+			}
+			switch v := st.(type) {
+			case *ast.ReturnStatement:
+				if v != nil {
+					rets = append(rets, v.Value)
+				}
+			case *ast.IfStatement:
+				if v != nil {
+					walk(v.Body)
+					walk(v.Else)
+				}
+			case *ast.WhileStatement:
+				if v != nil {
+					walk(v.Body)
+				}
+			case *ast.ForStatement:
+				if v != nil {
+					walk(v.Body)
+				}
+			case *ast.BlockStatement:
+				if v != nil {
+					walk(v.Statements)
+				}
+			}
+		}
+	}
+	walk(body)
+	return rets
+}
+
 // 借用函数（borrow-only）不动点
 // ---------------------------------------------------------------------------
 

@@ -121,6 +121,11 @@ type Stmt struct {
 	// StmtWrite 时表示赋值的右值为 extern 函数调用。
 	// 供逃逸分析将此类变量标记为外部逃逸来源。
 	IsExternCall bool
+
+	// IsBorrow 标记该 let 的初始化表达式是"借用指针"（指针算术 / 取址 / 成员访问 / 索引），
+	// 即指针指向已有内存、不产生新堆分配。内存决策据此输出 Stack+None，
+	// 而不是误判为需要 BumpPool 分配 + 作用域回收的独占对象。
+	IsBorrow bool
 }
 
 // ============================================================================
@@ -258,6 +263,14 @@ func (a *SORAnalyzer) execLet(stmt Stmt) {
 	// 记录声明所在函数（Stmt.CallerName），供决策按 (函数, 变量名) 定位
 	objID := a.tracker.NewObjectIn(stmt.CallerName, stmt.VarName, stmt.TypeName, stmt.IsComposite, stmt.Line)
 	a.log(fmt.Sprintf("  -> 创建对象 %s (fn=%q), 状态: %s", stmt.VarName, stmt.CallerName, StateOwned))
+
+	// 借用指针：初始化表达式是"定位已有内存"的指针（指针算术/取址/成员访问/索引），
+	// 标记 IsBorrow，内存决策据此输出 Stack+None（不分配不释放）。
+	if stmt.IsBorrow {
+		if obj := a.tracker.GetObject(objID); obj != nil {
+			obj.IsBorrow = true
+		}
+	}
 
 	// 检查是否是资源类型，如果是则标记为资源
 	if resourceInfo, ok := a.resources.GetResourceInfo(stmt.TypeName); ok {

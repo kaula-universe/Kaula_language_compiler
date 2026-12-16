@@ -1,0 +1,55 @@
+# 回归：借用指针（指针算术派生 + 跨函数返回）不得被 SOR 误判为自有对象。
+#
+# 缺陷现场 1（局部）：`u8* p = as<u8*>(as<i64>(b.base) + 8)` 这类"指针算术派生指针"
+# 被 SOR 误判为自有对象，两个后果：
+#   1. codegen 在声明处发射 kmm_v4_alloc_auto(sizeof(u8)) 幽灵分配；
+#   2. 作用域出口对 p 做 survivor_free，释放掉指向 arena 内部的借用视图。
+#
+# 缺陷现场 2（跨函数）：`u8* r = offset_ptr(&b, 8)` 中，offset_ptr 内部 q 是借用指针
+# 且 return 逃逸，调用点结果 r 之前被误判为 BumpPool 分配 + survivor_free，
+# 同样释放指向 arena 内部的借用视图。
+#
+# 修复：SOR 识别"借用指针"语义类（指针算术/取址/成员访问/索引），
+#   输出 Stack+None（不分配不释放）；跨函数返回值借用传播，
+#   调用点结果同样标记借用。
+#
+# 本用例让 p/r 指向 arena 内部偏移 8 处，作用域退出后读取该字节值必须完好（42）。
+
+import std.io
+import std.memory
+
+struct Bump {
+    base: u8*
+    offset: i64
+    capacity: i64
+}
+
+fn touch(Bump* b) {
+    u8* p = as<u8*>(as<i64>(b.base) + 8)
+    std.io.println("p[0] = ", p[0])
+}
+
+// 跨函数：派生指针 return 逃逸，调用点结果应标记借用
+fn offset_ptr(Bump* b, i64 n) u8* {
+    u8* q = as<u8*>(as<i64>(b.base) + n)
+    return q
+}
+
+fn main() -> i32 {
+    u8* buf = as<u8*>(std.memory.kmm_v4_global_alloc(64))
+    buf[8] = 42
+    Bump b
+    b.base = buf
+    b.offset = 0
+    b.capacity = 64
+    touch(&b)
+
+    u8* r = offset_ptr(&b, 8)
+
+    if buf[8] != 42 || r[0] != 42 {
+        std.io.println("FAIL borrowed pointer freed: buf[8]=", buf[8], " r[0]=", r[0])
+        return 1
+    }
+    std.io.println("borrow OK: buf[8]=", buf[8], " r[0]=", r[0])
+    return 0
+}

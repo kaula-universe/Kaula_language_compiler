@@ -43,6 +43,10 @@ type ParamOwnership struct {
 type ReturnOwnership struct {
 	Type string
 	Mode OwnershipMode
+
+	// IsBorrow 标记该函数返回借用指针（指向已有内存、不产生新分配）。
+	// 调用点结果据此标记为借用，不分配不释放。
+	IsBorrow bool
 }
 
 // FuncOwnershipSig 函数所有权签名
@@ -247,6 +251,9 @@ func (ipa *InterProcAnalyzer) buildFuncSigsFromAST(program *ast.Program) {
 	if program == nil {
 		return
 	}
+	// 迭代到不动点的"返回借用指针"函数集合（含跨函数调用链传播），
+	// 供签名 IsBorrow 字段使用。
+	borrowFns := collectBorrowReturnFns(program)
 	for _, stmt := range program.Statements {
 		if fn, ok := stmt.(*ast.FunctionStatement); ok {
 			sig := &FuncOwnershipSig{Name: fn.Name}
@@ -273,8 +280,9 @@ func (ipa *InterProcAnalyzer) buildFuncSigsFromAST(program *ast.Program) {
 					retMode = ModeOwned
 				}
 				sig.Returns = append(sig.Returns, ReturnOwnership{
-					Type: fn.ReturnType,
-					Mode: retMode,
+					Type:     fn.ReturnType,
+					Mode:     retMode,
+					IsBorrow: borrowFns[fn.Name],
 				})
 			}
 			ipa.sigs[fn.Name] = sig

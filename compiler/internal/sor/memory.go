@@ -73,6 +73,9 @@ type MemoryDecision struct {
 	ScopeID           int             // 所属作用域
 	IsComposite       bool            // 是否复合类型
 	ExtractedChildren map[string]bool // extract 后的 hollow 子元素
+
+	// IsBorrow 标记该变量是指向已有内存的借用指针，不分配不释放。
+	IsBorrow bool
 }
 
 func (d *MemoryDecision) String() string {
@@ -190,6 +193,14 @@ func (ma *MemoryAnalyzer) buildDecision(obj *SORObject) *MemoryDecision {
 	default:
 		d.AllocKind = AllocBumpPool
 		d.DropAction = DropScopeEnd
+	}
+
+	// 借用指针（指针算术 / 取址 / 成员访问 / 索引派生）指向已有内存：
+	// 不持有独立分配，作用域结束也不应释放。无论所有权状态如何，一律 Stack+None。
+	if obj.IsBorrow {
+		d.IsBorrow = true
+		d.AllocKind = AllocStack
+		d.DropAction = DropNone
 	}
 
 	return d
@@ -335,6 +346,11 @@ func AnalyzeFullWithAST(program interface {
 	// 将逃逸结果应用到内存决策
 	// 只有高逃逸级别（EscReturn+）才强制分配策略，低级别逃逸暂设默认值，后续由大小路由优化
 	for _, d := range result.Decisions {
+		// 借用指针不参与逃逸驱动的分配升级：它不持有分配，逃逸应由所有权检查报错，
+		// 而不是被"提升"成一次堆分配。
+		if d.IsBorrow {
+			continue
+		}
 		if level, ok := result.Escape[d.ObjID]; ok {
 			if EscapeForcesAlloc(level) {
 				d.AllocKind = EscapeToAlloc(level)
@@ -350,6 +366,10 @@ func AnalyzeFullWithAST(program interface {
 	}
 	result.Sizes = ts.AnalyzeSizes(tracker)
 	for _, d := range result.Decisions {
+		// 借用指针不参与大小路由：它不持有分配，大小是"指向类型"而非"对象本身"。
+		if d.IsBorrow {
+			continue
+		}
 		// 高逃逸级别对象已由 EscapeForcesAlloc 锁定，跳过大小路由
 		if level, ok := result.Escape[d.ObjID]; ok && EscapeForcesAlloc(level) {
 			continue

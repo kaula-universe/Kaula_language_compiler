@@ -1,4 +1,4 @@
-﻿package sor
+package sor
 
 import (
 	"fmt"
@@ -140,10 +140,13 @@ func extractStmtsFromAST(program *ast.Program) []Stmt {
 	// 预扫描套用类型（adopt）：套用类型不进入 SOR 借用/所有权系统，
 	// 其变量不注册为 SORObject，避免 C 侧不透明句柄被误纳入生命周期管理。
 	adoptTypes := collectAdoptTypes(program)
+	// 预扫描返回借用指针的函数（跨函数返回值借用传播）：
+	// 这些函数返回指向已有内存的指针，调用点结果同样不应分配/释放。
+	borrowReturnFns := collectBorrowReturnFns(program)
 	caller := "" // 修复 #25：追踪当前所在函数名（跨函数转移定位）
 	for _, s := range program.Statements {
 		if s != nil {
-			extractStatement(s, &stmts, &caller, externFns, adoptTypes)
+			extractStatement(s, &stmts, &caller, externFns, adoptTypes, borrowReturnFns)
 		}
 	}
 	return stmts
@@ -188,7 +191,214 @@ func externCallName(expr ast.Expression, externFns map[string]string) string {
 	return ""
 }
 
-func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns map[string]string, adoptTypes map[string]bool) {
+// isBorrowExpr 判断初始化表达式是否"定位已有内存"的借用指针——不产生新堆分配。
+// 覆盖：指针算术（ptr +/- int）、取址（&x）、解引用（*p）、成员访问（obj.field）、
+// 数组下标（arr[i]），以及这些形式的强转/括号包装。
+// 刻意排除 CallExpression（alloc / new / 构造是真实分配，不是借用）与字面量。
+// 与 codegen 侧 initProvidesPointer 的差别：那里把"分配调用/别名"也视为"已提供
+// 指针"，这里只识别"视图/别名"——两者分工不同，不可互相替代。
+func isBorrowExpr(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case nil:
+		return false
+	case *ast.TypeCastExpression:
+		return isBorrowExpr(e.Expression)
+	case *ast.ParenExpression:
+		return isBorrowExpr(e.Inner)
+	case *ast.BinaryExpression:
+		// 指针算术：ptr + int / int + ptr / ptr - int 产出指向已有内存的指针。
+		// ptr - ptr 产出整数（ptrdiff），不算借用。
+		if e.Operator == "+" || e.Operator == "PLUS" {
+			return isBorrowExpr(e.Left) || isBorrowExpr(e.Right)
+		}
+		if e.Operator == "-" || e.Operator == "MINUS" {
+			return isBorrowExpr(e.Left)
+		}
+		return false
+	case *ast.UnaryExpression:
+		// 取址 &x 与解引用 *p 都指向已有内存；取负/取反不是。
+		return e.Operator == "&" || e.Operator == "*"
+	case *ast.MemberAccessExpression:
+		return true
+	case *ast.MemberExpression:
+		return true
+	case *ast.IndexExpression:
+		return true
+	default:
+		return false
+	}
+}
+
+
+// ============================================================================
+// 跨函数返回值借用传播
+// ============================================================================
+
+// collectBorrowReturnFns 迭代到不动点，识别所有"返回借用指针"的本地函数。
+// 传播规则：若 fnA 的 return 值是"调用返回借用的函数 fnB 的结果"，则 fnA 也返回借用，
+// 调用点结果同样不分配不释放。
+// 对 DAG 依赖自底向上收敛；对递归/循环依赖保守地不标记（安全，宁漏勿错）。
+func collectBorrowReturnFns(program *ast.Program) map[string]bool {
+	result := make(map[string]bool)
+	if program == nil {
+		return result
+	}
+	// 收集本地函数（extern 函数不在 AST 函数定义里，天然排除）
+	allFns := make(map[string]*ast.FunctionStatement)
+	for _, s := range program.Statements {
+		if fn, ok := s.(*ast.FunctionStatement); ok && fn != nil {
+			allFns[fn.Name] = fn
+		}
+	}
+	// 不动点迭代：反复扫描，直到没有新函数被标记。
+	// 已标记集合逐步扩张，覆盖跨越多层的调用链（wrapper → helper → base）。
+	for {
+		changed := false
+		for name, fn := range allFns {
+			if result[name] {
+				continue
+			}
+			if funcReturnsBorrow(fn, result) {
+				result[name] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return result
+}
+
+// funcReturnsBorrow 判断函数是否返回借用指针（指向已有内存、不产生新分配）。
+// known 是"已确认返回借用"的函数集合（迭代中逐步扩张），用于跨函数调用链传播。
+// 判定：返回类型含 "*"，且所有非空 return 值都指向已有内存——
+//   1. 借用表达式（指针算术 / 取址 / 解引用 / 成员访问 / 索引）；
+//   2. 函数体内由借用表达式或借用函数调用初始化的局部指针变量；
+//   3. 指针类型的形参（透传借用）；
+//   4. 调用 known 中返回借用的函数（跨函数传播）。
+// 存在任何非借用 return（如 return alloc(...)）则保守地不标记。
+func funcReturnsBorrow(fn *ast.FunctionStatement, known map[string]bool) bool {
+	if fn == nil || !strings.Contains(fn.ReturnType, "*") {
+		return false
+	}
+	borrowLocals := collectBorrowLocals(fn.Body, known)
+	params := make(map[string]bool)
+	for i, p := range fn.Params {
+		if i < len(fn.ParamTypes) && strings.Contains(fn.ParamTypes[i], "*") {
+			params[p] = true
+		}
+	}
+	returns := collectReturnExprs(fn.Body)
+	if len(returns) == 0 {
+		return false
+	}
+	for _, rv := range returns {
+		if rv == nil {
+			continue
+		}
+		if isBorrowExpr(rv) {
+			continue
+		}
+		if id, ok := rv.(*ast.Identifier); ok && id != nil {
+			if borrowLocals[id.Name] || params[id.Name] {
+				continue
+			}
+		}
+		if call, ok := rv.(*ast.CallExpression); ok && call != nil && call.Function != nil {
+			if known[extractFuncName(call.Function)] {
+				continue
+			}
+		}
+		return false // 存在非借用 return
+	}
+	return true
+}
+
+// collectBorrowLocals 递归收集函数体内"由借用来源初始化的指针局部变量"。
+// 借用来源：借用表达式（指针算术/取址/成员访问/索引），或调用返回借用的函数（known）。
+func collectBorrowLocals(body []ast.Statement, known map[string]bool) map[string]bool {
+	locals := make(map[string]bool)
+	var walk func([]ast.Statement)
+	walk = func(stmts []ast.Statement) {
+		for _, s := range stmts {
+			if s == nil {
+				continue
+			}
+			switch st := s.(type) {
+			case *ast.VariableDeclaration:
+				if st != nil && strings.HasSuffix(st.Type, "*") {
+					if isBorrowExpr(st.Value) {
+						locals[st.Name] = true
+					} else if call, ok := st.Value.(*ast.CallExpression); ok && call != nil && call.Function != nil {
+						if known[extractFuncName(call.Function)] {
+							locals[st.Name] = true
+						}
+					}
+				}
+			case *ast.IfStatement:
+				if st != nil {
+					walk(st.Body)
+					walk(st.Else)
+				}
+			case *ast.WhileStatement:
+				if st != nil {
+					walk(st.Body)
+				}
+			case *ast.ForStatement:
+				if st != nil {
+					walk(st.Body)
+				}
+			case *ast.BlockStatement:
+				if st != nil {
+					walk(st.Statements)
+				}
+			}
+		}
+	}
+	walk(body)
+	return locals
+}
+
+// collectReturnExprs 递归收集函数体内所有 return 语句的返回值表达式。
+func collectReturnExprs(body []ast.Statement) []ast.Expression {
+	var rets []ast.Expression
+	var walk func([]ast.Statement)
+	walk = func(stmts []ast.Statement) {
+		for _, s := range stmts {
+			if s == nil {
+				continue
+			}
+			switch st := s.(type) {
+			case *ast.ReturnStatement:
+				if st != nil {
+					rets = append(rets, st.Value)
+				}
+			case *ast.IfStatement:
+				if st != nil {
+					walk(st.Body)
+					walk(st.Else)
+				}
+			case *ast.WhileStatement:
+				if st != nil {
+					walk(st.Body)
+				}
+			case *ast.ForStatement:
+				if st != nil {
+					walk(st.Body)
+				}
+			case *ast.BlockStatement:
+				if st != nil {
+					walk(st.Statements)
+				}
+			}
+		}
+	}
+	walk(body)
+	return rets
+}
+
+func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns map[string]string, adoptTypes map[string]bool, borrowReturnFns map[string]bool) {
 	if s == nil {
 		return
 	}
@@ -229,6 +439,19 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 		if fn := externCallName(stmt.Value, externFns); fn != "" {
 			letStmt.IsExternCall = true
 			letStmt.FuncName = fn
+		}
+		// 借用指针：声明类型是指针，且初始化表达式定位已有内存
+		// （指针算术/取址/解引用/成员访问/索引）→ 不分配不释放。
+		// 数组类型后缀是 "]"、值类型不是 "*"，天然被 HasSuffix("*") 排除。
+		// 跨函数：调用返回借用指针的函数，结果同样是借用（不分配不释放）。
+		if strings.HasSuffix(typeName, "*") {
+			if isBorrowExpr(stmt.Value) {
+				letStmt.IsBorrow = true
+			} else if call, ok := stmt.Value.(*ast.CallExpression); ok && call != nil && call.Function != nil {
+				if borrowReturnFns[extractFuncName(call.Function)] {
+					letStmt.IsBorrow = true
+				}
+			}
 		}
 		*stmts = append(*stmts, letStmt)
 
@@ -288,13 +511,13 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 		// 插入分支入口标记
 		*stmts = append(*stmts, BranchEnterStmt(stmt.Pos.Line, "if (...)"))
 		for _, bodyStmt := range stmt.Body {
-			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes)
+			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 		if len(stmt.Else) > 0 {
 			// 插入 else 标记
 			*stmts = append(*stmts, BranchElseStmt(stmt.Pos.Line, "else"))
 			for _, elseStmt := range stmt.Else {
-				extractStatement(elseStmt, stmts, caller, externFns, adoptTypes)
+				extractStatement(elseStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 			}
 		}
 		// 插入分支出口标记
@@ -307,7 +530,7 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 		// 插入循环入口标记（迭代次数未知，传 0）
 		*stmts = append(*stmts, LoopEnterStmt(stmt.Pos.Line, "while (...)", 0))
 		for _, bodyStmt := range stmt.Body {
-			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes)
+			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 		// 插入循环出口标记
 		*stmts = append(*stmts, LoopExitStmt(stmt.Pos.Line, "endwhile"))
@@ -317,14 +540,14 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 			return
 		}
 		if stmt.Init != nil {
-			extractStatement(stmt.Init, stmts, caller, externFns, adoptTypes)
+			extractStatement(stmt.Init, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 		// 尝试静态推断迭代次数
 		iterCount := estimateForLoopIterCount(stmt)
 		// 插入循环入口标记
 		*stmts = append(*stmts, LoopEnterStmt(stmt.Pos.Line, "for (...)", iterCount))
 		for _, bodyStmt := range stmt.Body {
-			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes)
+			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 		// 插入循环出口标记
 		*stmts = append(*stmts, LoopExitStmt(stmt.Pos.Line, "endfor"))
@@ -339,7 +562,7 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 			*caller = stmt.Name
 		}
 		for _, bodyStmt := range stmt.Body {
-			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes)
+			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 		*caller = savedCaller
 
@@ -368,7 +591,7 @@ func extractStatement(s ast.Statement, stmts *[]Stmt, caller *string, externFns 
 			if _, ok := ast.BarePrefixParamName(bodyStmt); ok {
 				continue
 			}
-			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes)
+			extractStatement(bodyStmt, stmts, caller, externFns, adoptTypes, borrowReturnFns)
 		}
 
 	default:

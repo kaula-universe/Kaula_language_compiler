@@ -4078,6 +4078,15 @@ func (cg *CodeGenerator) InChainFunction() bool {
 	return cg.currentChain != nil
 }
 
+// IsBorrowReturnFunc 判断 name 是否为"返回借用指针"的本地函数（全局预扫描结果）。
+// 调用点 `T* p = fn(...)` 的结果据此标记为借用，不 promote 不 free。
+func (cg *CodeGenerator) IsBorrowReturnFunc(name string) bool {
+	if name == "" || cg.returnEscapeScan == nil {
+		return false
+	}
+	return cg.returnEscapeScan.BorrowReturnFns[name]
+}
+
 // IsChainValueVar 报告 name 是否为当前链构造器的「链值」（bump 分配/链调用结果）。
 func (cg *CodeGenerator) IsChainValueVar(name string) bool {
 	if name == "" || cg.currentChain == nil {

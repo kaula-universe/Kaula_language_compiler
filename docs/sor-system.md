@@ -257,6 +257,48 @@ func (ma *MemoryAnalyzer) Analyze(obj *SORObject) (AllocKind, DropAction) {
 }
 ```
 
+### 7.5 借用指针与跨函数借用返回传播
+
+「借用指针」是指向已有内存、不产生新分配的指针——由指针算术（`ptr + n`）、
+取址（`&x`）、解引用（`*p`）、成员访问（`obj.field`）、数组下标（`arr[i]`）
+派生。它只是宿主内存的视图/别名，作用域结束不持有需要释放的独立分配。
+
+SOR 把这类指针单独归类，内存决策输出 `Stack + None`（不分配、不释放），
+避免把借用视图误判为自有对象，从而防止：
+
+1. 声明处发射幽灵分配（`kmm_v4_alloc_auto(sizeof(*p))`）；
+2. 作用域出口对借用视图做 `survivor_free`，释放掉指向 arena 内部的指针。
+
+识别入口是 `adapter.go` 的 `isBorrowExpr`（刻意排除 `CallExpression`——
+alloc/new/构造是真实分配，不是借用），并在 `analyzer.go` 的 `execLet`
+把 `IsBorrow` 标记传播到 `SORObject`。
+
+#### 跨函数返回值借用传播
+
+当函数**返回**借用指针时，调用点结果同样应标记借用：
+
+```kaula
+fn base_ptr(Bump* b, i64 n) u8* {
+    return as<u8*>(as<i64>(b.base) + n)  // 借用
+}
+
+fn top_ptr(Bump* b, i64 n) u8* {
+    return base_ptr(b, n)                 // 调用链传播：也是借用
+}
+```
+
+`collectBorrowReturnFns` 迭代到不动点，识别所有「返回借用指针」的本地函数，
+并沿调用链传播（`fnA return fnB(...)` 且 `fnB` 返回借用 → `fnA` 也返回借用）。
+判据：返回类型含 `*`，且所有非空 return 值都指向已有内存（借用表达式 /
+借用局部 / 指针形参透传 / 调用已知借用函数）。存在任何非借用 return
+（如 `return alloc(...)`）则保守地不标记。对 DAG 依赖自底向上收敛，
+对递归/循环依赖保守地不标记（安全，宁漏勿错）。
+
+default 模式（无 `-sor`）在 `codegen/return_escape_scan.go` 里有一份平行的
+`computeBorrowReturnFns` 识别，供 `recordPointerBorrowFromAST` 把
+`T* p = fn(...)` 的结果标记为借用，避免「返回指针大小未知」的误报
+return escape。
+
 ### 8. 活跃性分析 (liveness.go)
 
 确定变量的最后使用点：

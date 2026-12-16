@@ -220,6 +220,17 @@ func (sg *StatementGenerator) initProvidesPointer(expr ast.Expression) bool {
 		return sg.initProvidesPointer(e.Right)
 	case *ast.ParenExpression:
 		return sg.initProvidesPointer(e.Inner)
+	case *ast.BinaryExpression:
+		// 指针算术：ptr + int、int + ptr、ptr - int 产出指针。
+		// ptr - ptr 产出整数（ptrdiff），不视为提供指针。
+		// Operator 兼容词法阶段（PLUS/MINUS）与归一化后（+/-）两种写法。
+		if e.Operator == "+" || e.Operator == "PLUS" {
+			return sg.initProvidesPointer(e.Left) || sg.initProvidesPointer(e.Right)
+		}
+		if e.Operator == "-" || e.Operator == "MINUS" {
+			return sg.initProvidesPointer(e.Left) && !sg.initProvidesPointer(e.Right)
+		}
+		return false
 	case *ast.Identifier:
 		return sg.isPointerTyped(e.Name) || sg.isStringTyped(e.Name)
 	case *ast.MemberAccessExpression:
@@ -5959,6 +5970,13 @@ func (sg *StatementGenerator) structuralNeedsReturnPromote(name string) bool {
 	}
 	// reaching definition：已被 promote 过的变量不重复 promote（从 SOR 下移的能力②）
 	if sg.codegen.IsPromoted(name) {
+		return false
+	}
+	// 借用指针（形参别名/成员访问/指针算术派生）指向已有内存，非本函数分配，
+	// return 无需 promote：promote 是"把本作用域分配拷贝到幸存段"，借用指针没有
+	// 本作用域分配，强行 promote 会按 sizeof(*p) 误拷贝单个元素甚至误报 return escape。
+	// （reduction/arena 派生指针 return 逃逸的根治点）
+	if sg.codegen.IsBorrowedPointer(name) {
 		return false
 	}
 	// 指针类型或 String 类型需要 promote

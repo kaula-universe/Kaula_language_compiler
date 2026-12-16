@@ -312,6 +312,22 @@ func (sg *StatementGenerator) recordPointerBorrowFromAST(name string, expr ast.E
 			sg.codegen.MarkBorrowedPointer(name)
 		}
 		return
+	case *ast.BinaryExpression:
+		// 指针算术（ptr + int / int + ptr / ptr - int）派生的指针仍指向
+		// 宿主内存内部，属于借用视图，作用域出口不得释放。
+		if e.Operator == "+" || e.Operator == "PLUS" || e.Operator == "-" || e.Operator == "MINUS" {
+			if sg.exprDerivesFromBorrowed(e.Left) || sg.exprDerivesFromBorrowed(e.Right) {
+				sg.codegen.MarkBorrowedPointer(name)
+			}
+		}
+		return
+	case *ast.CallExpression:
+		// 调用返回借用指针的函数（跨函数借用返回传播，default 模式）：
+		// 结果指向已有内存，标记借用，作用域出口不 free、return 不 promote。
+		if sg.codegen.IsBorrowReturnFunc(calledFuncName(e.Function)) {
+			sg.codegen.MarkBorrowedPointer(name)
+		}
+		return
 	}
 	id, ok := expr.(*ast.Identifier)
 	if !ok {
@@ -323,5 +339,44 @@ func (sg *StatementGenerator) recordPointerBorrowFromAST(name string, expr ast.E
 	}
 	if sym := sg.codegen.GetSymbol(id.Name); sym != nil && sym.Scope == "parameter" {
 		sg.codegen.MarkBorrowedPointer(name)
+	}
+}
+
+// exprDerivesFromBorrowed 判断表达式是否派生自借用指针——形参（含 self）、
+// 已登记的借用指针，或它们的成员访问 / 指针算术 / 强转 / 括号包装。
+// 与 recordPointerBorrowFromAST 的"借用来源"判定保持一致，但递归穿透
+// 二元表达式，用于把 `as<T*>(ptr + offset)` 这类指针算术派生的指针
+// 同样标记为借用，避免作用域出口错误释放指向宿主内存内部的指针。
+func (sg *StatementGenerator) exprDerivesFromBorrowed(expr ast.Expression) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *ast.TypeCastExpression:
+		return sg.exprDerivesFromBorrowed(e.Expression)
+	case *ast.ParenExpression:
+		return sg.exprDerivesFromBorrowed(e.Inner)
+	case *ast.BinaryExpression:
+		return sg.exprDerivesFromBorrowed(e.Left) || sg.exprDerivesFromBorrowed(e.Right)
+	case *ast.MemberAccessExpression:
+		if obj, ok := e.Object.(*ast.Identifier); ok && sg.isPointerTyped(obj.Name) {
+			return true
+		}
+		return sg.exprDerivesFromBorrowed(e.Object)
+	case *ast.MemberExpression:
+		if obj, ok := e.Object.(*ast.Identifier); ok && sg.isPointerTyped(obj.Name) {
+			return true
+		}
+		return sg.exprDerivesFromBorrowed(e.Object)
+	case *ast.Identifier:
+		if e.Name == "self" || sg.codegen.IsBorrowedPointer(e.Name) {
+			return true
+		}
+		if sym := sg.codegen.GetSymbol(e.Name); sym != nil && sym.Scope == "parameter" {
+			return true
+		}
+		return false
+	default:
+		return false
 	}
 }
