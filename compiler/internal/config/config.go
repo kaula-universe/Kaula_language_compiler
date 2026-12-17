@@ -43,6 +43,9 @@ type Config struct {
 	SOR     bool `json:"sor"`
 	Release bool `json:"release,omitempty"`
 
+	// ====== 诊断严格度 ======
+	Werror bool `json:"werror,omitempty"` // 把所有警告提升为错误（含 result_must_use）
+
 	// ====== WASM 目标 ======
 	WASM bool `json:"wasm,omitempty"` // 编译成 WASM（Emscripten），输出 html/js/wasm
 
@@ -427,6 +430,7 @@ func loadFlags(config *Config) {
 	flag.BoolVar(&config.SOR, "sor", config.SOR, "启用 SOR 编译时所有权分析")
 	flag.BoolVar(&config.Release, "release", config.Release, "Release 模式 (-O3)")
 	flag.BoolVar(&config.WASM, "wasm", config.WASM, "编译成 WASM32（自动启用 freestanding，输出 .wasm，由 wasmtime/wasm3 运行）")
+	flag.BoolVar(&config.Werror, "Werror", config.Werror, "把所有警告提升为错误（含 result_must_use 错误值丢弃检测）")
 
 	// 调试
 	flag.BoolVar(&config.Debug, "debug", config.Debug, "生成 DWARF 调试符号 (-g)")

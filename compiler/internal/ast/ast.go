@@ -1327,6 +1327,10 @@ type VariableDeclaration struct {
 	IsAuto     bool
 	IsTryAssign bool // := 错误传播赋值（右侧为 Result enum，Err 时自动 return）
 	TryAssignResultType string // := 右侧 Result enum 的完整类型名（sema 填充）
+	// := 增强（L1-L4）：
+	TryWrapContext      string // ?wrap("上下文")：Err 传播前包装的错误上下文，空表示未使用
+	TryAssignTargetType string // L4：错误归一后的目标 Result 类型（即当前函数返回类型）
+	TryAssignErrorConvert string // L4：Err 载荷转换函数名（空/identity 表示无需转换）
 	IsPublic   bool         // pub 修饰符
 	IsExported bool         // export 修饰符：显式导出（含 pub 语义，跨文件可见 + C 级导出）
 	IsStatic   bool         // static 修饰符：函数内静态变量，生命周期为整个程序

@@ -1865,6 +1865,7 @@ func main() {
 	}
 
 	errorCollector := errors.NewErrorCollector()
+	errorCollector.SetWerror(cfg.Werror)
 	errorCollector.SetSource(input)
 	errorCollector.SetFile(inputBase) // 错误首行显示文件名（如 student_manager.kl）
 

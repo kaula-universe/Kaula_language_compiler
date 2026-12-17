@@ -160,6 +160,7 @@ type ErrorCollector struct {
 	errors   []*Error
 	source   string // 当前编译单元源码（用于给缺少上下文的错误补充源码与高亮）
 	fileName string // 当前编译单元文件名（用于错误首行显示）
+	werror   bool   // -Werror: 所有警告提升为错误（含 must_use 等）
 }
 
 // NewErrorCollector 创建一个新的错误收集器
@@ -167,6 +168,17 @@ func NewErrorCollector() *ErrorCollector {
 	return &ErrorCollector{
 		errors: []*Error{},
 	}
+}
+
+// SetWerror 设置 -Werror：之后添加的所有警告都会按错误计入并阻断编译。
+// 典型用途：把 L1 的 result_must_use 警告升级为硬错误。
+func (ec *ErrorCollector) SetWerror(enabled bool) {
+	ec.werror = enabled
+}
+
+// IsWerror 返回是否启用了 -Werror。
+func (ec *ErrorCollector) IsWerror() bool {
+	return ec.werror
 }
 
 // SetFile 设置当前编译单元的文件名；之后添加的错误首行会显示该文件名
@@ -187,6 +199,11 @@ func (ec *ErrorCollector) SetSource(source string) {
 
 // AddError 添加一个错误
 func (ec *ErrorCollector) AddError(errorType ErrorType, message string, line, column int, code, suggestion string) {
+	// -Werror：把警告按错误计入。保留原始错误码（如 result_must_use），
+	// 仅把严重级别改为 ErrorSemantic，使其进入 HasErrors/ErrorCount 门禁。
+	if ec.werror && errorType == ErrorWarning {
+		errorType = ErrorSemantic
+	}
 	err := &Error{
 		Type:       errorType,
 		Message:    i18n.TranslateMessage(message),

@@ -57,6 +57,7 @@ type SemanticAnalyzer struct {
 	adoptTypes               map[string]bool              // 套用类型名集合（adopt 声明的类型）
 	transparentAdopt         map[string]bool              // 标记 #[transparent] 的套用类型（可比较/可运算）
 	adoptUnderlying          map[string]string            // 套用类型名 → 底层类型表达式（如 "c::size_t"、"i64"）
+	mustUseLocals            map[string]*mustUseLocal     // L1/L2: 非 := 绑定的 Result 值，函数末尾检查是否被消费
 
 	// 本地 import 文件里的前缀定义（跨文件可见）。
 	// 主程序的 AST 不含被导入文件的语句，查不到就是"静默丢掉整段 @展开"，
@@ -476,6 +477,8 @@ func (sa *SemanticAnalyzer) analyzeFunctionBody(stmt *ast.FunctionStatement) {
 	// 全局表不受影响）
 	sa.pointerExtentsLocal = make(map[string]int)
 	sa.varIntervals = make(map[string]intInterval)
+	// L1/L2 must_use：每个函数独立跟踪 Result 绑定，末尾统一判定。
+	sa.mustUseLocals = make(map[string]*mustUseLocal)
 
 	oldFunction := sa.currentFunction
 	sa.currentFunction = stmt
@@ -601,6 +604,10 @@ func (sa *SemanticAnalyzer) analyzeFunctionBody(stmt *ast.FunctionStatement) {
 		sa.genericStack = sa.genericStack[:len(sa.genericStack)-1]
 	}
 
+	// L1/L2：先判定 Result 错误值是否被消费，再跑通用未使用检查。
+	// checkResultMustUse 会清掉 mustUseLocals，避免跨函数泄漏。
+	sa.checkResultMustUse()
+
 	// 未使用检查(warning): 函数带 #[unused] 注解则整体豁免
 	if !ast.HasAttribute(stmt.Attributes, "unused") {
 		sa.checkUnusedSymbols()
@@ -706,6 +713,11 @@ func (sa *SemanticAnalyzer) analyzeStatement(s ast.Statement) {
 			)
 		}
 		sa.analyzeExpression(s.Expression)
+		// L1/L2：错误值必须被消费。`:=` 声明不走这里（它是 VariableDeclaration）。
+		// 表达式级宏的返回值语句与 match 值上下文不算丢弃，予以豁免。
+		if s != sa.prefixValueStmt && sa.matchValueDepth == 0 {
+			sa.warnDiscardedResultExpr(s.Expression, s.Pos)
+		}
 	case *ast.BlockStatement:
 		// 代码块：进入新作用域，分析其中的每条语句
 		oldSymbolTable := sa.symbolTable
@@ -2044,6 +2056,11 @@ func (sa *SemanticAnalyzer) analyzeVariableDeclaration(stmt *ast.VariableDeclara
 		}
 	}
 
+	// L1/L2：显式类型的 Result 绑定（非 :=）同样进入 must_use 跟踪。
+	if !sa.symbolTable.IsGlobal() {
+		sa.trackResultLocal(stmt.Name, stmt.Type, stmt.Pos, stmt.Attributes)
+	}
+
 	// 声明带 #[unused] 注解 → 豁免 unused 检查
 	if ast.HasAttribute(stmt.Attributes, "unused") {
 		if s := sa.symbolTable.GetSymbol(stmt.Name); s != nil {
@@ -2319,6 +2336,12 @@ func (sa *SemanticAnalyzer) analyzeAutoDeclaration(stmt *ast.VariableDeclaration
 	sa.checkRedeclaration(stmt.Name, stmt.Pos.Line, stmt.Pos.Column)
 	sa.checkVariableShadow(stmt.Name, stmt.Pos.Line, stmt.Pos.Column)
 	sa.symbolTable.AddSymbol(stmt.Name, stmt.Type, false, sa.variableDeclScope(), stmt.Pos.Line, stmt.Pos.Column)
+
+	// L1/L2：非 := 的 auto 绑定若拿到 Result，登记 must_use 跟踪。
+	// （:= 天然消费错误，不进入跟踪表。）
+	if !stmt.IsTryAssign {
+		sa.trackResultLocal(stmt.Name, stmt.Type, stmt.Pos, stmt.Attributes)
+	}
 
 	// 声明带 #[unused] 注解 → 豁免 unused 检查
 	if ast.HasAttribute(stmt.Attributes, "unused") {

@@ -10,6 +10,17 @@
 
 ## [Unreleased]
 
+### Added
+- **`:=` 错误传播增强 L1/L2（must_use + 两档语义）**：
+  - L1：语义分析跟踪非 `:=` 绑定的 Result 值，未被消费（match / 检查 /
+    解包 / 传播 / return）即给出 `result_must_use` 警告；裸丢弃 Result 调用
+    同样告警。`#[unused]` 可显式豁免。
+  - L2：`:=` 作为推荐传播档天然消费错误；普通 `=` 绑定 Result 纳入 must_use
+    跟踪，形成「传播 / 就地处理」两档。
+  - 新增编译选项 `--Werror`，把所有警告（含 `result_must_use`）提升为错误。
+  - 文档：`docs/try-assign-enhancements.md`；测试：
+    `sema/result_must_use_test.go`（7 用例，含 -Werror 提升验证）。
+
 ### Changed
 - **版本号方案：minor 切换时 PATCH 重新从 1 计数**：
   `scripts/version.py` 的减法基准从「v1.0 归档提交总数 440 唯一来源」改为
