@@ -53,3 +53,30 @@ Message: outer context
 Error: Runtime error (code: 101)
 Message: inner failure
 ```
+
+## L4：多错误类型归一（From 语义）
+
+右侧 Result 的错误类型不必与当前函数返回的错误类型完全相同：
+
+```kaula
+enum R1 { Ok(i64), Err(i64) }
+enum R2 { Ok(i64), Err(i32) }
+
+fn from_i64(e: i64) -> i32 { ... }   // From 约定：from_<源错误类型>
+
+fn high() -> R2 {
+    v := low()      // low() 返回 R1，自动把 Err(i64) 归一为 Err(i32)
+    return R2.Ok(v)
+}
+```
+
+规则：
+
+1. 两个 Result 的 **Ok 载荷必须一致**（否则 `try_assign_ok_mismatch`）。
+2. Err 载荷相同则直接传播；不同时查找 `fn from_<SrcErr>(e: SrcErr) -> DstErr`。
+3. 找不到转换函数报 `try_assign_no_from`，并给出应定义的函数签名。
+4. 类型名中的非字母数字字符（如 `FileError*` 的 `*`）在函数名中替换为 `_`：
+   `from_FileError_` 对应 `FileError*` 载荷。
+5. 转换函数只在 Err 分支调用；Ok 分支继续按原载荷解包。
+
+完整可运行语料：`test/try_assign_wrap.kl`（L3）、`test/try_assign_convert.kl`（L4）。

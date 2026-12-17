@@ -30,6 +30,14 @@
     `survivor_free` 导致 undeclared identifier。现均修复并加回归测试。
   - 测试：`sema/result_wrap_test.go`、`codegen/result_wrap_test.go`、
     `parser/enum_pointer_field_test.go`；端到端编译运行验证错误链输出。
+- **`:=` 错误传播增强 L4（From 错误类型归一）**：
+  - 右侧 Result 的 Err 载荷可通过 `fn from_<SrcErr>(e: SrcErr) -> DstErr`
+    自动转换成当前函数声明的 Err 载荷；Ok 载荷必须一致。
+  - 错误码：`try_assign_ok_mismatch`（Ok 载荷不同）、`try_assign_no_from`
+    （缺少转换函数，附应定义的函数签名）。转换只在 Err 分支调用。
+  - 测试：`sema/result_convert_test.go`、`codegen/result_convert_test.go`；
+    端到端验证 Ok/Err 两条路径（Err(-7) → from_i64 → 99）。
+  - 集成语料：`test/try_assign_wrap.kl`、`test/try_assign_convert.kl`。
 
 ### Changed
 - **版本号方案：minor 切换时 PATCH 重新从 1 计数**：

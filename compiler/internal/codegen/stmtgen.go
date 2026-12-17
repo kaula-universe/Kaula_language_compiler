@@ -1098,27 +1098,48 @@ func (sg *StatementGenerator) generateTryAssignDeclaration(stmt *ast.VariableDec
 	}
 	builder.WriteString(";\n")
 
-	// if Err -> return（L3：?wrap("ctx") 在传播前用 error_wrap 包一层上下文）
+	// if Err -> return
 	// 注意：函数返回的是整个 Result 结构体，不能只 return Error*，
-	// 必须重新构造一个同类型的 Err 变体再返回。
+	// 需要重新构造目标 Result 的 Err 变体（L3 ?wrap / L4 From 归一都走这条路）。
+	targetCType := resultCType
+	if stmt.TryAssignTargetType != "" && stmt.TryAssignTargetType != stmt.TryAssignResultType {
+		if t := sg.codegen.typeGenerator.convertType(stmt.TryAssignTargetType, false); t != "" {
+			targetCType = t
+		}
+	}
+	needConstruct := stmt.TryWrapContext != "" || stmt.TryAssignErrorConvert != ""
 	builder.WriteString("if (")
 	builder.WriteString(tryVar)
 	builder.WriteString(".kind == 1) { ")
-	if stmt.TryWrapContext != "" {
-		wrapVar := fmt.Sprintf("__kaula_wrap_%d", sg.codegen.tryAssignCounter)
+	if needConstruct {
+		errVar := fmt.Sprintf("__kaula_err_%d", sg.codegen.tryAssignCounter)
 		sg.codegen.tryAssignCounter++
-		enumBase := strings.TrimPrefix(resultCType, "K_")
-		builder.WriteString(resultCType)
+		enumBase := strings.TrimPrefix(targetCType, "K_")
+		builder.WriteString(targetCType)
 		builder.WriteByte(' ')
-		builder.WriteString(wrapVar)
+		builder.WriteString(errVar)
 		builder.WriteString(" = { .kind = ")
 		builder.WriteString(enumBase)
-		builder.WriteString("_Kind_Err, .data.Err_val = error_wrap(")
-		builder.WriteString(tryVar)
-		builder.WriteString(".data.Err_val, STD_ERROR_UNKNOWN, ")
-		builder.WriteString(strconv.Quote(stmt.TryWrapContext))
-		builder.WriteString(") }; return ")
-		builder.WriteString(wrapVar)
+		builder.WriteString("_Kind_Err, .data.Err_val = ")
+		if stmt.TryAssignErrorConvert != "" {
+			builder.WriteString(stmt.TryAssignErrorConvert)
+			builder.WriteByte('(')
+		}
+		if stmt.TryWrapContext != "" {
+			builder.WriteString("error_wrap(")
+			builder.WriteString(tryVar)
+			builder.WriteString(".data.Err_val, STD_ERROR_UNKNOWN, ")
+			builder.WriteString(strconv.Quote(stmt.TryWrapContext))
+			builder.WriteString(")")
+		} else {
+			builder.WriteString(tryVar)
+			builder.WriteString(".data.Err_val")
+		}
+		if stmt.TryAssignErrorConvert != "" {
+			builder.WriteByte(')')
+		}
+		builder.WriteString(" }; return ")
+		builder.WriteString(errVar)
 	} else {
 		builder.WriteString("return ")
 		builder.WriteString(tryVar)
