@@ -496,12 +496,39 @@ func (p *Parser) parseTryAssignStatementIterative() *ast.VariableDeclaration {
 	}
 	p.nextToken() // 跳过 :=
 	value := p.parseExpressionIterative()
+
+	// L3：`?wrap("上下文")` 后缀——传播前给 Err 包一层上下文（复用错误链）。
+	// `?` 不是二元运算符，parseExpressionIterative 会停在它前面，故在此消费。
+	wrapContext := ""
+	if p.curTok.Type == lexer.TOKEN_QUESTION &&
+		p.peekTok.Type == lexer.TOKEN_IDENT && p.peekTok.Value == "wrap" {
+		p.nextToken() // ?
+		p.nextToken() // wrap
+		if p.curTok.Type != lexer.TOKEN_LPAREN {
+			p.error("expected '(' after ?wrap")
+			return nil
+		}
+		p.nextToken() // (
+		if p.curTok.Type != lexer.TOKEN_STRING {
+			p.error("?wrap 需要一个字符串字面量作为错误上下文")
+			return nil
+		}
+		wrapContext = p.curTok.Value
+		p.nextToken()
+		if p.curTok.Type != lexer.TOKEN_RPAREN {
+			p.error("expected ')' after ?wrap(...)")
+			return nil
+		}
+		p.nextToken() // )
+	}
+
 	return &ast.VariableDeclaration{
-		Name:        name,
-		Value:       value,
-		IsAuto:      true, // 类型由右侧 Ok 变体推断
-		IsTryAssign: true, // 标记为错误传播赋值
-		Pos:         pos,
+		Name:           name,
+		Value:          value,
+		IsAuto:         true, // 类型由右侧 Ok 变体推断
+		IsTryAssign:    true, // 标记为错误传播赋值
+		TryWrapContext: wrapContext,
+		Pos:            pos,
 	}
 }
 
@@ -6697,13 +6724,25 @@ func (p *Parser) parseEnumStatementIterative() ast.Statement {
 						p.nextToken() // 跳过标识符
 						p.nextToken() // 跳过冒号
 						if p.curTok.Type == lexer.TOKEN_IDENT || p.isTypeToken(p.curTok.Type) {
-							variant.FieldTypes = append(variant.FieldTypes, p.curTok.Value)
-							variant.FieldNames = append(variant.FieldNames, fieldName)
+							fieldType := p.curTok.Value
 							p.nextToken()
+							// 指针载荷（如 Err(Error*)）：此前 '*' 未被消费，
+							// FieldTypes 变成 "Error"，生成的 C 字段也丢星号。
+							for p.curTok.Type == lexer.TOKEN_MULTIPLY {
+								fieldType += "*"
+								p.nextToken()
+							}
+							variant.FieldTypes = append(variant.FieldTypes, fieldType)
+							variant.FieldNames = append(variant.FieldNames, fieldName)
 						}
 					} else if p.curTok.Type == lexer.TOKEN_IDENT || p.isTypeToken(p.curTok.Type) {
-						variant.FieldTypes = append(variant.FieldTypes, p.curTok.Value)
+						fieldType := p.curTok.Value
 						p.nextToken()
+						for p.curTok.Type == lexer.TOKEN_MULTIPLY {
+							fieldType += "*"
+							p.nextToken()
+						}
+						variant.FieldTypes = append(variant.FieldTypes, fieldType)
 					} else {
 						p.nextToken()
 					}

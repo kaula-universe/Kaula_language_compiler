@@ -20,6 +20,16 @@
   - 新增编译选项 `--Werror`，把所有警告（含 `result_must_use`）提升为错误。
   - 文档：`docs/try-assign-enhancements.md`；测试：
     `sema/result_must_use_test.go`（7 用例，含 -Werror 提升验证）。
+- **`:=` 错误传播增强 L3（`?wrap` 错误上下文）**：
+  - 新增后缀语法 `x := f() ?wrap("上下文")`，Err 传播前通过
+    `std.error.error_wrap` 包一层上下文，形成可打印的因果链。
+  - 校验 Err 载荷必须为 `Error*`；生成的 C 重建同类型 Result 的 Err
+    变体后返回，而不是只返回 `Error*`。
+  - 回归修复：枚举变体指针载荷（如 `Err(Error*)`）此前解析时丢 `*`，
+    生成的 C 字段变为值类型；match 指针绑定此前会在 case 块外被发射
+    `survivor_free` 导致 undeclared identifier。现均修复并加回归测试。
+  - 测试：`sema/result_wrap_test.go`、`codegen/result_wrap_test.go`、
+    `parser/enum_pointer_field_test.go`；端到端编译运行验证错误链输出。
 
 ### Changed
 - **版本号方案：minor 切换时 PATCH 重新从 1 计数**：

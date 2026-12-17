@@ -2271,6 +2271,8 @@ func (sa *SemanticAnalyzer) analyzeAutoDeclaration(stmt *ast.VariableDeclaration
 			)
 			return
 		}
+		// L3：`?wrap("ctx")` 要求 Err 载荷是 Error*（错误链类型）。
+		sa.validateTryWrap(stmt, enumStmt, enumTypeArgs, inferredType)
 		// 查找 Ok 变体
 		okVariant := (*ast.EnumVariant)(nil)
 		for _, v := range enumStmt.Variants {

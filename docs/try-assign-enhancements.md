@@ -31,3 +31,25 @@ fn f() -> Result {
 
 两档各司其职：需要就地重试、降级、记录日志时用 `=` 并显式处理；
 希望错误向上冒泡时用 `:=`。
+
+## L3：`?wrap` 错误上下文包装
+
+```kaula
+v := fallible() ?wrap("读取配置失败")
+```
+
+- 传播前给 `Err` 包一层上下文，复用 `std.error.error_wrap` 错误链：
+  顶层错误 message 为上下文，`cause` 指向下层错误。
+- 要求 Result 的 `Err` 载荷为 `Error*`，否则报 `try_wrap_requires_error`。
+- 需要 `import std.error`（生成 C 中 `error_wrap` 声明来自该模块头文件）。
+- 生成的 C 会重建同类型 Result 的 Err 变体后 `return`，不是只返回 `Error*`。
+
+运行时错误链示例：
+
+```
+Error: Unknown error (code: 0)
+Message: outer context
+  caused by:
+Error: Runtime error (code: 101)
+Message: inner failure
+```

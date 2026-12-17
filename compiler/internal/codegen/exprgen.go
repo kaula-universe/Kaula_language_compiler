@@ -3979,6 +3979,14 @@ func (eg *ExpressionGenerator) generateMatchExpression(e *ast.MatchExpression) s
 					code.WriteString(fmt.Sprintf("        %s %s = %s;\n", bindType, binding, fieldAccess))
 					if binding != "_" && bindKaulaType != "" {
 						eg.codegen.AddSymbol(binding, bindKaulaType, false, "local", e.Pos.Line, e.Pos.Column)
+						// match 绑定变量只是 Result 载荷的别名（生命周期归
+						// match 目标），不是函数作用域拥有的新分配。此前
+						// 指针载荷（如 Err(Error*)）会在 case 块外被作用域
+						// 回卷发射 survivor_free(e)，而 e 只在 case 块内可见，
+						// 生成 C 直接 undeclared identifier。
+						if strings.HasSuffix(strings.TrimSpace(bindKaulaType), "*") {
+							eg.codegen.MarkBorrowedPointer(binding)
+						}
 					}
 				}
 			}
