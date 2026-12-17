@@ -14,9 +14,11 @@ import (
 
 // calloc(16, 4) = 64 字节 = 16 个 i32 元素；运行期索引访问发射容量 16 的护栏。
 func TestPointerBounds_CallocExtentFromCountTimesSize(t *testing.T) {
+	// 重新赋值使 idx 值域失效（声明初始化常量会被证明安全而省略护栏）。
 	cCode := generateWithEscape(t, "fn main() {\n"+
 		"    i32* p = as<i32*>(std.memory.kmm_v4_calloc(16, 4))\n"+
-		"    i64 idx = 2\n"+
+		"    i64 idx = 0\n"+
+		"    idx = 2\n"+
 		"    p[idx] = 8\n"+
 		"}\n", nil)
 	if !strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx), (uint64_t)(16))") {
@@ -28,7 +30,8 @@ func TestPointerBounds_CallocExtentFromCountTimesSize(t *testing.T) {
 func TestPointerBounds_Kmm5AllocExtent(t *testing.T) {
 	cCode := generateWithEscape(t, "fn main() {\n"+
 		"    i32* p = as<i32*>(std.memory.kmm5_alloc(16))\n"+
-		"    i64 idx = 2\n"+
+		"    i64 idx = 0\n"+
+		"    idx = 2\n"+
 		"    p[idx] = 8\n"+
 		"}\n", nil)
 	if !strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx), (uint64_t)(4))") {
@@ -45,6 +48,31 @@ func TestPointerBounds_Kmm5AllocZeroExtent(t *testing.T) {
 		"}\n", nil)
 	if !strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx), (uint64_t)(2))") {
 		t.Fatalf("kmm5_alloc_zero 容量必须按 8B/4B 换算为 2 元素：\n%s", cCode)
+	}
+}
+
+// 值域分析可证安全的变量索引 → debug 下同样省略护栏（"尽量少插"）：
+//   1) 声明初始化常量且后续不修改：idx 恒为 2 < 4；
+//   2) range(常量) 循环变量 i ∈ [0,8) ⊆ 容量 8。
+// 两者 sema 均置 BoundsProvenSafe，codegen 据此跳过 kaula_bounds_idx。
+func TestPointerBounds_ProvenSafeOmitsGuard(t *testing.T) {
+	cCode := generateWithEscape(t, "fn main() {\n"+
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
+		"    i64 idx = 2\n"+
+		"    p[idx] = 8\n"+
+		"}\n", nil)
+	if strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx)") {
+		t.Fatalf("值域可证安全（idx 恒为 2 < 4）不得发射护栏：\n%s", cCode)
+	}
+
+	cCode2 := generateWithEscape(t, "fn main() {\n"+
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(32))\n"+
+		"    for i in range(8) {\n"+
+		"        p[i] = i\n"+
+		"    }\n"+
+		"}\n", nil)
+	if strings.Contains(cCode2, "kaula_bounds_idx((uint64_t)(i)") {
+		t.Fatalf("range(8) 循环变量 i ∈ [0,8) 可证安全，不得发射护栏：\n%s", cCode2)
 	}
 }
 

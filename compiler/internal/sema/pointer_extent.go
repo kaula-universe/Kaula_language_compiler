@@ -668,6 +668,8 @@ func (sa *SemanticAnalyzer) checkPointerIndexBounds(expr *ast.IndexExpression) {
 	//   lo >= ext   → 下界已超容量，一定越界
 	//   其余（跨边界）→ 无法静态确定，放行（保守漏报不误报）
 	if iv.lo >= 0 && iv.hi < int64(ext) {
+		// 值域可证安全 → 标注给 codegen，debug 下同样省略护栏（"尽量少插"）。
+		expr.BoundsProvenSafe = true
 		return
 	}
 	if iv.hi < 0 {

@@ -362,6 +362,12 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 			return ""
 		}
 	}
+	// sema 值域分析已证明安全（变量索引但区间 [lo,hi] ⊆ [0,count)）→ 同样
+	// 省略护栏（"尽量少插"）。仅常量容量（count>0）生效——运行期容量
+	// （count==0）sema 侧不置位，照旧走影子护栏。
+	if e.BoundsProvenSafe && count > 0 {
+		return ""
+	}
 	extentExpr := eg.codegen.pointerExtentExprs[extentKey]
 	if extentExpr == "" {
 		return ""

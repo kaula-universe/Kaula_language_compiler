@@ -1682,6 +1682,13 @@ type IndexExpression struct {
 	Object Expression
 	Index  Expression
 	Pos    Position
+
+	// BoundsProvenSafe 为 true 表示 sema 值域分析已证明该索引访问编译期安全
+	// （区间 [lo,hi] 满足 lo>=0 && hi<常量容量）。codegen 据此在 debug 下也
+	// 省略 kaula_bounds_idx 护栏（"尽量少插"）。仅「标识符对象 + 常量容量 +
+	// 值域可证安全 + 无 malloc-like 重赋值」时置位；跨边界/未知/运行期容量
+	// 一律保持 false。
+	BoundsProvenSafe bool
 }
 
 // expressionNode 实现Expression接口

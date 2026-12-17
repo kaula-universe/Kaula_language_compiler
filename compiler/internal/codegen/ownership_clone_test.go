@@ -356,9 +356,13 @@ func TestLoopStringLiteral_ReassignAndShortLiteral(t *testing.T) {
 // debug（enableOverflowCheck）下：运行期索引访问发射 kaula_bounds_idx 护栏；
 // 字面量可证明安全的访问零检查（读与写同构）。
 func TestPointerBounds_DebugGuardEmitted(t *testing.T) {
+	// 注意：不用「i64 idx = 2」——声明初始化常量会被 sema 值域分析证明
+	// 恒为 2（<4），从而省略护栏。这里用「重新赋值」使值域失效，模拟真正的
+	// 运行期不可证索引。
 	cCode := generateWithEscape(t, "fn main() {\n"+
 		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
-		"    i64 idx = 2\n"+
+		"    i64 idx = 0\n"+
+		"    idx = 2\n"+
 		"    p[idx] = 8\n"+
 		"    std.io.println(p[idx])\n"+
 		"}\n", nil)
