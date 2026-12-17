@@ -11,19 +11,19 @@ Kaula 使用双版本号系统：发布版本 + 快照版本。
 
 ## 发布版本：minor 归档 + 严格减法（方案 A）
 
-自 v1.1 起，发布版本号采用**严格减法**，减法基准以 **v1.0 归档的提交总数**
-（`base_total = 440`）为**唯一来源**，归档在
+自 v1.1 起，发布版本号采用**严格减法**，每个 minor 拥有自己的减法基准
+`base_total`，归档在
 [`scripts/version_history.json`](../../scripts/version_history.json)，
-该文件是版本基准的**唯一权威来源，不依赖 git tag**。后续 minor（v1.1 起）一律沿用它。
+该文件是版本基准的**唯一权威来源，不依赖 git tag**。minor 切换时 PATCH 重新从 1 计数。
 
 ### 计算规则
 
 ```
-PATCH = 仓库总提交数(git rev-list --count HEAD) − v1.0 归档提交总数(base_total = 440)
+PATCH = 仓库总提交数(git rev-list --count HEAD) − 当前 minor 的归档提交总数(base_total)
 版本号 = v<MAJOR>.<MINOR>.<PATCH>
 ```
 
-- `base_total`：**v1.0 归档的提交总数**，作为后续所有 minor 的唯一减法基准。
+- `base_total`：**当前 minor 归档时的提交总数**，每个 minor 各自持有。
 - 每个 minor 的**第 1 个提交 PATCH = 1（注意不是 0）**，之后每个提交严格 +1。
 - 因为是严格减法，版本号在历史不被重写的前提下天然单调、可复现。
 
@@ -36,21 +36,21 @@ python scripts/version.py --cut-minor 1.1
 ```
 
 该命令：
-1. 读取旧 minor 最后一个提交的总提交数，作为该 minor 的归档记录；
+1. 读取旧 minor 最后一个提交的总提交数，记录为**新 minor 的 `base_total`**；
 2. 把 `current_minor` 切到新 minor；
-3. 减法基准不变（始终是 v1.0 的 440），随后创建的切版提交即 `v<new>.1`。
+3. 随后创建的切版提交即 `v<new>.1`（PATCH 重新从 1 计数）。
 
 **示例（v1.0 → v1.1）**：v1.0 归档提交总数 440（`base_total = 440`）；切版提交总提交
 441，`PATCH = 441 − 440 = 1` → **v1.1.1**。
 
-**未来 v1.2**：基准仍是 v1.0 的 440（不变），`v1.2.N = 总提交数 − 440`，
-切版提交即 v1.2.1。
+**未来 v1.2**：假设 v1.1 最后一个提交总提交数为 N，`--cut-minor 1.2` 记录
+`base_total = N`；切版提交总提交 N+1，`PATCH = (N+1) − N = 1` → **v1.2.1**。
 
 ### v1.0 历史
 
-v1.0 归档的提交总数为 `440`，作为后续所有 minor 的减法基准。v1.0 历史与现有
-tag（`v1.0.185/194/195`，位于 develop/feat 分支、并非 master 祖先）**一律保持
-不变，不得改动或删除**。
+v1.0 归档的提交总数为 `440`。v1.1 与其共用同一基准（切版发生在 v1.0 结束后），
+因此现有 v1.1.x 版本号不变。v1.0 历史与现有 tag（`v1.0.185/194/195`，位于
+develop/feat 分支、并非 master 祖先）**一律保持不变，不得改动或删除**。
 
 ### 不自动打 tag
 
@@ -213,7 +213,7 @@ compiler/
                         # CI 中 tag / Release 展示版本号的唯一来源（--from-file 读取）
 scripts/
   version.py            # 版本生成工具（含 --cut-minor）
-  version_history.json  # 版本基准归档（入库，唯一权威来源；减法基准 = v1.0 提交总数）
+  version_history.json  # 版本基准归档（入库，唯一权威来源；每个 minor 各自持有 base_total）
 compiler/internal/version/
   version.go            # Go 版本库（读取 version.json）
 toolkit_build.py        # 构建脚本（构建时调用 version.py）

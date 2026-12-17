@@ -3,11 +3,22 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 > 说明：v1.1 系列的首个发布版本号为 **v1.1.1**。仓库历史中不存在、也不会存在 `v1.1.0`
-> （版本基准归档于 `scripts/version_history.json`，减法基准 = v1.0 归档提交总数 440，
-> 不打 tag）。后续 v1.1 修补按 v1.1.N 递增。CONC = Continuation-Oriented Native Co-runtime；
+> （版本基准归档于 `scripts/version_history.json`，每个 minor 各自持有 base_total，
+> 不打 tag）。后续 v1.1 修补按 v1.1.N 递增。自 v1.2 起，minor 切换时 PATCH 重新从 1
+> 计数（v1.2 首版为 v1.2.1）。CONC = Continuation-Oriented Native Co-runtime；
 > KMM 当前为 v4。
 
 ## [Unreleased]
+
+### Changed
+- **版本号方案：minor 切换时 PATCH 重新从 1 计数**：
+  `scripts/version.py` 的减法基准从「v1.0 归档提交总数 440 唯一来源」改为
+  「每个 minor 各自持有 base_total」。`--cut-minor 1.2` 归档时把旧 minor 最后一个
+  提交的总提交数记录为新 minor 的 `base_total`，切版提交即 `v1.2.1`（不再延续
+  `总提交数 − 440` 出现 v1.2.560 这类跳号）。`version_history.json` 回填
+  v1.1 `base_total = 440`（与 v1.0 相同），故**现有 v1.1.x 版本号全部不变**，
+  仅 v1.2 起生效。`get_base_total()` 按 minor 查找，缺失时回退到 v1.0 归档值保持
+  向后兼容。文档 `docs/tools/versioning.md` 同步更新。
 
 ### Fixed
 - **泛型嵌套类型替换（修复泛型函数形参/返回类型里的类型参数不替换）**：

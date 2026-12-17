@@ -3,17 +3,17 @@
 Kaula Version Generator / Kaula 版本号生成器
 
 Generates snapshot version from git: YY.M.DD-branch-hash
-Generates release version (方案 A 严格减法 / strict subtraction):
+Generates release version (严格减法 / strict subtraction):
     v<MAJOR>.<MINOR>.<PATCH>
-    PATCH = 仓库总提交数 (git rev-list --count HEAD) − v1.0 归档提交总数(base_total)
-    减法基准以 v1.0 归档的 base_total 为唯一来源，归档在 scripts/version_history.json
-    （版本基准的唯一权威来源，不依赖 git tag）。当前 minor（v1.1 起）沿用它做减法。
+    PATCH = 仓库总提交数 (git rev-list --count HEAD) − 当前 minor 的归档提交总数(base_total)
+    每个 minor 拥有自己的 base_total，归档在 scripts/version_history.json
+    （版本基准的唯一权威来源，不依赖 git tag）。minor 切换时 PATCH 重新从 1 计数。
     每个 minor 的第 1 个提交 PATCH = 1（注意不是 0）。
 
 切换 minor / Cut a new minor:
-    python scripts/version.py --cut-minor 1.1
-    在“切版提交”创建之前运行：它把旧 minor 最后一个提交的总提交数作为新 minor 的归档记录；
-    随后创建的切版提交（总提交 = 基准 + 1）即 v<new>.1。
+    python scripts/version.py --cut-minor 1.2
+    在“切版提交”创建之前运行：它把旧 minor 最后一个提交的总提交数记录为新 minor 的 base_total；
+    随后创建的切版提交（总提交 = base_total + 1）即 v<new>.1。
 
 Usage / 用法:
     python scripts/version.py              # Print version / 打印版本
@@ -148,12 +148,20 @@ BASELINE_MINOR = "1.0"
 
 
 def get_base_total(history: dict, minor: str) -> int:
-    """Return the subtraction baseline.
+    """Return the subtraction baseline for the given minor.
 
-    方案 A 的减法基准以 v1.0 归档的提交总数为唯一来源（BASELINE_MINOR），
-    后续 minor（v1.1 起）一律沿用它：v<minor>.N = 总提交数 − v1.0 归档值。
-    这样基准只有一个权威值，不存在跨 minor 冗余失同步的问题。
+    每个 minor 拥有自己的 base_total：v<minor>.N = 总提交数 − base_total(minor)，
+    minor 切换时 PATCH 重新从 1 计数。旧归档若缺少 base_total（早期 v1.1）则
+    回退到 v1.0 的归档值，保证向后兼容。
     """
+    for entry in history.get("versions", []):
+        if entry.get("minor") == minor:
+            if "base_total" in entry:
+                try:
+                    return int(entry["base_total"])
+                except (TypeError, ValueError):
+                    return 0
+            break  # 该 minor 无 base_total，回退到 v1.0 基准
     for entry in history.get("versions", []):
         if entry.get("minor") == BASELINE_MINOR:
             try:
@@ -190,21 +198,35 @@ def cut_minor(project_root: Path, new_minor: str) -> dict:
     if new_minor in existing:
         raise SystemExit(f"minor {new_minor} 已归档，不能重复归档")
 
-    # 旧 minor 最后一个提交的总提交数 = 新 minor 的归档记录（基准唯一，由 v1.0 持有）
+    # 旧 minor 最后一个提交的总提交数 = 新 minor 的 base_total；
+    # 随后创建的切版提交（总提交 = base_total + 1）即 v<new_minor>.1
     base_total = get_total_commit_count(project_root)
+
+    # 边界防护：base_total 会被持久化，绝不允许写入 0/负值或浅克隆下的错误计数，
+    # 否则后续 v<minor>.N 的减法会错乱。失败一律硬失败，避免静默归档错误基准。
+    if base_total <= 0:
+        raise SystemExit(
+            f"错误：无法获取有效总提交数（git rev-list --count HEAD 返回 {base_total}），"
+            "归档中止。请确认在完整 git 仓库中运行。"
+        )
+    if is_shallow_repository(project_root):
+        raise SystemExit(
+            "错误：当前是浅克隆（git rev-list --count HEAD 不可靠），归档中止。"
+            "请先 git fetch --unshallow 或使用完整克隆。"
+        )
 
     history.setdefault("versions", []).append({
         "minor": new_minor,
+        "base_total": base_total,
         "cut_date": datetime.now().strftime("%Y-%m-%d")
     })
     history["current_minor"] = new_minor
     save_history(project_root, history)
 
-    baseline = get_base_total(history, new_minor)
-    print(f"已归档 minor：v{new_minor}（切换前 v{old_minor} 最后总提交数 {base_total}）")
+    print(f"已归档 minor：v{new_minor}（base_total = {base_total}，即切换前 v{old_minor} 最后总提交数）")
     print(f"current_minor: {old_minor} -> {new_minor}")
     print("下一步：创建切版提交；提交后 v" + new_minor + ".1 = 总提交 "
-          f"{base_total + 1} − 基准 {baseline}")
+          f"{base_total + 1} − 基准 {base_total} = 1")
     return history
 
 
@@ -234,7 +256,7 @@ def generate_release_version(cwd: Path = None) -> tuple:
     project_root = cwd
     history = load_history(project_root)
     minor = get_current_minor(history)
-    # 减法基准以 v1.0 归档值为唯一来源（与 minor 无关）
+    # 减法基准按当前 minor 各自持有（minor 切换时 PATCH 重新从 1 计数）
     base_total = get_base_total(history, minor)
 
     if is_shallow_repository(cwd):
