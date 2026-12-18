@@ -10,6 +10,20 @@
 
 ## [Unreleased]
 
+### Added
+- **依赖图体检 `kaulac pkg verify` 与智能整理 `kaulac pkg tidy`**：
+  - `pkg verify`（只读、不联网）校验四项：循环依赖（复用 DFS 三色标记，error）、
+    `dependencies` 声明名与 Git URL 推断名一致性（error）、`depends_on ↔ import` 漂移（warning）、
+    `kaula.lock` 残留（warning，transitive 来源不算残留）。有 error 时非零退出。
+  - `pkg tidy` 默认 dry-run，`--apply` 才写回：自动删除"已声明未 import"的依赖与锁残留，
+    漏声明只报告不自动加（版本/URL 无法可靠推断，需人工 `pkg add`）。写回为原子操作。
+  - 关键：import 按 external / stdlib / pkglib drop-in / 本地文件四类区分，
+    只有 external 参与 dependencies 比对——避免把 drop-in 库和本地文件误判成漏声明。
+  - 新增 `internal/pkgscan`（基于 parser AST 的只读 import 扫描，跳过可解析性检查、
+    关闭 verbose 日志）；`internal/pkgmgr/depgraph.go`（分类 + 校验 + tidy 纯逻辑）。
+  - 文档：`docs/dependency-verification.md`；测试：`pkgscan/scan_test.go`、
+    `pkgmgr/depgraph_test.go`；端到端验证 verify 非零退出与 tidy 写回幂等。
+
 ### Fixed
 - **传递依赖循环依赖不再被静默吞掉**：`ResolveTransitiveClosure` 原先用「已解析即跳过」的去重遍历传递依赖，
   `A -> B -> A` 这类环会被静默跳过，编译照常成功。现改为闭包拉取完成后重建依赖图，

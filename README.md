@@ -206,11 +206,23 @@ kaulac pkg update
 
 # 查看锁状态
 kaulac pkg lock
+
+# 依赖图体检（只读、不联网；检出 error 时非零退出）
+kaulac pkg verify
+
+# 依赖整理（默认 dry-run；--apply 才写回）
+kaulac pkg tidy
+kaulac pkg tidy --apply
 ```
 
 `pkg fetch` / `pkg update` 用 worker 池**并发拉取多个依赖**（默认 8，环境变量
 
 `KAULAC_FETCH_CONCURRENCY` 调整，上限 32），结果仍按声明顺序输出，保证确定性。
+
+`pkg verify` 校验循环依赖、包名一致性、`depends_on ↔ import` 漂移与锁残留；`pkg tidy`
+自动删除未使用声明和锁残留，但漏声明只报告、不自动添加（版本无法可靠推断）。
+两者都按 external / stdlib / pkglib drop-in / 本地文件四类区分 import，只比对外部包。
+详见 [依赖图体检与整理](docs/dependency-verification.md)。
 
 ### 本地路径覆盖
 
