@@ -2,11 +2,13 @@ package pkgmgr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"kaula/internal/config"
@@ -364,6 +366,108 @@ func readDependsOn(dir, name string) []config.DependsOnEntry {
 	return deps
 }
 
+// CircularDependencyError 表示传递依赖图中存在循环依赖。
+//
+// 循环依赖属于正确性错误：它让依赖闭包无法确定一个有限的解析顺序，
+// 必须作为错误上报给调用方，绝不能被"访问过即跳过"的去重逻辑静默吞掉。
+type CircularDependencyError struct {
+	Path string // 完整环路径，形如 "A -> B -> C -> A"
+}
+
+func (e *CircularDependencyError) Error() string {
+	return "circular dependency: " + e.Path
+}
+
+// IsCircularDependencyError 判断 err 本身或其包裹链中是否含循环依赖错误。
+func IsCircularDependencyError(err error) bool {
+	var cyc *CircularDependencyError
+	return errors.As(err, &cyc)
+}
+
+// buildDependencyGraph 根据已解析的包列表构造依赖邻接表。
+//
+// 键为包名，值为该包直接依赖的包名列表。读取的是各包本地缓存目录中的
+// 配置（<name>.json 的 depends_on 或 kaula.json 的 dependencies），
+// 因此不触发任何联网行为，可独立测试。
+func buildDependencyGraph(pkgs []ResolveResult) map[string][]string {
+	graph := make(map[string][]string, len(pkgs))
+	for _, r := range pkgs {
+		for _, entry := range readDependsOn(r.Dir, r.Name) {
+			graph[r.Name] = append(graph[r.Name], entry.Name)
+		}
+	}
+	return graph
+}
+
+// detectCycles 对依赖邻接表做 DFS 三色标记，检测循环依赖。
+//
+// 三色语义：
+//   - 白（0）：未访问
+//   - 灰（1）：在当前 DFS 路径上（仍在遍历其依赖）
+//   - 黑（2）：已完全闭合（其所有依赖均已检查完毕且无环）
+//
+// DFS 中若遇到灰色节点，说明撞上了当前路径上的祖先节点，即构成环；
+// 此时截取从该祖先回到自身的完整路径，返回 *CircularDependencyError。
+// 节点与邻居均按名字排序，保证报错路径确定、可复现。
+func detectCycles(graph map[string][]string) error {
+	const (
+		white = 0
+		gray  = 1
+		black = 2
+	)
+	color := make(map[string]uint8, len(graph))
+	var path []string
+
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch color[name] {
+		case gray:
+			// 命中当前 DFS 路径上的祖先：截取环并闭合为 A -> ... -> A。
+			start := 0
+			for i, n := range path {
+				if n == name {
+					start = i
+					break
+				}
+			}
+			cycle := make([]string, 0, len(path)-start+1)
+			cycle = append(cycle, path[start:]...)
+			cycle = append(cycle, name)
+			return &CircularDependencyError{Path: strings.Join(cycle, " -> ")}
+		case black:
+			return nil
+		}
+
+		color[name] = gray
+		path = append(path, name)
+
+		// 复制后排序：既不改动调用方持有的切片，也保证遍历顺序确定。
+		neighbors := append([]string(nil), graph[name]...)
+		sort.Strings(neighbors)
+		for _, dep := range neighbors {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+
+		path = path[:len(path)-1]
+		color[name] = black
+		return nil
+	}
+
+	names := make([]string, 0, len(graph))
+	for name := range graph {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := visit(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResolveTransitiveClosure 对已解析的直接依赖做传递闭包遍历。
 // 读取每个包的 depends_on 声明，自动拉取传递依赖到缓存，
 // 并递归处理新引入的包。
@@ -448,6 +552,17 @@ func ResolveTransitiveClosure(registry string, direct []ResolveResult) ([]Resolv
 			allNew = append(allNew, newResult)
 			queue = append(queue, newResult)
 		}
+	}
+
+	// 传递依赖拉取完成后，对完整依赖图统一做环检测。
+	// 上面 BFS 中的 resolved 仅用于避免重复下载，不能用来判定环：
+	// A -> B -> A 时 A 会因"已解析"被跳过，环就被静默吞掉了。
+	// 这里基于所有已解析包（直接 + 传递）的本地配置重建依赖图，
+	// 任何环都作为错误上报，由调用方决定终止构建。
+	if err := detectCycles(buildDependencyGraph(append(
+		append([]ResolveResult(nil), direct...), allNew...,
+	))); err != nil {
+		return nil, err
 	}
 
 	return allNew, nil

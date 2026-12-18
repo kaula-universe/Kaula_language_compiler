@@ -1902,6 +1902,12 @@ func main() {
 		// 传递依赖闭包：遍历每个已解析包的 depends_on 声明，
 		// 自动拉取间接依赖（如 kaulaweb → webview）
 		if transitive, tErr := pkgmgr.ResolveTransitiveClosure(registry, results); tErr != nil {
+			// 循环依赖是依赖图的正确性错误，必须默认终止构建，
+			// 不能像普通拉取失败那样降级为警告。
+			if pkgmgr.IsCircularDependencyError(tErr) {
+				fmt.Printf("Error: %v\n", tErr)
+				os.Exit(1)
+			}
 			fmt.Printf("[pkg] warning: transitive deps: %v\n", tErr)
 		} else if len(transitive) > 0 {
 			results = append(results, transitive...)

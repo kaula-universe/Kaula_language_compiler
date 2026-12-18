@@ -10,6 +10,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- **传递依赖循环依赖不再被静默吞掉**：`ResolveTransitiveClosure` 原先用「已解析即跳过」的去重遍历传递依赖，
+  `A -> B -> A` 这类环会被静默跳过，编译照常成功。现改为闭包拉取完成后重建依赖图，
+  用 DFS 三色标记做环检测：命中环返回 `CircularDependencyError`（含完整闭合路径，
+  如 `circular dependency: A -> B -> A`），在依赖解析流程中作为错误终止编译；
+  其它传递依赖失败仍保持警告行为，正常 DAG 不受影响。
+  文档：`docs/dependency-cycle-detection.md`；测试：`internal/pkgmgr/cycle_test.go`
+  （12 用例，含万节点环 / 万节点 DAG 压测与本地 git 包端到端闭环）。
+
 ### Added
 - **`:=` 错误传播增强 L1/L2（must_use + 两档语义）**：
   - L1：语义分析跟踪非 `:=` 绑定的 Result 值，未被消费（match / 检查 /
