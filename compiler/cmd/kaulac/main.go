@@ -1916,19 +1916,23 @@ func main() {
 		}
 	}
 
-	// 并行启动：stdlib 配置加载 + 路径搜索（不依赖 Go 前端）
+	// 路径搜索只是若干 os.Stat，同步解析。必须在 Parse 之前完成并注入 Parser：
+	// 否则 validateImports 只走自己的硬编码候选路径，与主流程 findStdlib 看到的
+	// stdlib.json / -pkglib 不一致，自定义路径下的三方库会被误判为「模块不存在」。
+	stdlibPath := findStdlib(cfg.StdlibPath)
+	// 把解析结果写回 cfg：codegen.NewCodeGenerator 内部会自己再查一次
+	// stdlib.json，而它的候选列表不含 exeDir（只有 cwd 相对路径），
+	// 不回传就会查不到并打印一条误导性的「标准库函数签名将不可用」警告。
+	cfg.StdlibPath = stdlibPath
+	parser.SetDefaultImportPaths(stdlibPath, cfg.PkglibPath)
+
+	// 并行启动：stdlib 配置加载（含 clang 分析，较慢，与前端解析并行）
 	parallelStart := time.Now()
 	var stdlibConfig *stdlib.StdlibConfig
-	var stdlibPath string
 	var parallelWg sync.WaitGroup
 	parallelWg.Add(1)
 	go func() {
 		defer parallelWg.Done()
-		stdlibPath = findStdlib(cfg.StdlibPath)
-		// 把解析结果写回 cfg：codegen.NewCodeGenerator 内部会自己再查一次
-		// stdlib.json，而它的候选列表不含 exeDir（只有 cwd 相对路径），
-		// 不回传就会查不到并打印一条误导性的「标准库函数签名将不可用」警告。
-		cfg.StdlibPath = stdlibPath
 		var err error
 		stdlibConfig, err = stdlib.LoadStdlibConfigWithPkglib(stdlibPath, cfg.PkglibPath)
 		if err != nil && stdlibPath != "" {

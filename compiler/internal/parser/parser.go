@@ -21,6 +21,26 @@ var verboseEnabled = false
 // SetVerboseEnabled 设置详细输出（--verbose 开启）
 func SetVerboseEnabled(on bool) { verboseEnabled = on }
 
+// import 校验路径（由编译主流程一次性注入）。
+//
+// 背景：kaulac main 知道 -stdlib/-pkglib 指向哪里（findStdlib 解析后的
+// stdlib.json 路径 + --pkglib 目录），但 validateImports 此前只走自己
+// 硬编码的候选路径，导致自定义路径下的第三方库在 parse 阶段被误判为
+// 「导入的模块不存在」——典型的跨阶段信息断裂。
+// 由 main 在 Lex/Parse 之前调用 SetDefaultImportPaths 注入，之后创建的
+// 每个 Parser 实例都会继承该配置。
+var (
+	defaultImportStdlibPath string
+	defaultImportPkglibPath string
+)
+
+// SetDefaultImportPaths 注入 import 可解析性校验使用的 stdlib.json 与 pkglib 路径。
+// 传空字符串表示回退到原有的候选路径探测逻辑（保持向后兼容）。
+func SetDefaultImportPaths(stdlibPath, pkglibPath string) {
+	defaultImportStdlibPath = stdlibPath
+	defaultImportPkglibPath = pkglibPath
+}
+
 // ParseTaskType 表示解析任务类型
 type ParseTaskType int
 
@@ -70,16 +90,23 @@ type Parser struct {
 	// 此时标识符后的 `{` 是块的左花括号，不能吞成结构体字面量。
 	// 用深度而非布尔值，支持 `if a > F(b) { ... }` 里嵌套调用的条件。
 	blockDepth int
+	// importStdlibPath/importPkglibPath 由编译主流程注入：validateImports
+	// 据此加载与 main 相同的 stdlib.json（含 pkglib 三方库），避免硬编码
+	// 候选路径与 -stdlib/-pkglib 指向不一致导致三方库被误判为不存在。
+	importStdlibPath string
+	importPkglibPath string
 }
 
 // NewParser 创建一个新的语法分析器
 func NewParser(lexer *lexer.Lexer) *Parser {
 	p := &Parser{
-		lexer:          lexer,
-		errorCollector: errors.NewErrorCollector(),
-		logger:         log.New(os.Stdout, "[Parser] ", log.LstdFlags),
-		loggingEnabled: true,
-		taskStack:      make([]ParseTask, 0, 64),
+		lexer:            lexer,
+		errorCollector:   errors.NewErrorCollector(),
+		logger:           log.New(os.Stdout, "[Parser] ", log.LstdFlags),
+		loggingEnabled:   true,
+		taskStack:        make([]ParseTask, 0, 64),
+		importStdlibPath: defaultImportStdlibPath,
+		importPkglibPath: defaultImportPkglibPath,
 	}
 	p.nextToken()
 	p.nextToken()
@@ -101,6 +128,14 @@ func (p *Parser) SetSkipMainCheck(skip bool) {
 // 这类**环境相关**失败会被当成语法错误，导致合法源码被拒绝格式化。
 func (p *Parser) SetSkipImportCheck(skip bool) {
 	p.skipImportCheck = skip
+}
+
+// SetImportPaths 覆盖当前实例的 import 校验路径。
+// 通常在 NewParser 之前用 SetDefaultImportPaths 全局注入；此方法是为需要
+// 为单个 Parser 指定不同路径的调用方（如测试、工具）提供的实例级入口。
+func (p *Parser) SetImportPaths(stdlibPath, pkglibPath string) {
+	p.importStdlibPath = stdlibPath
+	p.importPkglibPath = pkglibPath
 }
 
 // log 记录日志
@@ -6051,9 +6086,18 @@ func (p *Parser) validateImports(program *ast.Program) {
 		"syscall": true,
 	}
 
-	// 加载第三方库配置，将第三方库名称添加到有效模块列表
-	// 尝试多个路径（与 kaulac findStdlib 的候选一致: KAULA_HOME > exe 路径 > cwd 相对）
-	stdlibPaths := []string{"stdlib.json", "kaula/stdlib.json", "../stdlib.json", "compiler/stdlib.json"}
+	// 加载第三方库配置，将第三方库名称添加到有效模块列表。
+	//
+	// 最高优先级是主流程注入的 -stdlib 解析结果（findStdlib 的返回值）：
+	// main 通过它 + -pkglib 成功加载了三方库，parse 阶段必须看到同一份
+	// 配置，否则自定义路径下的 import 会被误判为「模块不存在」。
+	// 注入为空时回退到原有硬编码候选，保持格式化器/直接调用方行为不变。
+	var stdlibPaths []string
+	if p.importStdlibPath != "" {
+		stdlibPaths = append(stdlibPaths, p.importStdlibPath)
+	}
+	stdlibPaths = append(stdlibPaths,
+		"stdlib.json", "kaula/stdlib.json", "../stdlib.json", "compiler/stdlib.json")
 	if envHome := os.Getenv("KAULA_HOME"); envHome != "" {
 		stdlibPaths = append(stdlibPaths, filepath.Join(envHome, "compiler", "stdlib.json"))
 	}
@@ -6070,7 +6114,15 @@ func (p *Parser) validateImports(program *ast.Program) {
 	var glueSearchRoots []string
 
 	for _, path := range stdlibPaths {
-		stdlibConfig, err := stdlib.LoadStdlibConfig(path)
+		// 优先用实例注入的 -pkglib 路径加载（与 main 的 LoadStdlibConfigWithPkglib
+		// 同源）；未注入时退回 LoadStdlibConfig（它内部走全局 SetDefaultPkglibPrefer）。
+		var stdlibConfig *stdlib.StdlibConfig
+		var err error
+		if p.importPkglibPath != "" {
+			stdlibConfig, err = stdlib.LoadStdlibConfigWithPkglib(path, p.importPkglibPath)
+		} else {
+			stdlibConfig, err = stdlib.LoadStdlibConfig(path)
+		}
 		if err == nil && stdlibConfig != nil {
 			// 添加标准库模块
 			for moduleName := range stdlibConfig.Modules {

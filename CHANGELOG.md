@@ -50,6 +50,22 @@
   向后兼容。文档 `docs/tools/versioning.md` 同步更新。
 
 ### Fixed
+- **import 校验感知 `-stdlib`/`-pkglib`（修复自定义路径下三方库被误判为模块不存在）**：
+  此前 parse 阶段的 `validateImports` 只用自己硬编码的 stdlib.json 候选路径
+  （cwd / KAULA_HOME / exeDir 相对），不消费主流程 `findStdlib` 解析出的
+  `-stdlib` 路径与 `--pkglib` 目录——典型跨阶段信息断裂。结果：用
+  `kaulac -stdlib <自定义>/stdlib.json -pkglib <自定义>/pkglib` 编译时，
+  main 已成功分析并链接三方库，parse 却因找不到同一份配置而报
+  「导入的模块不存在：<lib>」，只能靠把 stdlib.json 软链到 cwd 绕过。
+  修复：main 在 Lex/Parse 前同步解析 `findStdlib` 并通过
+  `parser.SetDefaultImportPaths(stdlibPath, pkglibPath)` 注入；Parser 实例
+  继承该路径，优先加载主流程同款 stdlib 配置 + pkglib 三方库；注入为空时
+  回退原有候选，格式化器等行为不变（无退化）。`SetSkipImportCheck(true)`
+  调用方仍完全跳过该检查。
+  回归：`parser/import_paths_test.go`（4 用例：三方库识别、全局注入继承、
+  未知模块仍拒绝、skipImportCheck 不变）；端到端复现（自定义 stdlib +
+  pkglib，cwd 无软链）修复前报模块不存在、修复后前端通过进入代码生成。
+  文档：`docs/tools/package-management.md` 搜索路径小节补充 parse 阶段说明。
 - **泛型嵌套类型替换（修复泛型函数形参/返回类型里的类型参数不替换）**：
   此前 sema 只对裸 `T` 形参放行（isTypeParameterName 分支），形如
   `Pair<T>`/`Vec<T>`/`Entry<K,V>`/`T*` 的泛型类型构造器不作替换——调用点传

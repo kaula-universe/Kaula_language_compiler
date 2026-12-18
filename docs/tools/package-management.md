@@ -321,6 +321,13 @@ pkglib 目录按以下优先级搜索：
 5. `./pkglib/`（当前目录）
 6. `~/.kaula/pkglib/`（用户主目录）
 
+> **import 校验与命令行参数一致**：parse 阶段的 `import <name>` 可解析性
+> 校验使用主流程解析后的 `-stdlib`/`--pkglib` 路径加载同一份 stdlib 配置，
+> 因此上述搜索路径对「编译期三方库 import」同样生效。即使当前工作目录下
+> 没有 `stdlib.json`，用 `-stdlib <自定义路径> -pkglib <自定义目录>` 也能
+> 直接 `import` 库名，无需把 `stdlib.json` 软链到 cwd。用路径形式导入
+> （`import "pkglib/<name>"`）时按路径解析规则处理，与模块名导入互补。
+
 ## 发布库 (publish)
 
 `kaulac pkg publish` 把本地库一键上传到 kaula-universe 双注册源
