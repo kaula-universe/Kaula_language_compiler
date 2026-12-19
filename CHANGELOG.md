@@ -10,6 +10,21 @@
 
 ## [Unreleased]
 
+### Fixed
+- **多 TU 拆分编译启用 LTO，修复跨 TU 内联缺失导致的性能退化**：
+  - 现象：多 TU 模式下每个函数被编成独立 `.c`/`.o`，clang/gcc 不跨 TU 内联，
+    内层 O(n²) 循环里每次迭代都 `call` 热点小函数。CLBG spectralnorm 的
+    `evalA` 被调约 6 亿次，实测 6.92s；启用 LTO 后 1.36s（约 5× 差距）。
+  - 修复：在 `clangArgs` 注入 `-flto`；`compileArgsForTU` 继承除 `-o` 外的全部
+    flags，分片编译与最终链接两端一致地带 LTO（仅一端带会导致 LTO 失效或
+    bitcode 不匹配）。默认开启，`--no-lto` 可显式关闭，`--debug` 模式自动跳过
+    （避免优化干扰行号调试）。
+  - 验证：全量 Go 测试通过；CLBG 四题 checksum 逐字节一致；spectralnorm
+    6.92s → 1.36s，nbody/fannkuch/mandelbrot 持平无退化。
+  - 测试：`compiler/cmd/kaulac/multi_tu_test.go` 新增 `TestLTOEnabled` 覆盖
+    默认开启 / `--no-lto` / debug 跳过 / cfg 为 nil 四条分支。
+  - 文档：`docs/build-config.md`（LTO 小节）。
+
 ### Added
 - **有界指针：指针→整数 round-trip 编译期拦截（`pointer_int_roundtrip`）**：
   - 堵住「`i64 addr = as<i64>(p) + N` 再 `as<i32*>(addr)`」这类通过整数强转打平

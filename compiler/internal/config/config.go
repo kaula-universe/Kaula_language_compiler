@@ -48,6 +48,13 @@ type Config struct {
 	// 仅性能敏感且可自证安全的场景开启（等同 Rust unsafe / C 裸指针语义）。
 	NoBoundsCheck bool `json:"no_bounds_check,omitempty"`
 
+	// NoLTO 关闭链接期优化（Link-Time Optimization）。
+	// 默认 false（LTO 开启）：多 TU 拆分编译时，-flto 让 clang/gcc 跨 TU 内联热点
+	// 小函数（如 spectralnorm 的 evalA），否则 O(n²) 循环里每次迭代都 call，
+	// 实测有约 5× 的性能退化。debug 模式（--debug/-O0）自动跳过 LTO，以免
+	// 优化干扰行号调试。仅当 LTO 与自定义工具链/链接脚本冲突时手动关闭。
+	NoLTO bool `json:"no_lto,omitempty"`
+
 	// ====== 诊断严格度 ======
 	Werror bool `json:"werror,omitempty"` // 把所有警告提升为错误（含 result_must_use）
 
@@ -435,6 +442,7 @@ func loadFlags(config *Config) {
 	flag.BoolVar(&config.SOR, "sor", config.SOR, "启用 SOR 编译时所有权分析")
 	flag.BoolVar(&config.Release, "release", config.Release, "Release 模式 (-O3)")
 	flag.BoolVar(&config.NoBoundsCheck, "no-bounds-check", config.NoBoundsCheck, "关闭全部运行期越界护栏（性能敏感场景，自行承担越界风险）")
+	flag.BoolVar(&config.NoLTO, "no-lto", config.NoLTO, "关闭链接期优化 LTO（默认开启；仅当自定义工具链/链接脚本与 LTO 冲突时使用）")
 	flag.BoolVar(&config.WASM, "wasm", config.WASM, "编译成 WASM32（自动启用 freestanding，输出 .wasm，由 wasmtime/wasm3 运行）")
 	flag.BoolVar(&config.Werror, "Werror", config.Werror, "把所有警告提升为错误（含 result_must_use 错误值丢弃检测）")
 

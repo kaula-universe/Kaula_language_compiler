@@ -65,6 +65,23 @@ kaulac.exe --sor main.kl
 --opt 手动指定 > --sor > --release > 默认 O2
 ```
 
+**链接期优化（LTO）**：
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `no_lto` | bool | `false` | 关闭链接期优化（默认开启） |
+
+多 TU 拆分编译模式下，每个函数被编成独立的 `.c`/`.o`。编译器默认向 C 编译器
+传入 `-flto`，让链接期把各 TU 的中间表示合并后统一优化——否则 clang/gcc 无法
+跨 TU 内联，内层高频循环里的热点小函数会退化为逐次 `call`。实测 CLBG
+spectralnorm 在未启用 LTO 时为 6.92s，启用后 1.36s。
+
+- 默认开启，无需手动配置。
+- `--no-lto`（或配置 `no_lto: true`）显式关闭：仅在自定义工具链或链接脚本与
+  LTO 冲突时使用。
+- `--debug` 模式自动跳过 LTO，避免优化干扰行号调试。
+- LTO 会略微增加编译时间（实例中约 0.4s → 0.7s），换取运行期跨 TU 内联收益。
+
 ### 编译模式
 
 | 参数 | 类型 | 默认值 | 说明 |
@@ -223,6 +240,7 @@ kaulac.exe --sor main.kl              # SOR 模式，默认 O3
 | `--opt <level>` | `opt_level` | 优化级别 |
 | `--sor` | `sor` | 启用 SOR |
 | `--release` | `release` | Release 模式 |
+| `--no-lto` | `no_lto` | 关闭链接期优化（默认开启） |
 | `--no-cache` | `no_cache` | 禁用缓存 |
 | `--queue <size>` | `queue_size` | 队列大小 |
 | `--spendable <size>` | `spendable_size` | 可花费组件大小 |

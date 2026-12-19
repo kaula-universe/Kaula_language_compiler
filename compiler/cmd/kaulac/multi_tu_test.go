@@ -4,7 +4,32 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"kaula/internal/config"
 )
+
+// LTO 默认开启；--no-lto 与 debug 模式各自独立关闭；cfg 为 nil 时兼容旧调用。
+func TestLTOEnabled(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *config.Config
+		want bool
+	}{
+		{"nil cfg 兼容旧调用", nil, true},
+		{"默认开启", &config.Config{}, true},
+		{"release 开启", &config.Config{Release: true}, true},
+		{"no-lto 关闭", &config.Config{NoLTO: true}, false},
+		{"debug 自动跳过", &config.Config{Debug: true}, false},
+		{"no-lto 与 debug 同时", &config.Config{NoLTO: true, Debug: true}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ltoEnabled(c.cfg); got != c.want {
+				t.Fatalf("ltoEnabled(%+v) = %v, want %v", c.cfg, got, c.want)
+			}
+		})
+	}
+}
 
 // 链接命令行里出现裸 `-`（stdin 占位符）会让 clang 直接报
 // "error: -E or -x required when input is from standard input"。

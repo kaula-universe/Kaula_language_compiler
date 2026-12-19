@@ -4647,6 +4647,18 @@ func compileMultiTU(cacheFile, outputFile, workDir, tuDir, entrySrc string, used
 	return runMultiTU(plan.Args, plan.Cmd, plan.Prefix, cacheFile, outputFile, workDir, tuDir, tuExec, tuNoCache, nil)
 }
 
+// ltoEnabled 判定本次构建是否注入 -flto。规则：
+//   - cfg 为 nil（兼容旧调用点）→ 开启；
+//   - --no-lto 显式关闭；
+//   - --debug（-O0）自动跳过，避免优化干扰行号调试。
+// 保持为纯函数以便单测覆盖三条分支。
+func ltoEnabled(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return !cfg.NoLTO && !cfg.Debug
+}
+
 func compileCCode(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, funcSplit *cache.FuncSplit) error {
 	return compileCCodePlan(cFile, outputFile, workDir, usedModules, cCodeInMemory, stdlibConfig, optLevel, poolCapacity, cfg, nil, funcSplit)
 }
@@ -5035,6 +5047,18 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 	 */
 	clangArgs := []string{"-x", "c", "-", "-o", outputFile}
 	clangArgs = append(clangArgs, optLevel)
+	/*
+	 * LTO（链接期优化）：多 TU 拆分把每个函数编成独立 .c/.o，无 LTO 时
+	 * clang/gcc 无法跨 TU 内联，O(n²) 循环里每次迭代都会 call 热点小函数
+	 * （实测 spectralnorm 的 evalA 被调约 6 亿次，6.92s vs 1.36s，约 5× 退化）。
+	 * -flto 让链接期把各 TU 的 IR 合并后统一优化、内联，消除跨 TU 调用开销。
+	 * compileArgsForTU 会继承除 -o 外的全部 flags，因此分片编译与最终链接
+	 * 都带 -flto，两端一致（只有一端带会导致 LTO 不生效或链接报 bitcode 不匹配）。
+	 * 关闭条件：--no-lto 显式关闭，或 debug 模式（--debug/-O0，避免优化干扰行号）。
+	 */
+	if ltoEnabled(cfg) {
+		clangArgs = append(clangArgs, "-flto")
+	}
 	// 编译速度优化：使用管道而非临时文件，减少 I/O 开销
 	clangArgs = append(clangArgs, "-pipe")
 	// 调试符号：--debug 启用 DWARF 生成
