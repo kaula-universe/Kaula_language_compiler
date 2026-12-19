@@ -263,6 +263,10 @@ func (eg *ExpressionGenerator) GenerateExpression(expr ast.Expression) string {
 			// 原先生成 `s.ptr[i]`：短串（len <= 15）的数据在 .sso 里、.ptr 未初始化，
 			// 于是读到随机内存。用 string_data 而不是 string_cdata 是因为这样
 			// 写侧（s[0] = 'x'）也能编译。
+			// 越界护栏：extent = string_length(s)，绝对越界安全（见 pointer_extents.go）。
+			if boundsCode := eg.emitStringIndex(e); boundsCode != "" {
+				return boundsCode
+			}
 			return "string_data(" + eg.GenerateExpression(e.Object) + ")[" +
 				eg.GenerateExpression(e.Index) + "]"
 		}
@@ -271,9 +275,14 @@ func (eg *ExpressionGenerator) GenerateExpression(expr ast.Expression) string {
 			eg.codegen.needsObjRuntime = true
 			return "dynobj_get(" + eg.GenerateExpression(e.Object) + ", " + eg.objectKeyCode(e.Index) + ")"
 		}
+		// 定长数组（[N]T）：长度编译期已知，变量索引发射护栏（字面量可证明
+		// 安全则零检查），见 pointer_extents.go。
+		if boundsCode := eg.emitFixedArrayBoundsCheck(e); boundsCode != "" {
+			return boundsCode
+		}
 		// 有界指针（Extent-Tracked Raw Pointers）：标量基类型指针且容量
-		// 已登记时，debug 下发射 kaula_bounds_idx 护栏（读/写同构——下标
-		// 表达式仍是合法左值），见 pointer_extents.go。
+		// 已登记时，发射 kaula_bounds_idx 护栏（读/写同构——下标表达式仍是
+		// 合法左值），见 pointer_extents.go。
 		if boundsCode := eg.emitPointerBoundsCheck(e); boundsCode != "" {
 			return boundsCode
 		}

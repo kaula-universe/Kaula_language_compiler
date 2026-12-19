@@ -191,8 +191,11 @@ fn main() {
 }
 `
 	cCode, _ := generateWithSourceMap(t, src)
-	// 1) 字段比较必须走 strcmp 分支（string_equals 内部同样是 strcmp）
-	if !strings.Contains(cCode, "strcmp(string_cdata(roster[i].name), string_cdata(name))") {
+	// 1) 字段比较必须走 strcmp 分支（string_equals 内部同样是 strcmp）。
+	//    roster[i] 现在会插入越界护栏（roster[kaula_bounds_idx(i, 8)]），
+	//    故断言放宽为「strcmp 前缀 + 字段名后缀」，兼容护栏形态。
+	if !strings.Contains(cCode, "strcmp(string_cdata(roster") ||
+		!strings.Contains(cCode, ".name), string_cdata(name))") {
 		t.Errorf("roster[i].name == name 未生成 strcmp 比较:\n%s", cCode)
 	}
 	// 2) println 的 string 字段必须标为类型码 2（字符串），而非 0（整数）

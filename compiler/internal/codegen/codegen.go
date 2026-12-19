@@ -303,8 +303,8 @@ type CodeGenerator struct {
 
 	// 有界指针（Extent-Tracked Raw Pointers）：varName → 元素容量的
 	// C 表达式与数值（仅标量基类型指针、常量分配时登记，见 pointer_extents.go）。
-	// debug（enableOverflowCheck）下在 p[i] 处发射 kaula_bounds_idx 护栏；
-	// 字面量可证明安全时不发射；--release 不发射任何检查。
+	// 默认（debug/release 均）在 p[i] 处发射 kaula_bounds_idx 护栏；
+	// 字面量可证明安全时不发射；--no-bounds-check 关闭全部护栏。
 	pointerExtentExprs  map[string]string
 	pointerExtentCounts map[string]int
 
@@ -384,6 +384,11 @@ type CodeGenerator struct {
 	// 启用时 +、-、* 运算用 kaula_add/sub/mul_i64/u64 内联函数包装，
 	// 使用 __builtin_*_overflow 零开销检查，溢出时 abort。
 	enableOverflowCheck bool
+
+	// 越界护栏开关（与溢出检查解耦）：默认恒开（debug/release 均发射），
+	// 仅 --no-bounds-check 显式关闭。护栏覆盖字符串/定长数组/有界指针下标，
+	// 越界即 FATAL。见 pointer_extents.go。
+	enableBoundsCheck bool
 
 	// 修复 #25：符号声明时的 codegen 作用域栈深度（函数体=1，if/while/block=2+）
 	// SOR 分析器不把 if/while 块计为作用域（scopeID 恒为 0），
@@ -2348,6 +2353,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		// 缺口4：整数溢出检查。debug 模式默认启用（零开销 __builtin_*_overflow），
 		// release 模式禁用（wrapping 行为，与 C 一致，零开销）。
 		enableOverflowCheck: !cfg.Release,
+		enableBoundsCheck:   !cfg.NoBoundsCheck,
 	}
 
 	cg.typeGenerator = NewTypeGenerator(cg)

@@ -375,11 +375,12 @@ func TestPointerBounds_DebugGuardEmitted(t *testing.T) {
 	}
 }
 
-// --release：与溢出检查同一开关，不发射任何护栏（零开销承诺）。
-func TestPointerBounds_ReleaseNoGuards(t *testing.T) {
+// --release：护栏与溢出检查已解耦，release 仍发射护栏（绝对越界安全）。
+func TestPointerBounds_ReleaseStillGuards(t *testing.T) {
 	prog := parse("fn main() {\n"+
 		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
-		"    i64 idx = 2\n"+
+		"    i64 idx = 0\n"+
+		"    idx = 2\n"+
 		"    p[idx] = 8\n"+
 		"}\n")
 	cfg := config.DefaultConfig()
@@ -389,8 +390,28 @@ func TestPointerBounds_ReleaseNoGuards(t *testing.T) {
 	if cg.HasErrors() {
 		t.Fatalf("codegen errors: %v", cg.Errors())
 	}
+	if !strings.Contains(cCode, "kaula_bounds_idx((uint64_t)(idx), (uint64_t)(4))") {
+		t.Fatalf("--release 必须发射越界护栏（绝对越界安全）：\n%s", cCode)
+	}
+}
+
+// --no-bounds-check：显式逃生舱，关闭全部运行期护栏。
+func TestPointerBounds_NoBoundsCheckDisables(t *testing.T) {
+	prog := parse("fn main() {\n"+
+		"    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))\n"+
+		"    i64 idx = 0\n"+
+		"    idx = 2\n"+
+		"    p[idx] = 8\n"+
+		"}\n")
+	cfg := config.DefaultConfig()
+	cfg.NoBoundsCheck = true
+	cg := NewCodeGenerator(cfg)
+	cCode := cg.Generate(prog)
+	if cg.HasErrors() {
+		t.Fatalf("codegen errors: %v", cg.Errors())
+	}
 	if strings.Contains(cCode, "kaula_bounds_idx") {
-		t.Fatalf("--release 不得发射任何护栏：\n%s", cCode)
+		t.Fatalf("--no-bounds-check 必须关闭全部护栏：\n%s", cCode)
 	}
 }
 

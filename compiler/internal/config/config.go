@@ -43,6 +43,11 @@ type Config struct {
 	SOR     bool `json:"sor"`
 	Release bool `json:"release,omitempty"`
 
+	// NoBoundsCheck 显式关闭全部运行期越界护栏（字符串/定长数组/有界指针下标）。
+	// 默认 false：debug/release 均发射护栏（绝对越界安全）。
+	// 仅性能敏感且可自证安全的场景开启（等同 Rust unsafe / C 裸指针语义）。
+	NoBoundsCheck bool `json:"no_bounds_check,omitempty"`
+
 	// ====== 诊断严格度 ======
 	Werror bool `json:"werror,omitempty"` // 把所有警告提升为错误（含 result_must_use）
 
@@ -429,6 +434,7 @@ func loadFlags(config *Config) {
 	// 编译模式
 	flag.BoolVar(&config.SOR, "sor", config.SOR, "启用 SOR 编译时所有权分析")
 	flag.BoolVar(&config.Release, "release", config.Release, "Release 模式 (-O3)")
+	flag.BoolVar(&config.NoBoundsCheck, "no-bounds-check", config.NoBoundsCheck, "关闭全部运行期越界护栏（性能敏感场景，自行承担越界风险）")
 	flag.BoolVar(&config.WASM, "wasm", config.WASM, "编译成 WASM32（自动启用 freestanding，输出 .wasm，由 wasmtime/wasm3 运行）")
 	flag.BoolVar(&config.Werror, "Werror", config.Werror, "把所有警告提升为错误（含 result_must_use 错误值丢弃检测）")
 

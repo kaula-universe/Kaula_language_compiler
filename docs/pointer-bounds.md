@@ -27,10 +27,11 @@ p[5] = 1                                          // 5 < 16 字节？越界无�
 | # | 机制 | 覆盖 | 模式 |
 |---|---|---|---|
 | 1 | 编译期边界验证 | 常量分配 × 常量字面量索引越界 → 编译错误 | **所有模式（含 --release）** |
-| 2 | debug 边界护栏 | 已登记容量指针的运行期索引越界 → FATAL | debug |
-| 3 | 运行期容量影子变量 | 运行期大小分配（`kmm_v4_alloc(n*8)`）的边界验证 | debug |
-| 4 | UAF 存活探针 | 幸存段指针（`kmm_v4_global_alloc`/promote）的 use-after-free | debug |
-| 5 | 窄类型截断检查 | i8..u32 赋值截断（security-review 在案缺口） | debug |
+| 2 | 运行期边界护栏 | 已登记容量指针的运行期索引越界 → FATAL | **debug + release（默认恒开）** |
+| 3 | 运行期容量影子变量 | 运行期大小分配（`kmm_v4_alloc(n*8)`）的边界验证 | **debug + release（默认恒开）** |
+| 4 | UAF 存活探针 | 幸存段指针（`kmm_v4_global_alloc`/promote）的 use-after-free | **debug + release（默认恒开）** |
+| 5 | 窄类型截断检查 | i8..u32 赋值截断（security-review 在案缺口） | debug（与溢出检查同开关） |
+| 6 | 字符串/定长数组护栏 | `s[i]`、`arr[i]`、`s.arr[i]` 越界 → FATAL | **debug + release（默认恒开）** |
 
 辅助机制：别名容量传播（`q = p` 复制赋值时刻的容量值）、成员容器指针
 （`b.data[i]`）、指针算术禁止（前端拒绝 `p+1`，所有访问必须走 `p[i]`
@@ -87,7 +88,7 @@ i64 n = -1; p[n] = 1 // → 越界：索引为负（数组索引从 0 开始）
 区间判定（三态，缺一即静默放行交给运行期护栏）：
 
 1. **可证安全** `lo >= 0 && hi < 容量` → 放行，零开销——且 codegen 据此
-   **省略 debug 运行期护栏**（`BoundsProvenSafe`，见 3.2），做到"尽量少插"；
+   **省略运行期护栏**（`BoundsProvenSafe`，见 3.2），做到"尽量少插"；
 2. **确定越界** `hi < 0`（负数）或 `lo >= 容量` → 编译错误；
 3. **跨边界**（如 `n % 8` 的 `[0,7]` 覆盖容量 4 又超出）→ 无法静态
    确定，放行（宁可漏报，绝不误报）。
@@ -115,7 +116,7 @@ int64 溢出检测，溢出即放弃）、`%`（按常量除数收紧到 `[0,m-1
 赋值右侧仍是字面量也不再追踪。因此它只会「额外拦截」确定越界的代码，
 绝不会误报合法代码。
 
-### 3.2 debug 运行期护栏（codegen，`enableOverflowCheck`）
+### 3.2 运行期护栏（codegen，`enableBoundsCheck`，debug/release 均发射）
 
 不可证明的访问改写为（读/写同构，下标表达式仍是合法左值）：
 
@@ -130,6 +131,23 @@ p[kaula_bounds_idx((uint64_t)(idx), (uint64_t)(16))] = 8;
   整型变量（声明初始化常量且后续不修改、range 循环变量等，见 3.1）；
 - **实测 clang 二次优化**：循环归纳变量、`% 容量` 结果等可证明形态，
   护栏在 clang -O2 下被整体删除（实测零差异）。
+
+**字符串 / 定长数组护栏（本轮扩展）**：护栏不只覆盖裸指针，也覆盖
+编译期可知长度的真容器——字符串 `s[i]`、定长数组 `arr[i]`、struct 成员
+数组 `s.arr[i]`：
+
+```c
+// 字符串：extent = string_length(s)（SSO 安全的 string_data 取址）
+string_data(s)[kaula_bounds_idx((uint64_t)(i), (uint64_t)string_length(s))]
+// 定长数组（含成员数组）：extent = 编译期长度 N
+arr[kaula_bounds_idx((uint64_t)(i), (uint64_t)(5))]
+s.arr[kaula_bounds_idx((uint64_t)(i), (uint64_t)(5))]
+```
+
+- 字面量索引 `0 <= lit < N` 可静态证明安全 → 零检查；
+- 变量索引保守发射（绝对越界安全）；
+- `[]T` 切片（`[]i32 p = kmm_v4_alloc(n)`）经 `rawPointerTypeBase` 识别
+  为裸指针 `T*`，走 3.3 的容量影子变量护栏。
 
 ### 3.3 运行期容量影子变量（item1）
 
@@ -179,7 +197,7 @@ KAULA FATAL: use after free: pointer to freed survivor slot (idx=0 extent=4)
 ```
 
 覆盖边界：TLAB 指针无 per-object 元数据（作用域回卷回收），依赖逃逸
-分析 + 作用域规则结构性预防；页式对象探针返回未知放行；--release 不发射。
+分析 + 作用域规则结构性预防；页式对象探针返回未知放行；护栏默认 debug/release 均发射，仅 --no-bounds-check 关闭。
 
 ### 3.7 窄类型截断检查（item5）
 
@@ -205,13 +223,15 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 
 ## 4. 兼容性契约
 
-- **--release**：产物与改造前逐字节一致；唯一新增错误是真实的常量越界
-  bug（原为未定义行为，此后为编译错误）；
-- **debug**：合法访问多一次可分支预测的比较（且 clang 可证明形态直接
-  删除）；越界/UAF/截断从未定义行为变为带诊断的 FATAL；
+- **默认（debug/release 均）**：越界护栏与整数溢出检查已解耦，release 不再
+  关闭护栏——绝对越界安全；合法访问多一次可分支预测的比较，clang 可证明
+  形态（循环归纳变量、`& 容量` 掩码等）直接删除检查，实测零退化；
+- **--no-bounds-check**：显式逃生舱，关闭全部运行期护栏（性能敏感场景
+  自行承担越界风险，等同 Rust unsafe / C 裸指针语义）；
 - **零语法/零 ABI/零内存布局变化**：不兼容的唯一东西是真实的内存 bug。
-- 实测性能（debug，520 万次 opaque 索引访问）：带护栏 5-6ms vs 剥离
-  6-8ms——低于测量噪声。
+- 实测性能（release -O3，10 亿次定长数组循环索引累加）：带护栏中位数
+  280ms vs 裸下标 284ms——低于测量噪声，护栏被 clang 范围传播消除；
+  最坏情形（opaque 随机索引，编译器无法证明范围）相对退化约 12%。
 
 ## 5. 裸指针安全能力边界（诚实清单）
 
@@ -226,7 +246,7 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 | 隐式提升 / transmute | ✅ 禁止（`as<T>()` 唯一通道） |
 | 未判空解引用/传参 | ✅ nullable_passed |
 
-### 5.2 debug 运行期兜底
+### 5.2 运行期兜底（debug/release 均）
 
 | 威胁 | 状态 |
 |---|---|
@@ -234,7 +254,7 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 | 幸存段指针 use-after-free | ✅ FATAL（存活探针） |
 | 负索引 | ✅ 同一比较捕获 |
 | 64 位溢出 | ✅ __builtin_*_overflow |
-| 窄类型截断 | ✅ kaula_trunc_chk_* |
+| 窄类型截断 | ✅ kaula_trunc_chk_*（debug，与溢出检查同开关） |
 
 ### 5.3 结构性防御（所有模式，allocator/SOR）
 
@@ -253,7 +273,6 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 | TLAB 指针 use-after-rewind | 无 per-object 元数据 | 逃逸分析结构性预防 |
 | 构造器内分配的字段容量 | 归 `self.*` 键，同类同容量假设 | 待扩展 |
 | 嵌套成员/嵌套索引访问 | 保守不参与 | 待扩展 |
-| --release 运行期越界/UAF | 性能承诺 | 编译期保证 + 结构性防御 |
 | 数据竞争 | 并发内核职责 | std.concurrent / SOR |
 
 ## 6. 验证
@@ -262,8 +281,9 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
   传播边界内/传播重赋值失效/传播 auto 声明；负数索引/变量负数/算术区间
   OOB/取模收紧/跨边界放行；extent 别名继承/位与掩码/if-else 收缩/死分支
   不误报/range 循环变量 OOB·负数·安全·if 组合；realloc 容量失效/realloc
-  他人不失效；debug 发射/release 零发射/容量换算）+ 扩展实测。
+  他人不失效）+ 新增 4 项护栏语义（默认发射 / release 仍发射 / no-bounds-check
+  关闭 / 字面量零检查），覆盖字符串·定长数组·成员数组·有界堆指针。
 - 语料：`test/pointer_bounds_safety.kl`（双模式）、
   `test/errors/p10_pointer_oob.kl`（负向 expect-fail）。
-- 全量回归：150/150（双模式）——现有语料零破坏，无误报。
+- 全量回归：192/192（双模式）——现有语料零破坏，无误报。
 - 性能实测：见 §4。

@@ -3,6 +3,7 @@ package codegen
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"kaula/internal/ast"
@@ -27,7 +28,8 @@ import (
  * 分层安全：
  *   - 编译期（sema）：常量索引 × 常量容量，越界直接编译错误（release 也生效）；
  *   - debug 运行期：本文件的护栏（越界即 FATAL，打印 idx/extent）；
- *   - --release：不发射任何护栏（与溢出检查同一开关），编译期保证仍在。
+ *   - 运行期护栏（越界即 FATAL，打印 idx/extent）默认 debug/release 均发射（绝对越界安全）；
+ *   - 逃生舱 --no-bounds-check 显式关闭全部运行期护栏（性能敏感场景自行承担越界风险）。
  *
  * 兼容性：指针形态不变（无胖指针/无 ABI 变化/无新语法）；范围外
  * （extern 来源、别名赋值、类句柄、成员容器）一律不登记不发射。
@@ -64,9 +66,19 @@ func primitivePointerBase(kaulaType string) (string, bool) {
 	return base, true
 }
 
-// rawPointerTypeBase 若 t 是裸指针类型标注（T* 或 *T）返回基类型。
+// rawPointerTypeBase 若 t 是裸指针类型标注（T* 或 *T）或切片标注（[]T）返回基类型。
+// 切片 []T 在 C 侧同样是裸指针 T*，故一并识别，使 `[]i32 p = kmm_v4_alloc(n)`
+// 这类堆切片也能登记容量、发射护栏。
 func rawPointerTypeBase(t string) (string, bool) {
 	t = strings.TrimSpace(t)
+	// 切片标注 []T（空维度）：C 侧是 T*，基类型 T。
+	if strings.HasPrefix(t, "[]") {
+		base := strings.TrimSpace(t[2:])
+		if base == "" || base == "void" {
+			return "", false
+		}
+		return base, true
+	}
 	var base string
 	if strings.HasPrefix(t, "*") {
 		base = strings.TrimSpace(t[1:])
@@ -315,8 +327,8 @@ func (cg *CodeGenerator) registerPointerExtent(name, base string, bytes int) {
 // emitPointerBoundsCheck 在 p[i] 访问处发射有界指针护栏。
 // 返回改写后的访问表达式；"" = 不改写（可证明安全 / 容量未知 / release）。
 func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) string {
-	if !eg.codegen.enableOverflowCheck {
-		return "" // --release：与溢出检查同一开关，不发射任何护栏
+	if !eg.codegen.enableBoundsCheck {
+		return "" // --no-bounds-check：显式逃生舱，不发射任何护栏
 	}
 	// 登记键：标识符对象 → 变量名；成员对象（s.samples）→ "s.samples"
 	var extentKey string
@@ -376,6 +388,80 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 	objText := eg.GenerateExpression(e.Object)
 	return fmt.Sprintf("%s[kaula_bounds_idx((uint64_t)(%s), (uint64_t)(%s))]",
 		objText, idxText, extentExpr)
+}
+
+// emitStringIndex 对字符串下标 s[i] 发射运行期越界护栏。
+// extent 即 string_length(s)。字符串长度运行时才可知（编译器不做跨语句
+// 字符串常量传播），故保守对所有字符串下标发射护栏 —— 绝对越界安全。
+func (eg *ExpressionGenerator) emitStringIndex(e *ast.IndexExpression) string {
+	if !eg.codegen.enableBoundsCheck {
+		return "" // --no-bounds-check：裸访问
+	}
+	idxCode := eg.GenerateExpression(e.Index)
+	objCode := eg.GenerateExpression(e.Object)
+	return "string_data(" + objCode + ")[kaula_bounds_idx((uint64_t)(" + idxCode +
+		"), (uint64_t)string_length(" + objCode + "))]"
+}
+
+// emitFixedArrayBoundsCheck 对定长数组下标 arr[i] / s.arr[i] 发射护栏。
+// 长度 [N]T 编译期已知，字面量索引可静态证明安全 → 零检查；变量索引保守
+// 发射（绝对越界安全）。
+func (eg *ExpressionGenerator) emitFixedArrayBoundsCheck(e *ast.IndexExpression) string {
+	if !eg.codegen.enableBoundsCheck {
+		return ""
+	}
+	n, ok := eg.fixedArrayLengthOf(e.Object)
+	if !ok {
+		return ""
+	}
+	// 字面量索引可静态证明安全 → 零检查
+	if lit, ok := e.Index.(*ast.IntegerLiteral); ok {
+		if lit.Value < uint64(n) {
+			return ""
+		}
+	}
+	// sema 值域分析已证明安全 → 零检查
+	if e.BoundsProvenSafe {
+		return ""
+	}
+	idxCode := eg.GenerateExpression(e.Index)
+	objCode := eg.GenerateExpression(e.Object)
+	return objCode + "[kaula_bounds_idx((uint64_t)(" + idxCode + "), (uint64_t)(" +
+		strconv.Itoa(n) + "))]"
+}
+
+// fixedArrayLengthOf 返回定长数组表达式的编译期长度 N：
+//   - 标识符 arr：查符号类型 [N]T；
+//   - 成员访问 s.arr：查成员字段 Kaula 类型（struct/class 字段）。
+// 切片 []T、非数组、长度非编译期常量返回 (0, false)。
+func (eg *ExpressionGenerator) fixedArrayLengthOf(expr ast.Expression) (int, bool) {
+	var typeStr string
+	switch obj := expr.(type) {
+	case *ast.Identifier:
+		typeStr = eg.codegen.GetSymbolType(obj.Name)
+	case *ast.MemberAccessExpression:
+		typeStr = eg.memberFieldKaulaType(obj)
+	default:
+		return 0, false
+	}
+	return parseFixedArrayLen(typeStr)
+}
+
+// parseFixedArrayLen 从类型字符串 [N]T 提取编译期长度 N；非定长数组返回 (0,false)。
+func parseFixedArrayLen(t string) (int, bool) {
+	t = strings.TrimSpace(t)
+	if len(t) == 0 || t[0] != '[' {
+		return 0, false
+	}
+	closeBracket := strings.Index(t, "]")
+	if closeBracket <= 1 {
+		return 0, false // []T 切片：运行期无长度
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(t[1:closeBracket]))
+	if err != nil || n <= 0 {
+		return 0, false // 长度不是编译期整型常量
+	}
+	return n, true
 }
 
 // ---------------------------------------------------------------------------
