@@ -1320,12 +1320,25 @@ func (sa *SemanticAnalyzer) analyzePrefixCallExpression(expr *ast.PrefixCallExpr
 
 		// 缺失参数校验（容错：只校验表达式中引用且无默认值的参数，
 		// 遍历不到的引用按漏报处理，不会误报）
+		//
+		// prefix 语句与 #[prefix] fn 两种形式统一用 RequiredPrefixParams：
+		// 前者 body 里的 `$param` 声明/引用，后者 body 里的 `$param` 引用。
+		// #[prefix] fn 的显式形参 tree(...)/struct(...) 约束已被 parser 收编为
+		// Attributes（不是运行时形参，不进入 Params），故不参与必填校验；
+		// 其余形参在 body 里以 $param 引用，恰好被 RequiredPrefixParams 覆盖。
+		// 形参声明了但 body 从未 $引用 的，展开结果不依赖它，按漏报不误报。
+		var requiredBody []ast.Statement
 		if prefixStmt != nil {
+			requiredBody = prefixStmt.Body
+		} else if funcDecl != nil {
+			requiredBody = funcDecl.Body
+		}
+		if requiredBody != nil {
 			provided := make(map[string]bool, len(expr.Params))
 			for name := range expr.Params {
 				provided[name] = true
 			}
-			for _, name := range ast.RequiredPrefixParams(prefixStmt.Body) {
+			for _, name := range ast.RequiredPrefixParams(requiredBody) {
 				if !provided[name] {
 					sa.errorCollector.AddSemanticError(
 						fmt.Sprintf("前缀 '%s' 缺少参数: '%s'", expr.Name, name),

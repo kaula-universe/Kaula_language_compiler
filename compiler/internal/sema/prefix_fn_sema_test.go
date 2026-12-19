@@ -100,3 +100,60 @@ func TestPrefixMacroValueNotUnusedValue(t *testing.T) {
 		t.Fatalf("#[prefix] fn 尾表达式被误报 unused_value:\n%s", summary)
 	}
 }
+
+// TestPrefixFnMissingParam 回归：#[prefix] fn 调用缺必填参数必须报 missing_prefix_param。
+//
+// 此前缺失参数校验只覆盖 prefix 语句形式（prefixStmt != nil），#[prefix] fn
+// 形式调用 @Trace() 会静默通过——codegen 展开时 $msg 未绑定，宏"少了一半逻辑"
+// 却编译成功，报错位置离根因隔着运行时行为（与 undefined_prefix 同一类坑）。
+// 现在两种形式统一用 RequiredPrefixParams(body) 校验。
+func TestPrefixFnMissingParam(t *testing.T) {
+	src := `import std.io
+
+#[prefix]
+fn Trace(msg: string) {
+    std.io.println($msg)
+}
+
+fn main() {
+    @Trace()
+}
+`
+	prog := parseForSema(t, src)
+	sa := NewSemanticAnalyzer()
+	sa.Analyze(prog)
+
+	if !sa.errorCollector.HasErrors() {
+		t.Fatal("#[prefix] fn 调用缺参数应报 missing_prefix_param")
+	}
+	summary := sa.errorCollector.GetErrorSummary()
+	errs := sa.errorCollector.Errors()
+	if len(errs) == 0 || errs[0].Code != "missing_prefix_param" {
+		t.Fatalf("期望错误码 missing_prefix_param，实际:\n%s", summary)
+	}
+	if !strings.Contains(summary, "缺少参数: 'msg'") {
+		t.Fatalf("期望提示缺少参数 'msg'，实际:\n%s", summary)
+	}
+}
+
+// TestPrefixFnProvidedParamNoError 保护：参数齐全时不应误报缺失。
+func TestPrefixFnProvidedParamNoError(t *testing.T) {
+	src := `import std.io
+
+#[prefix]
+fn Trace(msg: string) {
+    std.io.println($msg)
+}
+
+fn main() {
+    @Trace(msg = "hi")
+}
+`
+	prog := parseForSema(t, src)
+	sa := NewSemanticAnalyzer()
+	sa.Analyze(prog)
+
+	if sa.errorCollector.HasErrors() {
+		t.Fatalf("参数齐全不应报错，实际:\n%s", sa.errorCollector.GetErrorSummary())
+	}
+}
