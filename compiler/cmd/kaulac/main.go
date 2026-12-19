@@ -4947,6 +4947,12 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		}
 	}
 	pchSemanticArgs = append(pchSemanticArgs, moduleSemanticDefines...)
+	// PCH 的 target / 用户 cflags 必须与 std .o、runtime .o、生成 TU 同源，
+	// 否则 clang 拒绝复用，报 "PCH file was compiled for the target CPU ..."。
+	// 这正是 -cflags "-march=native" 时报 target 冲突的根因：std .o 与生成 TU
+	// 都带了 cfgCFlags，唯独 PCH 生成漏掉，导致 PCH 锁死在 x86-64 baseline（SSE2）。
+	pchSemanticArgs = append(pchSemanticArgs, bootArchArgs(cfg)...)
+	pchSemanticArgs = append(pchSemanticArgs, cfgCFlags(cfg)...)
 	// PCH 的全部 .h 源头 = 生成命令的 -I 根（顺序固定 src → std → free）。
 	// 指纹只扫库内容根；validFreePaths 在此处必须让位给 validFreeContentRoots：
 	// 前者已混入 parent 上溯祖先（含仓库根 / 上层目录 / 文件系统根），全量递归会挂死。
