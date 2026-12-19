@@ -244,6 +244,7 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
 | 指针算术逃离边界体系 | ✅ 前端拒绝 |
 | 裸 `void*` 类型擦除 | ✅ 禁止（`void()` 记法） |
 | 隐式提升 / transmute | ✅ 禁止（`as<T>()` 唯一通道） |
+| 指针经整数强转+算术偏移再转回（`as<i64>(p)+N` → `as<i32*>()`） | ✅ 编译错误（pointer_int_roundtrip） |
 | 未判空解引用/传参 | ✅ nullable_passed |
 
 ### 5.2 运行期兜底（debug/release 均）
@@ -284,6 +285,8 @@ KAULA FATAL: integer truncation: value 300 out of range for u8
   他人不失效）+ 新增 4 项护栏语义（默认发射 / release 仍发射 / no-bounds-check
   关闭 / 字面量零检查），覆盖字符串·定长数组·成员数组·有界堆指针。
 - 语料：`test/pointer_bounds_safety.kl`（双模式）、
-  `test/errors/p10_pointer_oob.kl`（负向 expect-fail）。
-- 全量回归：192/192（双模式）——现有语料零破坏，无误报。
+  `test/errors/p10_pointer_oob.kl`（负向 expect-fail）、
+  `test/pointer_roundtrip_clean.kl`（纯传播 round-trip，正向）、
+  `test/errors/p11_pointer_int_roundtrip.kl`（整数强转+算术偏移逃逸，负向 expect-fail）。
+- 全量回归：194/194（双模式）——现有语料零破坏，无误报。
 - 性能实测：见 §4。

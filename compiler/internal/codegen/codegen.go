@@ -316,6 +316,13 @@ type CodeGenerator struct {
 	// promote 改写）——UAF 存活探针（item4）只对幸存段指针发射。
 	pointerExtentSurvivor map[string]bool
 
+	// ptrIntTaint: 指针→整数 round-trip 的污点映射（整数变量名 → 源指针名）。
+	// `i64 addr = as<i64>(p)` 记录 addr→p；`i32* q = as<i32*>(addr)` 在
+	// declAliasSource 追到 addr 后，再追此表到 p，恢复 extent 影子变量。
+	// 仅记录「纯传播」（无算术）——带算术的逃逸已被 sema 端
+	// pointer_int_roundtrip 拦截，不会走到 codegen。
+	ptrIntTaint map[string]string
+
 	kmmScopeDepth    int
 	offsetScopeDepth int // 跟踪 offset_save/restore scope 嵌套深度，用于相邻 scope 合并优化
 
@@ -324,7 +331,7 @@ type CodeGenerator struct {
 	// 函数级/块级作用域、survivor checkpoint/rewind、per-object survivor_free、
 	// promote、region 自动配对回收一律不发射，内存全部由用户显式管理。
 	// 进入函数体前置位、退出后恢复（嵌套函数/闭包各自独立，互不继承）。
-	funcNoKMM bool
+	funcNoKMM        bool
 	tryAssignCounter int // := 错误传播赋值的临时变量计数器
 
 	// kmmUseMark：当前函数用 base 感知的 kmm_v4_mark_save/restore 替代
@@ -1925,6 +1932,7 @@ func (cg *CodeGenerator) ResetLifetimeFlags(name string) {
 	delete(cg.pointerExtentExprs, name)
 	delete(cg.pointerExtentCounts, name)
 	delete(cg.pointerExtentSurvivor, name)
+	delete(cg.ptrIntTaint, name)
 	// 注意：**不**清除 initializerSuppliedVars。
 	// 该标志由 concGuardedDecl 在调用 generateVariableDeclaration 之前精确
 	// 置位，而后者内部会先 AddSymbol → ResetLifetimeFlags。若在此清除，
@@ -2328,6 +2336,7 @@ func NewCodeGenerator(cfg *config.Config) *CodeGenerator {
 		pointerExtentCounts:      make(map[string]int),
 		extentShadowDeclared:     make(map[string]bool),
 		pointerExtentSurvivor:    make(map[string]bool),
+		ptrIntTaint:              make(map[string]string),
 		declScopeDepth:           make(map[string]int),
 		assignEscapedVars:        make(map[string]bool),
 		borrowedStringVars:       make(map[string]bool),
@@ -3331,6 +3340,11 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				// 函数指针类型参数：R (*)(args) name → R (*name)(args)
 				// 数组类型参数：T[N] name → T name[N]（C 要求声明符在后）
 				forwardDecls.WriteString(formatCVarDecl(cType, fnStmt.Params[i]))
+				// C2：切片形参追加隐式长度参数（与定义侧签名一致）。
+				if isSliceType(pType) {
+					forwardDecls.WriteString(", size_t ")
+					forwardDecls.WriteString(sliceLenParamName(fnStmt.Params[i]))
+				}
 			}
 			forwardDecls.WriteString(");\n")
 			// TU 拆分：export 函数要被别的 TU 调用，原型必须进 header。
@@ -3365,6 +3379,11 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 						cType = "int64_t"
 					}
 					proto.WriteString(formatCVarDecl(cType, fnStmt.Params[i]))
+					// C2：切片形参追加隐式长度参数（与定义侧签名一致）。
+					if isSliceType(pType) {
+						proto.WriteString(", size_t ")
+						proto.WriteString(sliceLenParamName(fnStmt.Params[i]))
+					}
 				}
 				proto.WriteString(");")
 				cg.tuExportFuncProtos = append(cg.tuExportFuncProtos, proto.String())

@@ -11,6 +11,16 @@
 ## [Unreleased]
 
 ### Added
+- **有界指针：指针→整数 round-trip 编译期拦截（`pointer_int_roundtrip`）**：
+  - 堵住「`i64 addr = as<i64>(p) + N` 再 `as<i32*>(addr)`」这类通过整数强转打平
+    指针、算术偏移后转回的越界逃逸——extent 容量信息经算术污染后不可恢复，
+    编译期直接报错 `pointer_int_roundtrip`。
+  - 无算术的纯传播 round-trip（`as<i32*>(as<i64>(p))`）不误伤：恢复源指针的
+    extent，运行期越界护栏继续兜底。
+  - 实现：sema 端 `ptrIntTaint` 污点映射 + codegen 端 `ptrIntTaint` 影子恢复，
+    仅追踪「标识符」链（保守口径，宁可漏报不误报）。
+  - 文档：`docs/pointer-bounds.md`（§5.1/§6）；测试：
+    `test/pointer_roundtrip_clean.kl`、`test/errors/p11_pointer_int_roundtrip.kl`。
 - **依赖图体检 `kaulac pkg verify` 与智能整理 `kaulac pkg tidy`**：
   - `pkg verify`（只读、不联网）校验四项：循环依赖（复用 DFS 三色标记，error）、
     `dependencies` 声明名与 Git URL 推断名一致性（error）、`depends_on ↔ import` 漂移（warning）、

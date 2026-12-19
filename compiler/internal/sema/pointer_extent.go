@@ -292,6 +292,163 @@ func scanMallocReassign(v reflect.Value, name string, hazard *bool) {
 	}
 }
 
+// ==== 指针→整数 round-trip 污点追踪 ====
+//
+// 「i32* p = alloc(16); i64 addr = as<i64>(p) + 10000; i32* q = as<i32*>(addr)」
+// 通过整数强转把指针打平、偏移后转回，绕过了 extent 护栏——q 的容量未知
+// （extent=0），运行期护栏直接放行，静默越界写。
+//
+// 针对性补编译期：在 as<整数>(指针) 处记录污点（源指针名 + 是否被算术污染），
+// 在 as<指针>(整数) 处消费污点：
+//   - 纯传播（无算术）→ 恢复源指针的 extent（合法代码不丢信息，护栏继续兜）；
+//   - 算术污染 → 编译错误 pointer_int_roundtrip（堵住越界逃逸）。
+//
+// 保守口径：只追踪「标识符」链（as<i64>(p)、addr = as<i64>(p)、
+// q = as<i32*>(addr)）；函数调用返回值、成员访问等一律不追踪（漏报不误报）。
+
+// ptrIntTaint 指针→整数 round-trip 的污点信息：srcName 是源指针变量名，
+// polluted 表示该整数是否经过了算术运算（污染后 extent 不可恢复）。
+type ptrIntTaint struct {
+	srcName  string
+	polluted bool
+}
+
+// analyzePtrToInt 分析「指针→整数」转换链。命中返回源指针变量名与污染态。
+//   - as<i64>(p)          → (p, false, true)
+//   - as<i64>(p) + 10000  → (p, true, true)
+//   - 其他                → ok=false
+func analyzePtrToInt(expr ast.Expression) (srcName string, polluted bool, ok bool) {
+	switch e := expr.(type) {
+	case *ast.ParenExpression:
+		return analyzePtrToInt(e.Inner)
+	case *ast.TypeCastExpression:
+		// as<整数>(指针表达式)：穿透括号/as 到标识符。
+		if isIntegerType(e.TargetType) {
+			if src, found := aliasSourceName(e.Expression); found {
+				return src, false, true
+			}
+		}
+		return "", false, false
+	case *ast.BinaryExpression:
+		// 算术/位运算：任一操作数是 ptrToInt 链即整体污染。
+		if src, _, found := analyzePtrToInt(e.Left); found {
+			return src, true, true
+		}
+		if src, _, found := analyzePtrToInt(e.Right); found {
+			return src, true, true
+		}
+		return "", false, false
+	default:
+		return "", false, false
+	}
+}
+
+// intToPtrSource 识别「整数→指针」转换，返回源整数变量名。
+//   - as<i32*>(addr) → (addr, true)
+func intToPtrSource(expr ast.Expression) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.ParenExpression:
+		return intToPtrSource(e.Inner)
+	case *ast.TypeCastExpression:
+		if isPointerType(e.TargetType) {
+			if id, ok := e.Expression.(*ast.Identifier); ok {
+				return id.Name, true
+			}
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// isTrackedPointerVar 判断 name 是否是有 extent 语义的指针变量（标量基类型
+// 指针，见 rawPointerElemBase + kaulaPrimitiveElemSize）。只有这类变量才有
+// 「容量」可被整数 round-trip 绕过，才值得追踪。
+func (sa *SemanticAnalyzer) isTrackedPointerVar(name string) bool {
+	sym := sa.symbolTable.GetSymbol(name)
+	if sym == nil {
+		return false
+	}
+	base, ok := rawPointerElemBase(sym.Type)
+	if !ok {
+		return false
+	}
+	return kaulaPrimitiveElemSize[base] > 0
+}
+
+// setPtrIntTaint 记录/更新整数变量的 round-trip 污点（局部/全局分离）。
+func (sa *SemanticAnalyzer) setPtrIntTaint(name, src string, polluted bool) {
+	t := ptrIntTaint{srcName: src, polluted: polluted}
+	if sa.variableDeclScope() == "global" {
+		sa.ptrIntTaintGlobal[name] = t
+	} else {
+		sa.ptrIntTaintLocal[name] = t
+	}
+}
+
+// clearPtrIntTaint 清除整数变量的 round-trip 污点（值被覆盖、不再源自指针）。
+func (sa *SemanticAnalyzer) clearPtrIntTaint(name string) {
+	delete(sa.ptrIntTaintLocal, name)
+	delete(sa.ptrIntTaintGlobal, name)
+}
+
+// getPtrIntTaint 查询整数变量的 round-trip 污点（局部优先，其次全局）。
+func (sa *SemanticAnalyzer) getPtrIntTaint(name string) (ptrIntTaint, bool) {
+	if t, ok := sa.ptrIntTaintLocal[name]; ok {
+		return t, true
+	}
+	t, ok := sa.ptrIntTaintGlobal[name]
+	return t, ok
+}
+
+// trackPtrIntTaint 变量声明/赋值处的统一污点追踪入口。
+//   - 整数变量：识别指针→整数链，记录污点（非链则清除旧污点）；
+//   - 指针变量：识别整数→指针链，消费污点（污染报错 / 纯传播恢复 extent）。
+func (sa *SemanticAnalyzer) trackPtrIntTaint(name, typeName string, value ast.Expression, line, col int) {
+	if value == nil {
+		return
+	}
+	if isIntegerType(typeName) {
+		if src, polluted, ok := analyzePtrToInt(value); ok && sa.isTrackedPointerVar(src) {
+			sa.setPtrIntTaint(name, src, polluted)
+		} else {
+			sa.clearPtrIntTaint(name)
+		}
+		return
+	}
+	if _, ok := rawPointerElemBase(typeName); ok {
+		if intName, ok := intToPtrSource(value); ok {
+			sa.consumePtrIntTaint(name, intName, line, col)
+		}
+	}
+}
+
+// consumePtrIntTaint 消费整数变量的 round-trip 污点：把整数转回指针时，
+// 决定恢复 extent 还是报错。
+func (sa *SemanticAnalyzer) consumePtrIntTaint(ptrName, intName string, line, col int) {
+	taint, found := sa.getPtrIntTaint(intName)
+	if !found {
+		return
+	}
+	if taint.polluted {
+		// 算术污染：extent 无法恢复，整数转回指针是危险的 transmute。
+		sa.errorCollector.AddSemanticError(
+			fmt.Sprintf("指针经整数强转并被算术运算污染后转回（as<指针>(%s)），容量信息已丢失，编译器无法证明越界安全", intName),
+			line, col, "pointer_int_roundtrip",
+			"不要通过 as<整数>(指针) 打平指针做算术偏移再转回；请用有界指针索引 p[i]（extent 护栏会自动拦截越界）",
+		)
+		return
+	}
+	// 纯传播：恢复源指针的 extent（合法代码不丢信息，护栏继续兜底）。
+	if srcExt := sa.pointerExtentFor(taint.srcName); srcExt > 0 {
+		if sa.variableDeclScope() == "global" {
+			sa.pointerExtentsGlobal[ptrName] = srcExt
+		} else {
+			sa.pointerExtentsLocal[ptrName] = srcExt
+		}
+	}
+}
+
 // ==== 值域分析（interval / constant propagation）====
 //
 // 把 p[idx] 的索引 idx 推导为编译期可证的整数区间 [lo, hi]，使 --release

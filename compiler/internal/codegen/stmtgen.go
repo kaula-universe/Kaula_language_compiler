@@ -129,9 +129,9 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 			if memberAccess, isMemberAccess := callExpr.Function.(*ast.MemberAccessExpression); isMemberAccess {
 				// 跨线程逃逸：thread_create/thread_pool_add_task 的实参对象被
 				// 另一线程异步使用，必须提升到幸存段并抑制提前回收（防 UAF）。
-			if prefix, ok := sg.handleThreadSpawnEscape(callExpr); ok {
-				return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
-			}
+				if prefix, ok := sg.handleThreadSpawnEscape(callExpr); ok {
+					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
+				}
 				// 模块限定调用（std.container.vector_push_back 等）：被调函数名
 				// 在最内层 Member 上，同样要按"可能被长期持有"做实参提升——否则
 				// 元素/对象存进全局容器后，调用方 scope_pop 一回卷就悬垂。
@@ -149,9 +149,9 @@ func (sg *StatementGenerator) GenerateStatement(stmt ast.Statement) string {
 				if len(promotes) == 0 {
 					promotes = sg.structuralCallArgPromotes(callee.Name, callExpr.Args)
 				}
-			if prefix := sg.emitPromotePrefixFor(promotes, "promote arg into callee"); prefix != "" {
-				return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
-			}
+				if prefix := sg.emitPromotePrefixFor(promotes, "promote arg into callee"); prefix != "" {
+					return prefix + sg.codegen.expressionGenerator.GenerateExpression(s.Expression) + ";\n" + v5Trail
+				}
 			}
 		}
 		// String 载荷所有权边界（clone-on-write / clone-on-read）：
@@ -362,6 +362,8 @@ func (sg *StatementGenerator) generateVariableDeclaration(stmt *ast.VariableDecl
 		sg.recordStringBorrowFromAST(stmt.Name, stmt.Value)
 		// 借用指针标记：形参的 as<T>()/别名不得在本作用域回收
 		sg.recordPointerBorrowFromAST(stmt.Name, stmt.Value)
+		// 指针→整数 round-trip 污点：i64 addr = as<i64>(p)（纯传播）记录 addr→p
+		sg.codegen.RecordPtrIntTaintFromAST(stmt.Name, stmt.Type, stmt.Value)
 	}
 
 	// 数组尺寸引用 const（[capacity]Student）时先解析为字面值，

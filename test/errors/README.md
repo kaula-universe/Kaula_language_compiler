@@ -29,6 +29,7 @@ kaulac test test/errors
 | p10b_calloc_oob.kl | pointer_index_out_of_bounds | 有界指针：calloc 双参乘积越界拦截 |
 | p10c_kmm5_alloc_oob.kl | pointer_index_out_of_bounds | 有界指针：kmm5_alloc 越界拦截 |
 | p10d_generic_wrong_typearg.kl | arg_type_mismatch | 泛型嵌套替换：错误类型实参照旧拦截 |
+| p11_pointer_int_roundtrip.kl | pointer_int_roundtrip | 有界指针：指针经整数强转+算术偏移再转回，容量信息丢失编译期拦截 |
 
 > 兄弟控制流块里各自声明同名变量是**合法**写法（仅警告），正向回归见
 > `test/redecl_sibling_blocks.kl`。

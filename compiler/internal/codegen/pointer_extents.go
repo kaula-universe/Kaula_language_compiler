@@ -93,6 +93,20 @@ func rawPointerTypeBase(t string) (string, bool) {
 	return base, true
 }
 
+// isSliceType 判断 Kaula 类型标注是否为切片 []T（类型系统内构造的动态数组）。
+// 区别于裸指针 T*：T* 可能来自强转 as<T*>()，位于类型系统之外、长度不可信，
+// 不参与隐式长度参数传播（保留 C 语义）。
+func isSliceType(t string) bool {
+	t = strings.TrimSpace(t)
+	t = strings.TrimSuffix(t, "?")
+	return strings.HasPrefix(t, "[]") && len(t) > 2
+}
+
+// sliceLenParamName 切片形参的隐式长度参数名（C2 跨函数边界长度传播）。
+func sliceLenParamName(param string) string {
+	return "__kaula_len_" + param
+}
+
 // extractAllocBytesFromText 从生成的 C 初始化文本中提取 malloc-like 调用的
 // 常量字节数（0 = 未知）。识别字面量与 sizeof(<C 标量>) 两种实参形态。
 func extractAllocBytesFromText(initValue string) int {
@@ -433,6 +447,7 @@ func (eg *ExpressionGenerator) emitFixedArrayBoundsCheck(e *ast.IndexExpression)
 // fixedArrayLengthOf 返回定长数组表达式的编译期长度 N：
 //   - 标识符 arr：查符号类型 [N]T；
 //   - 成员访问 s.arr：查成员字段 Kaula 类型（struct/class 字段）。
+//
 // 切片 []T、非数组、长度非编译期常量返回 (0, false)。
 func (eg *ExpressionGenerator) fixedArrayLengthOf(expr ast.Expression) (int, bool) {
 	var typeStr string
@@ -607,7 +622,12 @@ func (cg *CodeGenerator) clearExtentsForFunctionScope() {
 			root = key[:i]
 		}
 		sym := cg.GetSymbol(root)
-		return sym != nil && sym.Scope == "global"
+		if sym == nil {
+			return false
+		}
+		// 形参（C2 隐式长度参数）：容量在本函数内有效，不得随作用域清理删除。
+		// 形参指向调用方内存，其 extent 由 __kaula_len_<param> 承载，跨函数边界传播。
+		return sym.Scope == "global" || sym.Scope == "parameter"
 	}
 	for key := range cg.pointerExtentExprs {
 		if !isGlobalRoot(key) {
@@ -668,6 +688,13 @@ func (cg *CodeGenerator) registerPointerExtentFromDeclFull(name, kaulaType strin
 	cg.extentShadowDeclared[shadow] = true
 	// 别名初始化：q = p / q = s.samples —— 拷贝源容量（赋值时刻的值）
 	if src := declAliasSource(value); src != "" {
+		// 指针→整数→指针 round-trip：src 是整数中间变量（i64 addr = as<i64>(p)），
+		// 追一层污点映射到真正的源指针，恢复 extent 影子变量。
+		if _, has := cg.pointerExtentExprs[src]; !has {
+			if realSrc, ok := cg.ptrIntTaint[src]; ok {
+				src = realSrc
+			}
+		}
 		if expr, has := cg.pointerExtentExprs[src]; has && expr != "" {
 			count := cg.pointerExtentCounts[src]
 			lines.WriteString(shadowDeclLine(shadow, expr, indent))
@@ -678,6 +705,16 @@ func (cg *CodeGenerator) registerPointerExtentFromDeclFull(name, kaulaType strin
 			}
 			return lines.String()
 		}
+	}
+	// C1：切片字面量 []T arr = [a,b,c,...] —— 元素个数编译期已知，直接登记容量。
+	// 此前只识别 malloc-like 初始值，复合字面量 (T[]){...} 不在范围内，
+	// 导致 `[]i32 arr = [1,3,1990]` 的 arr[i] 裸奔。这里按声明基类型
+	// 的元素大小换算字节数登记（与 emitPointerBoundsCheck 的计数口径一致）。
+	if lit, ok := value.(*ast.ArrayLiteral); ok && len(lit.Elements) > 0 {
+		cg.registerPointerExtent(name, base, len(lit.Elements)*elemSize)
+		lines.Reset()
+		lines.WriteString(shadowDeclLine(shadow, fmt.Sprintf("%d", len(lit.Elements)), indent))
+		return lines.String()
 	}
 	lines.WriteString(shadowDeclLine(shadow, "0", indent))
 	if initValue != "" {
@@ -947,6 +984,38 @@ func declAliasSource(value ast.Expression) string {
 		}
 	}
 	return ""
+}
+
+// ptrToIntCastSource 识别「指针→整数」纯传播强转 as<整数>(标识符)，返回源
+// 指针名。仅处理无算术的纯转换：as<i64>(p) → "p"；as<i64>(p) + N 等算术
+// 形式返回 ""（该逃逸已被 sema 端 pointer_int_roundtrip 拦截，不会到 codegen）。
+func ptrToIntCastSource(value ast.Expression) string {
+	switch e := value.(type) {
+	case *ast.ParenExpression:
+		return ptrToIntCastSource(e.Inner)
+	case *ast.TypeCastExpression:
+		if isIntegerTypeName(e.TargetType) {
+			if id, ok := e.Expression.(*ast.Identifier); ok {
+				return id.Name
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+// RecordPtrIntTaintFromAST 记录指针→整数 round-trip 污点（整数变量 → 源指针）。
+// 仅「纯传播」登记；非链或带算术的初始化清除旧污点（保守，不漏追旧值）。
+func (cg *CodeGenerator) RecordPtrIntTaintFromAST(name, typeName string, value ast.Expression) {
+	if !isIntegerTypeName(typeName) {
+		return
+	}
+	if src := ptrToIntCastSource(value); src != "" {
+		cg.ptrIntTaint[name] = src
+	} else {
+		delete(cg.ptrIntTaint, name)
+	}
 }
 
 // ---------------------------------------------------------------------------

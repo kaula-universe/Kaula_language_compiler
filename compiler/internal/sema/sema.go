@@ -83,6 +83,13 @@ type SemanticAnalyzer struct {
 	pointerExtentsLocal  map[string]int
 	pointerExtentsGlobal map[string]int
 
+	// ptrIntTaint 指针→整数 round-trip 污点追踪：`i64 addr = as<i64>(p)` 把
+	// 指针打平成整数，再 `i32* q = as<i32*>(addr)` 转回时会绕过 extent 护栏。
+	// 记录「整数变量名 → 源指针名 + 是否被算术污染」，见 pointer_extent.go。
+	// local 随函数体清空（与 pointerExtentsLocal 一致）；global 顶层登记。
+	ptrIntTaintLocal  map[string]ptrIntTaint
+	ptrIntTaintGlobal map[string]ptrIntTaint
+
 	// varIntervals 值域追踪（interval / constant propagation）：局部变量名 →
 	// 编译期已知的整数区间 [lo, hi]。仅在「声明即整数表达式」且此后未被任何
 	// 赋值/取地址触碰时有效；任何赋值（含复合赋值）或取地址都会删除该名字。
@@ -317,6 +324,8 @@ func NewSemanticAnalyzerWithConfig(configPath string, errorCollector *errors.Err
 		declBlocks:           make(map[string][]int),
 		pointerExtentsLocal:  make(map[string]int),
 		pointerExtentsGlobal: make(map[string]int),
+		ptrIntTaintLocal:     make(map[string]ptrIntTaint),
+		ptrIntTaintGlobal:    make(map[string]ptrIntTaint),
 		varIntervals:         make(map[string]intInterval),
 	}
 }
@@ -476,6 +485,7 @@ func (sa *SemanticAnalyzer) analyzeFunctionBody(stmt *ast.FunctionStatement) {
 	// 有界指针：清空局部容量表（防上一函数/类的同名局部污染；
 	// 全局表不受影响）
 	sa.pointerExtentsLocal = make(map[string]int)
+	sa.ptrIntTaintLocal = make(map[string]ptrIntTaint)
 	sa.varIntervals = make(map[string]intInterval)
 	// L1/L2 must_use：每个函数独立跟踪 Result 绑定，末尾统一判定。
 	sa.mustUseLocals = make(map[string]*mustUseLocal)
@@ -2076,6 +2086,8 @@ func (sa *SemanticAnalyzer) analyzeVariableDeclaration(stmt *ast.VariableDeclara
 	// 3. 分析初始化表达式
 	if stmt.Value != nil {
 		sa.analyzeExpression(stmt.Value)
+		// 指针→整数 round-trip 污点追踪（显式类型声明）
+		sa.trackPtrIntTaint(stmt.Name, stmt.Type, stmt.Value, stmt.Pos.Line, stmt.Pos.Column)
 		// true/false 右值限布尔语境: 只能赋给布尔变量
 		if !stmt.IsAuto {
 			declType := stmt.Type
@@ -3968,6 +3980,12 @@ func (sa *SemanticAnalyzer) analyzeBinaryExpression(expr *ast.BinaryExpression) 
 	if expr.Left != nil && expr.Right != nil {
 		leftType := sa.inferExpressionType(expr.Left)
 		rightType := sa.inferExpressionType(expr.Right)
+		// 指针→整数 round-trip 污点追踪（赋值：addr = as<i64>(p) / q = as<i32*>(addr)）
+		if isAssignmentOperator(expr.Operator) {
+			if leftId, ok := expr.Left.(*ast.Identifier); ok && leftType != "" {
+				sa.trackPtrIntTaint(leftId.Name, leftType, expr.Right, expr.Pos.Line, expr.Pos.Column)
+			}
+		}
 		// 赋值运算：套用类型显式转换边界
 		if isAssignmentOperator(expr.Operator) && leftType != "" {
 			sa.checkAdoptConversion(leftType, expr.Right, expr.Pos, "赋值")
