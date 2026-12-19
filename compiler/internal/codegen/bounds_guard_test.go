@@ -140,3 +140,61 @@ func TestBoundsGuardSkipsLiteralSafe(t *testing.T) {
 		t.Fatalf("应生成裸下标 arr[2]，得到：\n%s", c)
 	}
 }
+
+// 5. 切片 []T（类型系统内构造）跨函数边界：C1 字面量登记长度 + C2 隐式长度参数。
+func TestSliceBoundsLiteralAndParam(t *testing.T) {
+	t.Run("切片字面量下标护栏", func(t *testing.T) {
+		src := `fn main() {
+    []i32 arr = [1, 3, 1990]
+    i64 i = 0
+    i = 100
+    println(arr[i])
+}`
+		c := genBounds(src, config.DefaultConfig())
+		if !strings.Contains(c, "arr[kaula_bounds_idx((uint64_t)(i), (uint64_t)(3))]") {
+			t.Fatalf("切片字面量必须登记长度 3 并发射护栏，得到：\n%s", c)
+		}
+	})
+	t.Run("切片形参跨函数边界", func(t *testing.T) {
+		src := `fn sum(arr: []i32) -> i64 {
+    i64 i = 0
+    i = 100
+    return arr[i]
+}
+
+fn main() {
+    []i32 arr = [1, 3, 1990]
+    println(sum(arr))
+}`
+		c := genBounds(src, config.DefaultConfig())
+		// 签名与 forward decl 追加隐式长度参数
+		if !strings.Contains(c, "sum(int32_t* arr, size_t __kaula_len_arr)") {
+			t.Fatalf("切片形参必须追加隐式长度参数，得到：\n%s", c)
+		}
+		// 函数体内护栏用隐式长度参数做上界
+		if !strings.Contains(c, "arr[kaula_bounds_idx((uint64_t)(i), (uint64_t)(__kaula_len_arr))]") {
+			t.Fatalf("切片形参护栏必须用 __kaula_len_arr 做上界，得到：\n%s", c)
+		}
+		// 调用点自动传长度（切片字面量元素个数）
+		if !strings.Contains(c, "sum(arr, 3)") {
+			t.Fatalf("调用点必须自动传长度 3，得到：\n%s", c)
+		}
+	})
+	t.Run("裸指针形参不带长度保留C语义", func(t *testing.T) {
+		src := `fn f(p: i32*) -> i64 {
+    i64 i = 0
+    i = 100
+    return p[i]
+}
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))
+    println(f(p))
+}`
+		c := genBounds(src, config.DefaultConfig())
+		// 裸指针形参不应追加隐式长度参数（强转通道，类型系统之外）
+		if strings.Contains(c, "__kaula_len_p") {
+			t.Fatalf("裸指针形参不得追加隐式长度参数（强转通道保留 C 语义），得到：\n%s", c)
+		}
+	})
+}

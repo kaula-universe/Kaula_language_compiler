@@ -1062,7 +1062,17 @@ func (eg *ExpressionGenerator) generateCallExpression(e *ast.CallExpression) str
 		if eg.codegen.stdlibConfig != nil {
 			sig = eg.codegen.stdlibConfig.GetAnyFunctionSignature(funcName)
 		}
-		code := cFuncName + "(" + eg.generateStdlibArgs(e.Args, sig)
+		argsCode := ""
+		// C2：用户函数（非 stdlib）若形参含切片 []T，追加隐式长度实参。
+		if sig == nil {
+			if pt := findUserFunctionParamTypes(eg.codegen.program, funcName); pt != nil && hasSliceParam(pt) {
+				argsCode = eg.generateUserArgsWithSliceLen(pt, e.Args)
+			}
+		}
+		if argsCode == "" {
+			argsCode = eg.generateStdlibArgs(e.Args, sig)
+		}
+		code := cFuncName + "(" + argsCode
 		if capArgs := eg.codegen.captureArgsFor(funcName); capArgs != "" {
 			code += ", " + capArgs
 		}
@@ -1287,6 +1297,51 @@ func (eg *ExpressionGenerator) generateStdlibArgs(args []ast.Expression, sig *st
 		}
 	}
 	return code
+}
+
+// hasSliceParam 判断形参类型列表是否含切片 []T。
+func hasSliceParam(paramTypes []string) bool {
+	for _, pt := range paramTypes {
+		if isSliceType(pt) {
+			return true
+		}
+	}
+	return false
+}
+
+// generateUserArgsWithSliceLen 生成用户函数调用实参，并为切片形参追加隐式长度实参。
+// 仅当形参含切片 []T 时调用（此时无接口形参，实参均为普通生成）。
+// 长度来源：切片字面量（编译期元素个数）> extent 表（标识符/成员）。
+// 查不到（如函数返回切片，C3 限制）传 0 占位，保证 C 签名对齐。
+func (eg *ExpressionGenerator) generateUserArgsWithSliceLen(paramTypes []string, args []ast.Expression) string {
+	parts := make([]string, 0, len(args)*2)
+	for i, arg := range args {
+		parts = append(parts, eg.GenerateExpression(arg))
+		if i < len(paramTypes) && isSliceType(paramTypes[i]) {
+			parts = append(parts, eg.sliceLenArgCode(arg))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// sliceLenArgCode 切片实参的长度表达式（C2）。
+func (eg *ExpressionGenerator) sliceLenArgCode(arg ast.Expression) string {
+	switch a := arg.(type) {
+	case *ast.ArrayLiteral:
+		return fmt.Sprintf("%d", len(a.Elements))
+	case *ast.Identifier:
+		if expr, ok := eg.codegen.pointerExtentExprs[a.Name]; ok && expr != "" {
+			return expr
+		}
+	case *ast.MemberAccessExpression:
+		if obj, ok := a.Object.(*ast.Identifier); ok {
+			key := memberExtentKey(obj.Name, a.Member)
+			if expr, ok := eg.codegen.pointerExtentExprs[key]; ok && expr != "" {
+				return expr
+			}
+		}
+	}
+	return "0"
 }
 
 // generateEnumConstructor 生成枚举变体构造的 C 代码。

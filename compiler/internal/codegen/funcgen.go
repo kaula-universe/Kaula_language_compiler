@@ -417,6 +417,11 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 			// 函数指针类型参数：R (*)(args) name → R (*name)(args)
 			// 数组类型参数：T[N] name → T name[N]（C 要求声明符在后）
 			proto.WriteString(formatCVarDecl(paramType, param))
+			// C2：切片形参追加隐式长度参数（与定义侧签名一致）。
+			if i < len(stmt.ParamTypes) && isSliceType(stmt.ParamTypes[i]) {
+				proto.WriteString(", size_t ")
+				proto.WriteString(sliceLenParamName(param))
+			}
 		}
 		for i := range captures {
 			if i > 0 || len(stmt.Params) > 0 {
@@ -580,16 +585,30 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 		// 获取参数类型
 		paramType := "int64_t" // 默认类型
 		isNullable := false
+		kaulaParamType := ""
 		if i < len(stmt.ParamTypes) && stmt.ParamTypes[i] != "" {
+			kaulaParamType = stmt.ParamTypes[i]
 			if i < len(stmt.ParamNullables) {
 				isNullable = stmt.ParamNullables[i]
 			}
-			paramType = fg.codegen.typeGenerator.convertType(stmt.ParamTypes[i], isNullable)
+			paramType = fg.codegen.typeGenerator.convertType(kaulaParamType, isNullable)
 		}
 		// 函数指针类型参数：R (*)(args) name → R (*name)(args)（C 语法要求参数名在 (*) 中间）
 		// 数组类型参数：T[N] name → T name[N]（C 要求声明符在后）
 		builder.WriteString(formatCVarDecl(paramType, param))
-		fg.codegen.AddSymbol(param, stmt.ParamTypes[i], isNullable, "parameter", stmt.Pos.Line, stmt.Pos.Column)
+		// C2：切片形参追加隐式长度参数（size_t __kaula_len_<param>），使长度
+		// 跨函数边界传播。裸指针 T*（含强转）不追加，保留 C 语义。
+		if isSliceType(kaulaParamType) {
+			builder.WriteString(", size_t ")
+			builder.WriteString(sliceLenParamName(param))
+		}
+		fg.codegen.AddSymbol(param, kaulaParamType, isNullable, "parameter", stmt.Pos.Line, stmt.Pos.Column)
+		// C2：形参容量登记为隐式长度参数（运行期容量，count=0）。函数体内
+		// arr[i] 据此发射护栏（与局部切片一致）。
+		if isSliceType(kaulaParamType) {
+			fg.codegen.pointerExtentExprs[param] = sliceLenParamName(param)
+			fg.codegen.pointerExtentCounts[param] = 0
+		}
 	}
 	// 嵌套函数：追加捕获参数（按引用：指针）
 	for i, capName := range captures {
