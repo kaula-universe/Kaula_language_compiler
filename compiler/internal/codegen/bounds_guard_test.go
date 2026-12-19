@@ -198,3 +198,121 @@ fn main() {
 		}
 	})
 }
+
+// 6. 返回切片 []T 的长度跨函数传播（C3 方案1：符号传播，零 ABI）。
+// 仅覆盖类型系统内的切片返回；强转通道 as<T*> 天然在类型系统之外，
+// 不追踪长度（等同 C 语义）。
+func TestSliceReturnLenPropagation(t *testing.T) {
+	t.Run("返回切片字面量常量长度", func(t *testing.T) {
+		src := `fn f() -> []i32 {
+    return [1, 3, 1990]
+}
+
+fn main() {
+    []i32 a = f()
+    println(a[100])
+}`
+		c := genBounds(src, config.DefaultConfig())
+		if !strings.Contains(c, "a[kaula_bounds_idx((uint64_t)(100), (uint64_t)(3))]") {
+			t.Fatalf("返回切片字面量必须登记常量长度 3，得到：\n%s", c)
+		}
+	})
+	t.Run("返回 malloc 依赖标量形参", func(t *testing.T) {
+		src := `fn make_slice(n: i32) -> []i32 {
+    return std.memory.kmm_v4_alloc(n * 4)
+}
+
+fn main() {
+    []i32 a = make_slice(5)
+    println(a[100])
+}`
+		c := genBounds(src, config.DefaultConfig())
+		if !strings.Contains(c, "a[kaula_bounds_idx((uint64_t)(100), (uint64_t)(((size_t)((5 * 4)) / (size_t)4)))") {
+			t.Fatalf("返回 malloc 长度符号式必须代入实参得 5，得到：\n%s", c)
+		}
+	})
+	t.Run("返回切片转发形参长度", func(t *testing.T) {
+		src := `fn pass_through(arr: []i32) -> []i32 {
+    return arr
+}
+
+fn main() {
+    []i32 src = [7, 8, 9]
+    []i32 c = pass_through(src)
+    println(c[100])
+}`
+		c := genBounds(src, config.DefaultConfig())
+		if !strings.Contains(c, "c[kaula_bounds_idx((uint64_t)(100), (uint64_t)(3))]") {
+			t.Fatalf("转发切片形参必须把实参长度 3 传播到调用点，得到：\n%s", c)
+		}
+	})
+}
+
+// 7. 返回切片 []T 长度不可追踪时的编译期报错（C3 方案3）。
+// 原则：类型系统内的切片，编译器要么证明长度，要么拒编译，不存在中间态。
+// genBoundsErr 返回 codegen 错误列表（genBounds 会在 HasErrors 时 panic，故单独写）。
+func genBoundsErr(src string) []string {
+	prog := parse(src)
+	sa := sema.NewSemanticAnalyzer()
+	sa.Analyze(prog)
+	cg := NewCodeGenerator(config.DefaultConfig())
+	_ = cg.Generate(prog)
+	return cg.Errors()
+}
+
+func TestSliceReturnLenErrors(t *testing.T) {
+	t.Run("C3-101 长度依赖运行时值", func(t *testing.T) {
+		src := `fn f(n: i32) -> []i32 {
+    let m = n + 1
+    return std.memory.kmm_v4_alloc(m * 4)
+}
+
+fn main() {}`
+		errs := genBoundsErr(src)
+		if !containsAny(errs, "C3-101") {
+			t.Fatalf("应报 C3-101，得到：%v", errs)
+		}
+	})
+	t.Run("C3-102 多分支长度不一致", func(t *testing.T) {
+		src := `fn f(flag: i32) -> []i32 {
+    if flag > 0 {
+        return [1, 2]
+    } else {
+        return [1, 2, 3]
+    }
+}
+
+fn main() {}`
+		errs := genBoundsErr(src)
+		if !containsAny(errs, "C3-102") {
+			t.Fatalf("应报 C3-102，得到：%v", errs)
+		}
+	})
+	t.Run("C3-103 转发切片形参实参不可追踪", func(t *testing.T) {
+		src := `fn make_slice(n: i32) -> []i32 {
+    return std.memory.kmm_v4_alloc(n * 4)
+}
+
+fn pass_through(arr: []i32) -> []i32 {
+    return arr
+}
+
+fn main() {
+    []i32 c = pass_through(make_slice(5))
+    println(c[0])
+}`
+		errs := genBoundsErr(src)
+		if !containsAny(errs, "C3-103") {
+			t.Fatalf("应报 C3-103，得到：%v", errs)
+		}
+	})
+}
+
+func containsAny(s []string, needle string) bool {
+	for _, v := range s {
+		if strings.Contains(v, needle) {
+			return true
+		}
+	}
+	return false
+}

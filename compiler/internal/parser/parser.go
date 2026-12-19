@@ -3336,6 +3336,15 @@ func (p *Parser) parseArrayReturnTypePrefix() string {
 		base = p.curTok.Value
 		p.nextToken()
 	}
+	// 空维度切片 []T：C 侧是瘦指针 T*，可作为返回类型（C3 返回切片长度传播）。
+	// 仅定长数组 [N]T 仍报错（C 同样不能返回数组）。
+	if size == "" {
+		if base == "" {
+			p.errorAt(pos.Line, pos.Column, "slice return type requires an element type")
+			return ""
+		}
+		return "[]" + base
+	}
 	p.errorAt(pos.Line, pos.Column, arrayReturnMsg(fmt.Sprintf("[%s]%s", size, base)))
 	return base
 }

@@ -1344,6 +1344,27 @@ func (eg *ExpressionGenerator) sliceLenArgCode(arg ast.Expression) string {
 	return "0"
 }
 
+// sliceLenArgTrackable 判断切片实参的长度是否可在编译期追踪。
+// 与 sliceLenArgCode 平行：字面量恒可追踪；标识符/成员访问需有已登记的 extent。
+func (eg *ExpressionGenerator) sliceLenArgTrackable(arg ast.Expression) bool {
+	switch a := arg.(type) {
+	case *ast.ArrayLiteral:
+		return true
+	case *ast.Identifier:
+		if expr, ok := eg.codegen.pointerExtentExprs[a.Name]; ok && expr != "" {
+			return true
+		}
+	case *ast.MemberAccessExpression:
+		if obj, ok := a.Object.(*ast.Identifier); ok {
+			key := memberExtentKey(obj.Name, a.Member)
+			if expr, ok := eg.codegen.pointerExtentExprs[key]; ok && expr != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // generateEnumConstructor 生成枚举变体构造的 C 代码。
 // EnuName.Variant(args) → (K_EnuName){.kind=EnuName_Kind_Variant, .data.Variant_val=arg}
 // EnuName.Variant()      → (K_EnuName){.kind=EnuName_Kind_Variant}

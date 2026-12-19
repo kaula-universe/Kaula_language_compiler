@@ -323,6 +323,11 @@ type CodeGenerator struct {
 	// pointer_int_roundtrip 拦截，不会走到 codegen。
 	ptrIntTaint map[string]string
 
+	// returnSliceLens: 返回切片 []T 的用户函数 → 返回长度符号式（C3 方案1）。
+	// 预扫描（ScanReturnSliceLens）填充，调用点（声明/实参）代入实参后
+	// 登记 extent，实现返回切片长度跨函数传播（零 ABI，纯编译期）。
+	returnSliceLens map[string]*returnSliceLenInfo
+
 	kmmScopeDepth    int
 	offsetScopeDepth int // 跟踪 offset_save/restore scope 嵌套深度，用于相邻 scope 合并优化
 
@@ -2455,6 +2460,10 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 	// regionFreeFuncs（传递 free 闭包）+ regionReturnFuncs 静态标记。
 	// 必须在 userFuncNames 收集之后、任何函数体生成之前。
 	cg.ScanRegionOwnership(program)
+
+	// C3 方案1：预扫描返回切片 []T 的用户函数，提取返回长度符号式
+	// （必须在任何函数体生成之前，调用点可能先于函数定义出现）。
+	cg.ScanReturnSliceLens(program)
 
 	type rawEntry struct {
 		section string

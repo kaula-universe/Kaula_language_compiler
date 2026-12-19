@@ -716,6 +716,30 @@ func (cg *CodeGenerator) registerPointerExtentFromDeclFull(name, kaulaType strin
 		lines.WriteString(shadowDeclLine(shadow, fmt.Sprintf("%d", len(lit.Elements)), indent))
 		return lines.String()
 	}
+	// C3 方案1：返回切片调用 let x = f(args) —— 代入实参登记长度（符号传播）。
+	// 仅覆盖类型系统内的切片返回（强转 as<T*> 已在 return 侧标记 untrackable）。
+	callVal := value
+	for {
+		if pe, ok := callVal.(*ast.ParenExpression); ok {
+			callVal = pe.Inner
+			continue
+		}
+		break
+	}
+	if call, ok := callVal.(*ast.CallExpression); ok {
+		if info, fn := cg.returnSliceLenForCall(call); info != nil && !info.untrackable {
+			if lenText, count, ok, errCode := cg.substituteReturnSliceLen(fn, info, call.Args); ok {
+				cg.pointerExtentExprs[name] = lenText
+				cg.pointerExtentCounts[name] = count
+				lines.Reset()
+				lines.WriteString(shadowDeclLine(shadow, lenText, indent))
+				return lines.String()
+			} else if errCode != "" {
+				// C3-103：转发切片形参的实参长度不可追踪，调用点报错。
+				cg.reportCallSiteSliceLenError(errCode, fn, call)
+			}
+		}
+	}
 	lines.WriteString(shadowDeclLine(shadow, "0", indent))
 	if initValue != "" {
 		cg.registerPointerExtentFromText(name, kaulaType, initValue)
