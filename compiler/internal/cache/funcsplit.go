@@ -33,6 +33,10 @@ type FuncFragment struct {
 	Name string // Kaula 函数名（main 亦为一个片段）
 	Seq  int    // 稳定序号（同一文件内唯一）
 	Code string // 含 BEGIN/END 标记的完整 C 文本
+	// NeedsNoStrictAliasing：该函数体含「非字符/void 指针 cast」，可能违反
+	// C strict aliasing，编译此 frag TU 时需保留 -fno-strict-aliasing。
+	// 缺省 true（保守）；仅当 BEGIN 标记第三字段明确为 0 时才为 false。
+	NeedsNoStrictAliasing bool
 }
 
 // FuncSplit 是一次编译的可拆分结果。
@@ -64,13 +68,22 @@ func SplitFuncFragments(cCode string) (*FuncSplit, bool) {
 		}
 		header := cCode[bi+beginPrefixLen : bi+lineEnd]
 		fields := strings.Fields(header)
-		if len(fields) != 2 {
+		if len(fields) < 2 || len(fields) > 3 {
 			return nil, false
 		}
 		name, seqStr := fields[0], fields[1]
 		var seq int
 		if _, err := fmt.Sscanf(seqStr, "%d", &seq); err != nil {
 			return nil, false
+		}
+		// 第三字段（可选）pun：缺省按保守处理（视为含 pun，保留 -fno-strict-aliasing）。
+		needsNoStrictAliasing := true
+		if len(fields) == 3 {
+			var pun int
+			if _, err := fmt.Sscanf(fields[2], "%d", &pun); err != nil {
+				return nil, false
+			}
+			needsNoStrictAliasing = pun != 0
 		}
 		// 找配对的 END
 		endMark := fragEndMarker + seqStr
@@ -85,9 +98,10 @@ func SplitFuncFragments(cCode string) (*FuncSplit, bool) {
 		}
 		ei += eLineEnd + 1 // 含 END 行换行
 		fs.Frags = append(fs.Frags, FuncFragment{
-			Name: name,
-			Seq:  seq,
-			Code: cCode[bi:ei],
+			Name:                  name,
+			Seq:                   seq,
+			Code:                  cCode[bi:ei],
+			NeedsNoStrictAliasing: needsNoStrictAliasing,
 		})
 		pos = ei
 	}

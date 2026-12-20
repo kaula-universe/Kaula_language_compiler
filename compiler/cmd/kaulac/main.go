@@ -6088,6 +6088,14 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 		fmt.Printf("[Incremental] ctx 复用: %s\n", filepath.Base(ctxObj))
 	}
 
+	// 用户显式指定 strict-aliasing 相关旗标时，尊重用户意图，跳过自动开关。
+	userControlsAliasing := false
+	for _, f := range cfgCFlags(cfg) {
+		if f == "-fstrict-aliasing" || f == "-fno-strict-aliasing" {
+			userControlsAliasing = true
+			break
+		}
+	}
 	fragObjs := make([]string, 0, len(split.Frags))
 	reused, compiled := 0, 0
 	for _, frag := range split.Frags {
@@ -6099,8 +6107,15 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 			if err := os.WriteFile(fragPath, []byte(fragSrc), 0o644); err != nil {
 				return err
 			}
+			// 无 pun cast 的函数（NeedsNoStrictAliasing=false）不再追加
+			// -fno-strict-aliasing，让 gcc/clang 默认 strict aliasing 生效，
+			// 纯数值函数可追平手写 C。有 pun 或用户显式控制的 frag 保持原样。
+			fragArgs := compileArgs
+			if !userControlsAliasing && !frag.NeedsNoStrictAliasing {
+				fragArgs = removeFlag(compileArgs, "-fno-strict-aliasing")
+			}
 			fragCmd := compilerCommand(compilerCmd, append(compilerPrefix,
-				append(append([]string{}, compileArgs...), "-c", fragPath, "-o", objPath)...)...)
+				append(append([]string{}, fragArgs...), "-c", fragPath, "-o", objPath)...)...)
 			fragCmd.Dir = workDir
 			if out, err := compileToObjectAtomic(fragCmd, objPath); err != nil {
 				return fmt.Errorf("函数 %s 对象编译失败: %w\n%s", frag.Name, err, out)
@@ -6127,12 +6142,19 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 	linkArgs := append([]string{}, compilerPrefix...)
 	linkArgs = append(linkArgs, ctxObj)
 	linkArgs = append(linkArgs, fragObjs...)
-	// 尾部参数过滤：stdin 占位 "-" 与 "-include-pch <pch>" 是编译期概念，
-	// 链接阶段没有 C 输入，保留会让 clang 报
-	// "-E or -x required when input is from standard input"
-	for i := 3; i < len(clangArgs); i++ {
+	// 尾部参数过滤：stdin 占位 "-"、C 输入 "-x c"、"-include-pch <pch>"
+	// 都是编译期概念，链接阶段没有 C 输入，保留会让 clang 报
+	// "-E or -x required when input is from standard input"。
+	// 注意不能硬编码从 index 3 起步：gcc 的 PCH 消费形态会插入
+	// "-I <gch 目录>"（见 pchConsumeFlags），把 "-x c" 与 "-" 撑开，
+	// 硬编码偏移会把 gch 目录当成链接输入（ld 报 file format not recognized）。
+	for i := 0; i < len(clangArgs); i++ {
 		a := clangArgs[i]
 		if a == "-" {
+			continue
+		}
+		if a == "-x" && i+1 < len(clangArgs) && clangArgs[i+1] == "c" {
+			i++ // 连同语言标记 "c" 一起丢弃（后面的输入 "-" 交给下一轮跳过）
 			continue
 		}
 		if a == "-include-pch" {
@@ -6805,4 +6827,16 @@ func findStdlibSilent(projectDir string) string {
 		}
 	}
 	return ""
+}
+
+// removeFlag 返回一个新切片，剔除所有等于 target 的参数（保留其余顺序）。
+// 用于按函数粒度从 frag 编译参数中移除 -fno-strict-aliasing。
+func removeFlag(args []string, target string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a != target {
+			out = append(out, a)
+		}
+	}
+	return out
 }

@@ -356,6 +356,11 @@ type CodeGenerator struct {
 	kmmJumpSeq   int
 	// funcFragSeq：函数级增量缓存的分隔标记序号（__KAULA_FUNC_BEGIN/END）
 	funcFragSeq int
+	// funcHasPunCast：当前正在生成的函数体是否含「非字符/void 指针 cast」。
+	// 此类 cast（as<T*>）会把同一块内存按不同视角解引用，可能违反 C strict
+	// aliasing，需在该函数的 frag TU 保留 -fno-strict-aliasing。
+	// 由 generateTypeCastExpression 生成 cast 时置位；函数生成前重置、生成后读取。
+	funcHasPunCast bool
 
 	// ---- 函数级增量缓存（Rust 式源码级缓存，funcsplit.go 消费）----
 	// globalDefsRaw: 顶层全局变量定义的原始 C（按生成顺序，ctx.c 用）
@@ -2599,14 +2604,19 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 				}
 				hasMain = true
 			}
+			cg.funcHasPunCast = false // 生成函数体前重置 pun-cast 标志
 			code := cg.generateStatement(stmt) + "\n"
 			// 函数级增量缓存（Rust 式源码级缓存）的分隔标记：
 			// main.go 据此把最终 C 拆成「上下文（类型/全局/前置声明）+ 逐函数
 			// 片段」，每个片段独立编译成 .o 并按内容哈希缓存——改一行只重编
 			// 对应函数。标记是稳定的注释，单 TU 路径下无害。
 			cg.funcFragSeq++
-			code = fmt.Sprintf("// __KAULA_FUNC_BEGIN %s %d\n%s// __KAULA_FUNC_END %d\n",
-				fnStmt.Name, cg.funcFragSeq, code, cg.funcFragSeq)
+			pun := 0
+			if cg.funcHasPunCast {
+				pun = 1
+			}
+			code = fmt.Sprintf("// __KAULA_FUNC_BEGIN %s %d %d\n%s// __KAULA_FUNC_END %d\n",
+				fnStmt.Name, cg.funcFragSeq, pun, code, cg.funcFragSeq)
 			lines := strings.Count(code, "\n")
 			addEntry("func", fnStmt.Pos.Line, fnStmt.Pos.Column, "function", fnStmt.Name, lines)
 			// 源映射锚定函数体首行（BEGIN 标记行的下一行），而非标记行本身
@@ -3285,11 +3295,26 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			needsTypeBeforeDecl := false
 			// isUserDefinedType 判断 kaulaType 是否是需要 typedef 在前的自定义类型
 			isUserDefinedType := func(kaulaType string) bool {
-				base := strings.TrimSuffix(strings.TrimPrefix(kaulaType, "*"), "*")
+				// 指针类型（*T / T* / []T）只需目标类型已 typedef 即可生成原型；
+				// 本文件 struct 的 typeCode 先于 forwardDecls 输出（见最终组装顺序），
+				// 故「本文件 struct 的指针参数」可安全生成前置声明——否则含 struct
+				// 指针参数的函数永远无法拆分 TU（回退单 TU，损失按函数 strict-aliasing 收益）。
+				trimmed := strings.TrimSpace(kaulaType)
+				isPtr := strings.HasPrefix(trimmed, "*") || strings.HasSuffix(trimmed, "*") ||
+					strings.HasPrefix(trimmed, "[]")
+				base := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "*"), "[]"))
+				base = strings.TrimSpace(strings.TrimSuffix(base, "*"))
 				tg := cg.typeGenerator
 				if tg != nil {
 					if tg.structTypes[base] || tg.classTypes[base] ||
 						tg.enumTypes[base] || tg.typeAliasTypes[base] {
+						// 指针类型只需目标类型已 typedef 即可生成原型；本文件 struct/
+						// class/enum/typeAlias 的 typedef 均在 typeCode 中先于
+						// forwardDecls 输出（见最终组装顺序），故指针参数/返回值可安全
+						// 生成前置声明。值类型仍保守跳过，避免改变既有生成形态。
+						if isPtr {
+							return false
+						}
 						return true
 					}
 				}

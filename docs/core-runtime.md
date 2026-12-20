@@ -930,6 +930,34 @@ error: signed integer overflow handling differs in PCH file vs. current file
 反过来说，看到这个报错**不要**去关 `-include-pch`：那只是把症状按下去，
 真正该做的是让两侧参数同源。
 
+
+不过 `-fno-strict-aliasing` 与 `-fwrapv` 有一处**关键不同**：clang 把
+`-fwrapv`（整数溢出语义）写进 PCH 并校验两侧一致，却**不**把
+`-fno-strict-aliasing`（别名分析强度）写进 PCH。实测（clang 19 / gcc 14）：
+生成 `.gch` 时带 `-fno-strict-aliasing`，消费侧移除它，两侧都能正常编译；
+换成 `-fwrapv` 则 clang 立刻报 `signed integer overflow handling differs`。
+
+这一差异允许 kaulac 在**函数级增量缓存**路径上做按函数粒度的
+strict-aliasing 控制。Kaula 里唯一可能违反 C strict aliasing 的场景是指向
+「非 char/void」的指针 cast（`as<T*>`，同一块内存换视角解引用，即 type
+punning），而 cast 必然落在某个函数体内，语法级即可判定。于是：
+
+- 函数体**含** pun cast → 该 frag TU 保留 `-fno-strict-aliasing`，保证正确；
+- 函数体**不含** pun cast → 移除 `-fno-strict-aliasing`，让默认 strict
+  aliasing 生效，纯数值函数（如 nbody）追平手写 C 的优化强度。
+
+标记通道：codegen 为每个函数体跟踪 `funcHasPunCast`，写入
+`__KAULA_FUNC_BEGIN <name> <seq> <pun>` 第三字段；`funcsplit` 解析为
+`NeedsNoStrictAliasing`；`cmd/kaulac` 据此对单个 frag 的编译参数执行
+`removeFlag(-fno-strict-aliasing)`。用户显式传入
+`-fstrict-aliasing`/`-fno-strict-aliasing` 时尊重用户意图、跳过自动开关。
+
+正确性依据：strict aliasing 是**每 TU 内部的优化假设**，跨 TU 边界（extern
+调用）是天然优化屏障；无 pun 的 TU 开 strict 与有 pun 的 TU 关 strict 混链
+不冲突，LTO 下 tbaa 元数据按访问点标注、缺省即保守，同样安全。字符类型
+（`char`/`uint8_t`/`int8_t` 等）与 `void*` 是 C 标准的合法例外（经其访问任意
+对象均合法），不判为 pun。
+
 #### PCH 的编译器家族适配（clang / gcc）
 
 PCH 的生成/消费语法是**编译器私有**的，两侧完全不兼容：

@@ -3451,6 +3451,11 @@ func (eg *ExpressionGenerator) generateTypeCastExpression(e *ast.TypeCastExpress
 			return exprCode
 		}
 	}
+	// 非字符/void 指针 cast 可能违反 strict aliasing（同一块内存换视角读）：
+	// 标记该函数需在 frag TU 保留 -fno-strict-aliasing（见 codegen.go）。
+	if isPunPointerCType(cType) {
+		eg.codegen.funcHasPunCast = true
+	}
 	return "(" + cType + ")(" + exprCode + ")"
 }
 
@@ -4829,4 +4834,32 @@ func exprShape(e ast.Expression) string {
 	default:
 		return "复杂表达式"
 	}
+}
+
+// isPunPointerCType 判断映射后的 C 类型是否为「非字符/void 指针」。
+// 此类指针 cast 是 Kaula 唯一可能违反 C strict aliasing 的场景（as<T*>
+// 把同一块内存按不同视角解引用），对应 frag TU 需保留 -fno-strict-aliasing。
+// 字符类型（char / uint8_t / int8_t 等）与 void* 是 C 标准的合法例外：
+// 通过它们访问任意对象均合法，不构成 type punning。
+func isPunPointerCType(cType string) bool {
+	t := strings.TrimSpace(cType)
+	for strings.HasPrefix(t, "const ") || strings.HasPrefix(t, "volatile ") {
+		if strings.HasPrefix(t, "const ") {
+			t = strings.TrimSpace(t[len("const "):])
+		} else {
+			t = strings.TrimSpace(t[len("volatile "):])
+		}
+	}
+	if !strings.HasSuffix(t, "*") {
+		return false
+	}
+	base := strings.TrimSpace(strings.TrimSuffix(t, "*"))
+	base = strings.TrimSpace(strings.TrimPrefix(base, "struct "))
+	switch base {
+	case "char", "signed char", "unsigned char",
+		"uint8_t", "int8_t",
+		"void":
+		return false
+	}
+	return true
 }

@@ -17,10 +17,13 @@ func TestReturnEscapeChainCodegen(t *testing.T) {
 	cg := NewCodeGenerator(config.DefaultConfig())
 	out := cg.Generate(prog)
 
-	if !strings.Contains(out, "Node* bottomUpTree(int64_t depth)") {
+	// 注意：指针返回/指针参数的函数现在会生成前置声明（forwardDecls），
+	// 故必须定位到函数**定义**（以 "{ " 结尾）而非首次出现的声明，
+	// 否则会把前置声明行误当函数体。
+	if !strings.Contains(out, "Node* bottomUpTree(int64_t depth) {") {
 		t.Fatal("未生成 bottomUpTree 函数")
 	}
-	start := strings.Index(out, "Node* bottomUpTree(int64_t depth)")
+	start := strings.Index(out, "Node* bottomUpTree(int64_t depth) {")
 	end := strings.Index(out[start+1:], "int64_t itemCheck(")
 	if end < 0 {
 		t.Fatal("未找到 itemCheck 边界")
