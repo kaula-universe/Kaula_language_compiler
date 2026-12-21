@@ -1294,12 +1294,26 @@ static inline size_t kmm_v4_slab_bucket_size(int idx) {
 }
 
 // 内部：每档槽位数（小档密、大档少，控制单桶内存）
-// 中档 256 槽：承接连续数百~数千个 4K~64K 对象（如批量提升），
-// 避免高频分配 fallback 到页式慢路径；桶懒分配，未用档不占内存。
+// 小档（≤2KB）256 槽：承接连续数百~数千个小对象（如 20 万个 16B 节点的
+// nodes 负载），避免高频分配 fallback 到页式慢路径；桶懒分配，未用档不占内存。
+//
+// 中/大档（>2KB）按 level0 字节预算定槽位：某档首次触达时懒分配一次性提交
+// slots × bucket_size，槽位数与档宽相乘才是真实驻留。旧实现中档固定 256 槽，
+// 一个 44KB 请求落入 48K 密档 → 49152×256 = 12MB 立即提交（spectral-norm
+// 仅 3 个 44KB 向量实测 RSS 14.5MB 的根因；1M 档 8 槽同理提交 8MB）。
+// 预算 256KB 后：4K 档 64 槽、48K/64K 档 4 槽、128K 档 2 槽、≥256K 档 1 槽。
+// 批量场景由逐级翻倍增长（kmm_v4_slab_level_slots）按需扩容承接，总容量
+// 达到 256 槽等效不劣于旧实现，只是分多次 grow（一次性成本，换按需驻留）。
+//
+// 槽位必须取 2 的幂：kmm_v4_slab_level_slots 从 base_slots 逐级翻倍后向下
+// 取整到 2 的幂，非 2 的幂 base 会让下一级槽位回缩，槽位利用率下降。
+#define KMM_V4_SLAB_LEVEL0_BUDGET (256 * 1024)
 static inline size_t kmm_v4_slab_slots_for(size_t bucket_size) {
     if (bucket_size <= KMM_V4_SLAB_MAX_SIZE) return KMM_V4_SLAB_SLOTS;   // 256
-    if (bucket_size <= 65536) return 256;
-    return 8;                                                            // 128K..1M
+    size_t by_budget = KMM_V4_SLAB_LEVEL0_BUDGET / bucket_size;
+    size_t p = 1;                                                        // 保底 1 槽
+    while ((p << 1) != 0 && (p << 1) <= by_budget) p <<= 1;
+    return p;
 }
 
 // 内部：选 bucket index（size→bucket），返回桶下标，超限返回 -1

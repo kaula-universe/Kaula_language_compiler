@@ -676,7 +676,17 @@ kmm_v4_survivor_rewind(cp);
 ### 2.4.0 桶增长：同一 size class 内部按级数扩容
 
 size class 是**精确**尺寸档（16B 档就是 16B，不是"16B 起步向上取整"）。
-每档初始固定 256 槽（`KMM_V4_SLAB_SLOTS`），档内对象用占用位图标记。
+每档的初始槽位由 `kmm_v4_slab_slots_for` 按档宽决定：**小档（≤2KB）固定
+256 槽**（`KMM_V4_SLAB_SLOTS`），**中/大档（>2KB）按 level0 字节预算
+`KMM_V4_SLAB_LEVEL0_BUDGET`（256KB）向下取 2 的幂、保底 1 槽**；
+档内对象用占用位图标记。
+
+为什么中/大档不能照搬 256 槽：档的首次触达是**懒分配**，一次性提交
+`slots × bucket_size` 并清零——槽位数与档宽相乘才是真实驻留。旧实现
+中档也固定 256 槽，一个 44KB 请求落入 48K 密档就是 49152×256 = **12MB**
+立即提交（spectral-norm 仅 3 个 44KB 向量就实测 RSS 14.5MB；1M 档 8 槽
+同理提交 8MB）。预算制下 48K/64K 档 4 槽（196/256KB）、128K 档 2 槽、
+≥256K 档 1 槽，单对象场景的驻留与请求量同量级。
 
 问题在于：**同档存活对象可以远多于 256 个**。链表、树、对象数组这类
 "先建一批、一起存活"的结构，一个 size class 就能撑到几十万对象。
@@ -696,7 +706,8 @@ size class 是**精确**尺寸档（16B 档就是 16B，不是"16B 起步向上�
 
 现在改为**同档按几何级数增长**：
 
-- **level 0**：初始区，256 槽，位图内联在桶里（热路径零额外间接）；
+- **level 0**：初始区，小档 256 槽、中/大档按 256KB 预算定槽（位图内联在桶里，
+  热路径零额外间接）；
 - **level L>0**：桶满时追加的补充区，槽位数 = `level0 槽位 × 2^L`（V5 起 2^L，过冲上界 x4→x2），
   受单级上限（1M 槽 / 64MB）与级数上限（`KMM_V4_SLAB_MAX_LEVELS` = 12）约束；
 - 每一级的槽位内存是**独立 malloc 区域，永不搬移**——搬移会让已经发给
@@ -1043,7 +1054,8 @@ slab 位图用 `KMM_V4_ALIGN64`（`__attribute__((aligned(8)))`）显式对齐�
 | `KMM_THREAD_SAFETY_LEVEL` | 由优化级别推出 | 线程安全级别 |
 | `KMM_V4_ENABLE_FALLBACK` | 0 | 严格池，不混用 libc |
 | `KMM_V4_SLAB_PAGED_THRESHOLD` | 1MB | 超过走页式独立分配 |
-| `KMM_V4_SLAB_SLOTS` | 256 | 每个 size class 初始区（level 0）的槽位数 |
+| `KMM_V4_SLAB_SLOTS` | 256 | 小档（≤2KB）初始区（level 0）的槽位数 |
+| `KMM_V4_SLAB_LEVEL0_BUDGET` | 256KB | 中/大档（>2KB）初始区的字节预算（槽位 = 预算÷档宽 向下取 2 的幂，保底 1 槽） |
 | `KMM_V4_SLAB_MAX_LEVELS` | 12 | 每个 size class 最多几级（level 0 + 11 个补充区） |
 | `KMM_V4_SLAB_MAX_LEVEL_SLOTS` | 1M | 单个补充区的槽位上限 |
 | `KMM_V4_SLAB_MAX_LEVEL_BYTES` | 64MB | 单个补充区的字节上限 |
@@ -1066,7 +1078,8 @@ slab 位图用 `KMM_V4_ALIGN64`（`__attribute__((aligned(8)))`）显式对齐�
   模式（`test/bench/clbg/kaula/binary_trees.kl`，67M 节点/树、内存 O(1)），或用户自行在
   宿主侧逐节点 `survivor_free`。这是与 Go GC（可回收）的本质差异，
   属于待补能力，不是待优化项。
-- **slab 桶初始槽位固定**（每档 256 槽）。超出后按 §2.4.0 的级数机制
+- **slab 桶初始槽位按档宽定**（小档 256 槽；中/大档按 256KB 字节预算取 2 的幂、
+  保底 1 槽）。超出后按 §2.4.0 的级数机制
   追加补充区（同档扩容，不再回退到更大 size class）。补充区一旦建立就
   常驻不回收：峰值存活量决定常驻内存，之后即使全部释放也不归还——
   与旧实现的桶槽位语义一致（桶槽位同样只增不减），换来的是分配路径上
