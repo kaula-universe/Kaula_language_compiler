@@ -14,7 +14,9 @@ extern "C" {
 #endif
 
 // ===== 致命错误上报 =====
-// 托管模式: 直接 fprintf(stderr) + abort()。
+// 托管模式: 先 fflush(stdout) 保住已缓冲的标准输出，再 fprintf(stderr) + abort()。
+//   程序在管道/重定向下 stdout 是全缓冲的，abort() 不保证刷新 stdio 缓冲；
+//   若不在报错前显式 flush，FATAL 之前 print 出的内容会静默丢失（如 R16 运行期 FATAL）。
 // 裸机模式: 调用弱钩子 kaula_fatal（用户可覆写为串口/LED 指示），随后 __builtin_trap 停机。
 #if defined(KAULA_FREESTANDING) || defined(KAULA_NO_LIBC)
 extern void kaula_fatal(const char* msg) __attribute__((weak));
@@ -26,6 +28,7 @@ static inline void kaula_report_fatal(const char* op) {
 #include <stdio.h>
 #include <stdlib.h>
 static inline void kaula_report_fatal(const char* op) {
+    fflush(stdout);
     fprintf(stderr, "KAULA FATAL: %s\n", op);
     abort();
 }
@@ -35,7 +38,7 @@ static inline void kaula_report_fatal(const char* op) {
 //
 // 之前直接生成 `fprintf(stderr, ...); exit(1);` —— 裸机下 fprintf/exit 都不存在，
 // 生成的 C 直接编译失败（"call to undeclared function 'exit'"）。统一走本函数：
-// 托管模式 = 打印断言文本 + exit(1)；裸机模式 = 弱钩子 kaula_fatal + trap。
+// 托管模式 = 先 fflush(stdout) 再打印断言文本 + exit(1)；裸机模式 = 弱钩子 kaula_fatal + trap。
 #if defined(KAULA_FREESTANDING) || defined(KAULA_NO_LIBC)
 __attribute__((noreturn))
 static inline void kaula_assert_failed(const char* expr, const char* file, int line) {
@@ -46,6 +49,7 @@ static inline void kaula_assert_failed(const char* expr, const char* file, int l
 #else
 __attribute__((noreturn))
 static inline void kaula_assert_failed(const char* expr, const char* file, int line) {
+    fflush(stdout);
     fprintf(stderr, "assertion failed: (%s) at %s:%d\n", expr, file, line);
     exit(1);
 }
@@ -102,6 +106,7 @@ static inline void kaula_bounds_fail(uint64_t idx, uint64_t extent) {
 #else
 __attribute__((noreturn))
 static inline void kaula_bounds_fail(uint64_t idx, uint64_t extent) {
+    fflush(stdout);
     fprintf(stderr, "KAULA FATAL: pointer index out of bounds: idx=%llu extent=%llu\n",
             (unsigned long long)idx, (unsigned long long)extent);
     abort();
@@ -131,6 +136,7 @@ static inline size_t kaula_bounds_ptr_idx(const void* base, uint64_t idx, uint64
             if (kaula_fatal) kaula_fatal("use after free");
             __builtin_trap();
 #else
+            fflush(stdout);
             fprintf(stderr, "KAULA FATAL: use after free: pointer to freed survivor slot (idx=%llu extent=%llu)\n",
                     (unsigned long long)idx, (unsigned long long)extent);
             abort();
@@ -160,6 +166,7 @@ static inline void kaula_trunc_fail(int64_t v, const char* tgt) {
     if (kaula_fatal) kaula_fatal("integer truncation");
     __builtin_trap();
 #else
+    fflush(stdout);
     fprintf(stderr, "KAULA FATAL: integer truncation: value %lld out of range for %s\n",
             (long long)v, tgt);
     abort();

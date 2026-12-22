@@ -11,6 +11,43 @@
 ## [Unreleased]
 
 ### Fixed
+- **致命错误路径补 `fflush(stdout)`，修复管道/重定向下已缓冲 stdout 丢失**：
+  - 现象：程序在管道或文件重定向下 stdout 为全缓冲；运行期 FATAL（整数溢出、
+    窄类型截断、越界、UAF、KMM double free / 悬空指针）或断言失败调用
+    `abort()`/`exit(1)` 时，C 标准不保证刷新 stdio 缓冲，FATAL 之前 `print`
+    出的内容会静默丢失。
+  - 修复：`src/kaula_runtime.h` 的托管模式 5 处致命/断言路径
+    （`kaula_report_fatal`、`kaula_assert_failed`、`kaula_bounds_fail`、
+    `kaula_bounds_ptr_idx` 的 UAF 分支、`kaula_trunc_fail`）与
+    `src/kmm_scoped_allocator_v4.h` 的 2 处 KMM FATAL 路径在写 stderr 前
+    统一 `fflush(stdout)`；裸机模式不受影响（无 libc / stdio）。
+  - 验证：u8 溢出 FATAL 用例在重定向下保留 `BEFORE_FATAL_MARKER`，stderr
+    正常输出 `KAULA FATAL: integer truncation`。
+- **登记 `std.io.flush()`，提供无参刷新 stdout 入口**：
+  - 现象：标准库 C 侧已有 `file_flush(File)` 与 `flush(void)`，但
+    `compiler/stdlib.json` 未登记 `std.io.flush()`，调用报
+    `unknown_stdlib_function`。
+  - 修复：`std/io/io.h` 声明 `extern void flush(void)`、`std/io/io.c` 实现
+    `fflush(stdout)`，`compiler/stdlib.json` 登记 `"flush": {"args": []}`。
+  - 验证：管道下 `print("HELLO"); flush(); print("WORLD")` 输出 `HELLOWORLD`；
+    文档 `docs/stdlib-integration.md` 补用法。
+- **`-cc gcc` + LTO 路径跳过 lld，修复 `undefined symbol: main`**：
+  - 现象：gcc 13 的 LTO 插件与 `ld.lld` 协作存在缺陷，`-cc gcc` 且默认开启
+    LTO 时链接报 `ld.lld: error: undefined symbol: main`；gcc+flto+默认 bfd
+    ld、clang+flto+lld 均正常。
+  - 修复：新增纯函数 `skipLLDForGCCLTO`，当编译器家族为 gcc 且 LTO 开启时
+    不注入 `-fuse-ld=lld`，回退 gcc 默认链接器（bfd/gold）；clang 家族与
+    `--no-lto`/`--debug` 行为不变。新增 `TestSkipLLDForGCCLTO` 覆盖全部分支。
+  - 验证：`-cc gcc` 编译冒泡排序用例通过，输出 `0..9`；文档
+    `docs/build-config.md` 补链接器策略。
+- **增量缓存补齐运行时头依赖，修复头变更后旧对象被复用**：
+  - 现象：函数级增量缓存 ctxKey 只覆盖 ctx 源码与编译参数，不含被所有生成 TU
+    无条件包含的 `kaula_runtime.h` / `kmm_scoped_allocator_v4.h`，改头后旧
+    `ctx.o` 被复用，导致头里的修复静默不生效；链接指纹 `collectLinkFingerprintRoots`
+    的 runtime 文件列表也误指到 kaula 根且漏列上述头。
+  - 修复：ctxKey 纳入 `runtimeHeaderDigestFromArgs`（按 `-I` 顺序取关键头首个
+    命中的内容摘要）；链接指纹改为从 `src/` 取文件并补列运行时头，同时覆盖
+    installed 模式的 `build/include/kaula`。新增 `TestRuntimeHeaderDigestFromArgs`。
 - **slab 中/大档 level0 改按字节预算定槽位，修复单对象场景数 MB 级驻留放大**：
   - 现象：某档首次触达时懒分配一次性提交 `slots × bucket_size` 并清零，
     而中档（2KB~64KB）固定 256 槽——一个 44KB 请求落入 48K 密档即提交

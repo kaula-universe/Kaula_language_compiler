@@ -320,6 +320,10 @@ void file_flush(File file) {
     }
 }
 
+void flush(void) {
+    fflush(stdout);
+}
+
 bool file_eof(File file) {
     if (!file) {
         return false;

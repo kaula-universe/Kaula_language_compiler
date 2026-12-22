@@ -118,6 +118,9 @@
         "File"
       ]
     },
+    "flush": {
+      "args": []
+    },
     "file_eof": {
       "args": [
         "File"

@@ -315,6 +315,25 @@ fn main() {
 }
 ```
 
+### std.io 刷新 stdout（`flush`）
+
+`std.io.flush()` 无参刷新 stdout 缓冲（`fflush(stdout)` 封装）。在管道、文件重定向
+或需要与其他进程/输出交错时，用它保证此前 `print` 的内容立即落盘；FATAL / 断言失败
+路径也会自动刷新 stdout，但正常退出的缓冲输出仍建议显式 flush：
+
+```kaula
+import std.io
+
+fn main() {
+    std.io.print("HELLO")
+    std.io.flush()
+    std.io.print("WORLD")
+    std.io.flush()
+}
+```
+
+> 若要刷新指定文件流，用 `std.io.file_flush(file)`。
+
 ### std.io 二进制写出（`write_stdout`）
 
 `std.io.write_stdout(data, len)` 把任意字节块原样写到 stdout（`fwrite(stdout)` 封装），

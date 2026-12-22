@@ -81,6 +81,11 @@ spectralnorm 在未启用 LTO 时为 6.92s，启用后 1.36s。
   LTO 冲突时使用。
 - `--debug` 模式自动跳过 LTO，避免优化干扰行号调试。
 - LTO 会略微增加编译时间（实例中约 0.4s → 0.7s），换取运行期跨 TU 内联收益。
+- **链接器与 gcc 家族**：Linux/macOS 下默认优先 `-fuse-ld=lld`（比默认 ld 快
+  2–5 倍）。但当 `-cc` 指向 gcc 家族且 LTO 开启时，gcc 13 的 LTO 插件与
+  `ld.lld` 协作会报 `undefined symbol: main`；此时编译器自动跳过 lld，回退
+  gcc 默认链接器（bfd/gold），因此 `-cc gcc` 可与默认 LTO 正常共存，无需
+  手动加 `--no-lto`。clang 家族（含 clang2gcc 翻译器）行为不变。
 
 ### 编译模式
 

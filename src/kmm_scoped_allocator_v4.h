@@ -1674,6 +1674,7 @@ static inline void kmm_v4_double_free_report(void* ptr) {
         (void)ptr;
         __builtin_trap();
 #else
+        fflush(stdout);
         fprintf(stderr, "KMM FATAL: double free of %p (already freed)\n", ptr);
         abort();
 #endif
@@ -2447,6 +2448,7 @@ static inline void kaula_kmm_fail_fast(const char* path, uintptr_t base, size_t 
     (void)path; (void)base; (void)off; (void)cap;
     __builtin_trap();
 #else
+    fflush(stdout);
     fprintf(stderr, "KMM FATAL: corrupted pointer in %s (base=%p off=%zu cap=%zu)\n",
             path, (void*)base, off, cap);
     abort();

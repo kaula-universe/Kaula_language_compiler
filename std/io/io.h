@@ -39,6 +39,8 @@ extern size_t file_read_line(File file, char* buffer, size_t size);
 extern int file_seek(File file, long offset, int whence);
 extern long file_tell(File file);
 extern void file_flush(File file);
+// 刷新 stdout 缓冲：在管道/重定向场景下保证此前 print 的内容立即落盘。
+extern void flush(void);
 extern bool file_eof(File file);
 extern bool file_error(File file);
 

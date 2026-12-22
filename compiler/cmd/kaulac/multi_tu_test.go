@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -28,6 +30,66 @@ func TestLTOEnabled(t *testing.T) {
 				t.Fatalf("ltoEnabled(%+v) = %v, want %v", c.cfg, got, c.want)
 			}
 		})
+	}
+}
+
+// gcc 家族 + LTO 时跳过 lld，避免 gcc13 LTO 插件与 ld.lld 组合导致
+// "undefined symbol: main"；clang 家族、--no-lto、debug 均保持原行为。
+func TestSkipLLDForGCCLTO(t *testing.T) {
+	cases := []struct {
+		name string
+		cc   ccFamily
+		cfg  *config.Config
+		want bool
+	}{
+		{"gcc 默认 LTO 跳过 lld", ccFamilyGCC, &config.Config{}, true},
+		{"gcc release 跳过 lld", ccFamilyGCC, &config.Config{Release: true}, true},
+		{"gcc nil cfg 跳过 lld", ccFamilyGCC, nil, true},
+		{"gcc --no-lto 保留 lld", ccFamilyGCC, &config.Config{NoLTO: true}, false},
+		{"gcc debug 保留 lld", ccFamilyGCC, &config.Config{Debug: true}, false},
+		{"clang 默认 LTO 保留 lld", ccFamilyClang, &config.Config{}, false},
+		{"clang release 保留 lld", ccFamilyClang, &config.Config{Release: true}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := skipLLDForGCCLTO(c.cc, c.cfg); got != c.want {
+				t.Fatalf("skipLLDForGCCLTO(%v, %+v) = %v, want %v", c.cc, c.cfg, got, c.want)
+			}
+		})
+	}
+}
+
+// 关键运行时头变更必须改变函数级增量缓存的 ctxKey，避免旧 ctx.o 被复用
+// 导致头里的修复（致命路径 fflush 等）静默不生效。
+func TestRuntimeHeaderDigestFromArgs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("kaula.h", "H1")
+	write("kaula_runtime.h", "R1")
+	write("kmm_scoped_allocator_v4.h", "K1")
+
+	args := []string{"-O2", "-I", dir}
+	d1 := runtimeHeaderDigestFromArgs(dir, args)
+	if d1 == "" {
+		t.Fatal("empty digest")
+	}
+	write("kaula_runtime.h", "R2")
+	d2 := runtimeHeaderDigestFromArgs(dir, args)
+	if d1 == d2 {
+		t.Fatal("runtime header change did not alter digest")
+	}
+	// -I<dir> 合并形式应与 -I <dir> 等价
+	if d3 := runtimeHeaderDigestFromArgs(dir, []string{"-I" + dir}); d3 != d2 {
+		t.Fatalf("joined -I form mismatch: %s vs %s", d3, d2)
+	}
+	// 按 -I 顺序取首个命中，前序空目录不遮蔽后续目录
+	empty := t.TempDir()
+	if d4 := runtimeHeaderDigestFromArgs(dir, []string{"-I", empty, "-I", dir}); d4 != d2 {
+		t.Fatalf("first-match fallback broken: %s vs %s", d4, d2)
 	}
 }
 

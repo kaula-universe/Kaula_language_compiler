@@ -2889,18 +2889,24 @@ func collectLinkFingerprintRoots(workDir string, cfg *config.Config) []string {
 		addDir(d)
 	}
 
-	// runtime 源文件（kaula.h、kmm 分配器、spend_call、allocator），
-	// 位于 kaula 根目录；findBootKaulaSrcPath 返回 kaula根/src。
+	// runtime 头/源文件（kaula.h、kaula_runtime.h、kmm 分配器、spend_call、allocator），
+	// 均位于 src/；findBootKaulaSrcPath 返回 kaula根/src。
+	// 这些头被所有生成 TU 无条件包含，任一变更都会改变生成产物语义，
+	// 必须纳入链接指纹，否则缓存会复用旧对象（如致命路径补 fflush 不生效）。
 	if src := findBootKaulaSrcPath(workDir); src != "" {
 		kaulaRoot := filepath.Dir(src)
 		for _, f := range []string{
 			"kaula.h",
+			"kaula_runtime.h",
+			"kmm_scoped_allocator_v4.h",
 			"kmm_scoped_allocator_v4.c",
 			"spend_call.c",
 			"allocator.c",
 		} {
-			addFile(filepath.Join(kaulaRoot, f))
+			addFile(filepath.Join(src, f))
 		}
+		// installed 模式下编译器实际读的是 build/include/kaula/ 下的头拷贝
+		addDir(filepath.Join(kaulaRoot, "build", "include", "kaula"))
 	}
 
 	// pkglib 第三方库目录
@@ -4659,6 +4665,14 @@ func ltoEnabled(cfg *config.Config) bool {
 	return !cfg.NoLTO && !cfg.Debug
 }
 
+// skipLLDForGCCLTO 判定是否因 gcc 家族 + LTO 组合跳过 -fuse-ld=lld。
+// gcc 13 的 LTO 插件与 ld.lld 协作存在缺陷，链接阶段报 "undefined symbol: main"；
+// 回退到 gcc 默认链接器（bfd/gold）后 -cc gcc 与 -flto 可正常共存。
+// 保持为纯函数以便单测覆盖 clang/gcc、LTO 开关各分支。
+func skipLLDForGCCLTO(cc ccFamily, cfg *config.Config) bool {
+	return cc == ccFamilyGCC && ltoEnabled(cfg)
+}
+
 func compileCCode(cFile, outputFile, workDir string, usedModules []string, cCodeInMemory string, stdlibConfig *stdlib.StdlibConfig, optLevel string, poolCapacity int, cfg *config.Config, funcSplit *cache.FuncSplit) error {
 	return compileCCodePlan(cFile, outputFile, workDir, usedModules, cCodeInMemory, stdlibConfig, optLevel, poolCapacity, cfg, nil, funcSplit)
 }
@@ -5078,8 +5092,14 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 	// 语义宏（与 std .o / runtime .o 共用同一份定义，杜绝口径分叉）
 	clangArgs = append(clangArgs, semanticDefines...)
 	// 链接器优化：Windows 强制 lld（MSVC ABI 兼容性）；Linux/macOS 优先 lld（更快），不可用时回退默认
+	// 例外：gcc 家族 + -flto 时不得启用 lld —— gcc 13 的 LTO 插件与 ld.lld 协作有缺陷，
+	// 链接会报 "undefined symbol: main"（实测 gcc+flto+默认 bfd 正常，clang+flto+lld 正常）。
+	// 此时回退到 gcc 默认链接器（bfd/gold），保证 -cc gcc 与 LTO 可以共存。
+	gccLTO := skipLLDForGCCLTO(ccProbe.family, cfg)
 	if runtime.GOOS == "windows" {
-		clangArgs = append(clangArgs, "-fuse-ld=lld")
+		if !gccLTO {
+			clangArgs = append(clangArgs, "-fuse-ld=lld")
+		}
 		/*
 		 * Windows 栈探测阈值：**必须保留 clang 的默认值（4096），不要抬高。**
 		 *
@@ -5109,9 +5129,11 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		 * 对用户代码不成立 —— 而用户代码才是会写大数组的那一方。
 		 */
 	} else if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		// 检测 lld 是否可用，可用则使用（比默认 ld 快 2-5 倍）
-		if _, err := exec.LookPath("ld.lld"); err == nil {
-			clangArgs = append(clangArgs, "-fuse-ld=lld")
+		// 检测 lld 是否可用，可用则使用（比默认 ld 快 2-5 倍）；gcc+LTO 例外见上
+		if !gccLTO {
+			if _, err := exec.LookPath("ld.lld"); err == nil {
+				clangArgs = append(clangArgs, "-fuse-ld=lld")
+			}
 		}
 	}
 	if poolCapacity > 0 {
@@ -5980,6 +6002,41 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 	return nil
 }
 
+// runtimeHeaderDigestFromArgs 汇总被生成 TU 无条件包含的关键运行时头内容摘要。
+// 函数级增量缓存的 ctxKey 此前只覆盖 ctx 源码与编译参数，不含被 #include 的
+// 运行时头；改了 kaula_runtime.h / kmm_scoped_allocator_v4.h 后旧 ctx.o 会被直接
+// 复用，导致头里的修复（如致命路径补 fflush）静默不生效。把头内容纳入 ctxKey 后，
+// 任一关键头变更都会让 ctx.o 与全部函数对象失效重编。
+// 按 -I 顺序取每个头的首个命中，与编译器搜索顺序一致。
+func runtimeHeaderDigestFromArgs(workDir string, compileArgs []string) string {
+	var incDirs []string
+	for i := 0; i < len(compileArgs); i++ {
+		if compileArgs[i] == "-I" && i+1 < len(compileArgs) {
+			incDirs = append(incDirs, compileArgs[i+1])
+			i++
+		} else if strings.HasPrefix(compileArgs[i], "-I") && len(compileArgs[i]) > 2 {
+			incDirs = append(incDirs, compileArgs[i][2:])
+		}
+	}
+	h := sha256.New()
+	for _, name := range []string{"kaula.h", "kaula_runtime.h", "kmm_scoped_allocator_v4.h"} {
+		for _, dir := range incDirs {
+			if !filepath.IsAbs(dir) {
+				dir = filepath.Join(workDir, dir)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			h.Write([]byte(name))
+			h.Write([]byte{0})
+			h.Write(data)
+			break
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 // tryFuncObjectSplit 函数级增量编译（Rust 式源码级缓存）：
 //
 //	split.Ctx       → ctx TU（includes/类型/前置声明/全局定义），按内容哈希缓存 ctx-<key>.o
@@ -6058,7 +6115,8 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 	// 编译都不同，不剥离会让 ctxKey 每次都变，函数级缓存永远全量失效。
 	ctxKeyPayload := stripGenBanner(split.CtxHeader) + "\x00" + stripGenBanner(split.Ctx) + "\x00" +
 		compilerBuildStamp() + "\x00" + optLevel + "\x00" +
-		compilerCmd + "\x00" + strings.Join(compileArgs, "\x00")
+		compilerCmd + "\x00" + strings.Join(compileArgs, "\x00") + "\x00" +
+		runtimeHeaderDigestFromArgs(workDir, compileArgs)
 	ctxKey := cache.HashContent([]byte(ctxKeyPayload))
 
 	ctxHeaderPath := filepath.Join(incDir, "ctx-"+ctxKey[:16]+".h")
