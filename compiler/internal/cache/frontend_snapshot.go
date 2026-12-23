@@ -2,6 +2,7 @@ package cache
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"kaula/internal/ast"
+	"kaula/internal/lexer"
 )
 
 // 前端快照缓存（AST 增量编译的基础设施）。
@@ -39,6 +41,7 @@ type FrontendSnapshot struct {
 	KeyExtra         string            `json:"key_extra"`
 	Path             string            `json:"path"`
 	SourceHash       string            `json:"source_hash"`
+	LexHash          string            `json:"lex_hash,omitempty"` // 剥离注释/空白后的 token 流摘要
 	LinkFingerprint  string            `json:"link_fingerprint"`
 	ImportHashes     map[string]string `json:"import_hashes,omitempty"`      // 快照键用：全部 .kl 文件内容摘要
 	MainImportHashes map[string]string `json:"main_import_hashes,omitempty"` // 恢复给主 .c 缓存 Check 的 importFileHashes
@@ -61,6 +64,7 @@ type FrontendSnapshot struct {
 	// AST 维度（第 2/3 级：声明级 diff 与 TU 级失效传播）。
 	TUHeaderBlock string                  `json:"tu_header_block,omitempty"` // 全量接口段摘要；变化则所有 TU 的 TUPrelude 变化
 	TUASTs        map[string]string       `json:"tu_asts,omitempty"`         // TU 绝对路径 → canonical AST hash
+	TULexHashes   map[string]string       `json:"tu_lex_hashes,omitempty"`   // TU 绝对路径 → token 流摘要
 	TUDecls       map[string][]DeclDigest `json:"tu_decls,omitempty"`
 	TUDeps        map[string][]Dependency `json:"tu_deps,omitempty"`
 	TUExports     map[string]string       `json:"tu_exports,omitempty"` // 导出/顶层声明名 → 所属 TU 绝对路径
@@ -220,6 +224,26 @@ func canonicalText(v interface{}) string {
 func sha256Text(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+// LexicalCanonicalHash 计算剥离注释/空白后的 token 流摘要。
+// 词法流一致 ⇒ 语法树必然一致，可作为前端快照 O(tokens) 快速判等，
+// 避免对纯注释/空白改动重复跑 parser + 反射式 CanonicalASTHash。
+func LexicalCanonicalHash(src string) string {
+	l := lexer.NewLexer(src)
+	h := sha256.New()
+	var buf [8]byte
+	for {
+		tk := l.Next()
+		if tk.Type == lexer.TOKEN_EOF {
+			break
+		}
+		binary.LittleEndian.PutUint64(buf[:], uint64(tk.Type))
+		h.Write(buf[:])
+		h.Write([]byte(tk.Value))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // CanonicalASTHash 返回剥离位置信息后的整棵 AST 稳定摘要。
@@ -595,9 +619,26 @@ func (m *CacheManager) FrontendCheck(absPath string, data []byte, keyExtra, cont
 		if snap == nil {
 			continue
 		}
-		if snap.KeyExtra != keyExtra || snap.LinkFingerprint != contextFP ||
-			snap.SourceHash != srcHash || snap.Path != absPath {
+		if snap.KeyExtra != keyExtra || snap.LinkFingerprint != contextFP || snap.Path != absPath {
 			continue
+		}
+		if snap.SourceHash != srcHash {
+			// 源文本不同：仅当 token 流（剥离注释/空白）与快照登记的所有 TU 一致时才快路径命中；
+			// 旧快照无 LexHash 时退回第 2/3 级 AST 探针。
+			if snap.LexHash == "" || snap.LexHash != LexicalCanonicalHash(string(data)) {
+				continue
+			}
+			lexOK := true
+			for p, want := range snap.TULexHashes {
+				b, err := os.ReadFile(p)
+				if err != nil || want != LexicalCanonicalHash(string(b)) {
+					lexOK = false
+					break
+				}
+			}
+			if !lexOK {
+				continue
+			}
 		}
 		cur := make(map[string]string, len(snap.ImportHashes))
 		ok := true

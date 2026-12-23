@@ -11,6 +11,20 @@
 ## [Unreleased]
 
 ### Fixed
+- **修复纯空白/注释改动仍触发全量重编译（前端缓存判等的两处漏洞）**：
+  - 现象：一万行 `-release` 源码仅追加空行/注释时编译耗时约 330–450 ms
+    （与一字未动的 14 ms 相差 20 倍以上），前端快照缓存形同失效。
+  - 根因：① 生成 C 头部写入 ` * Generated at: <编译时间戳>`，导致
+    `CheckWithCOutput` 的逐字节内容判等必然失败；② 前端快照第一级检查要求源文本
+    哈希一致，文本一变即退回运行 parser + 反射式 `CanonicalASTHash` 的慢探针。
+  - 修复：新增 `CanonicalCHash` 仅归一化文件头生成时间戳行（不误伤字符串字面量），
+    `CheckWithCOutput` 改为比较归一化哈希；新增 `LexicalCanonicalHash` 做剥离
+    注释/空白后的 token 流摘要，写入前端快照 `LexHash`/`TULexHashes`，源文本变化时
+    先做 O(tokens) 快路径判等，词法流一致即直接命中快照。
+  - 验证：新增 `TestCanonicalCHashNormalizesHeaderTimestampOnly`；一万行 5 次采样
+    中位数：一字未动 15.31 ms、仅改空白/注释 22.67 ms、改一行计算逻辑 15.10 ms、
+    冷编 4854.06 ms；前端缓存 OFF/ON 为 485.12 / 15.97 ms（30.4×），
+    各组产物输出均与冷编逐字节一致。
 - **致命错误路径补 `fflush(stdout)`，修复管道/重定向下已缓冲 stdout 丢失**：
   - 现象：程序在管道或文件重定向下 stdout 为全缓冲；运行期 FATAL（整数溢出、
     窄类型截断、越界、UAF、KMM double free / 悬空指针）或断言失败调用

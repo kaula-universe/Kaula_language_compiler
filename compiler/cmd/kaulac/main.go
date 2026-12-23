@@ -7186,6 +7186,8 @@ func storeFrontendSnapshot(cm *cache.CacheManager, absPath string, data []byte,
 	for p, h := range klHashes {
 		allKLFiles[p] = h
 	}
+	snap.LexHash = cache.LexicalCanonicalHash(string(data))
+	snap.TULexHashes = make(map[string]string, len(allKLFiles))
 	snap.TUASTs = make(map[string]string, len(allKLFiles))
 	snap.TUDecls = make(map[string][]cache.DeclDigest, len(allKLFiles))
 	snap.TUDeps = make(map[string][]cache.Dependency, len(allKLFiles))
@@ -7199,6 +7201,11 @@ func storeFrontendSnapshot(cm *cache.CacheManager, absPath string, data []byte,
 				return // 有解析问题则不落快照，保守正确
 			}
 		}
+		srcBytes := data
+		if p != absPath {
+			srcBytes, _ = os.ReadFile(p)
+		}
+		snap.TULexHashes[p] = cache.LexicalCanonicalHash(string(srcBytes))
 		snap.TUASTs[p] = cache.CanonicalASTHash(prog)
 		snap.TUDecls[p] = cache.ExtractDeclDigests(prog)
 		snap.TUDeps[p] = cache.ExtractDependencies(prog)
