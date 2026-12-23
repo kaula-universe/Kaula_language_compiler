@@ -198,7 +198,12 @@ project/
 │   └── main.kl
 ├── cache/              # 缓存目录
 │   ├── manifest.json
-│   └── main.c
+│   ├── main.c
+│   └── frontend/          # 前端快照与 AST 增量元数据（见 incremental-cache.md §5）
+│       ├── <key>.json     # 上下文代次 + 源哈希 + AST/声明摘要/依赖图/TU 派生产物
+│       ├── <key>.c        # 生成的 C，c_hash 校验
+│       ├── <key>-tu/      # 多 TU 产物，逐个校验
+│       └── <key>-tu/../frontend-run/<key>/  # 运行目录物化，避免污染缓存
 └── main.exe
 ```
 

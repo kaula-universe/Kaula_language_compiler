@@ -46,7 +46,7 @@ type entryMeta struct {
 	Version         string            `json:"version"`
 	Mode            string            `json:"mode,omitempty"`
 	SourceHash      string            `json:"source_hash"`
-	CHash           string            `json:"c_hash,omitempty"` // .c 内容哈希，命中时校验防残缺缓存
+	CHash           string            `json:"c_hash,omitempty"`           // .c 内容哈希，命中时校验防残缺缓存
 	LinkFingerprint string            `json:"link_fingerprint,omitempty"` // 链接输入指纹，依赖库/标准库变更时失效
 	ImportHashes    map[string]string `json:"import_hashes,omitempty"`
 	UsedModules     []string          `json:"used_modules,omitempty"`
@@ -239,6 +239,41 @@ func (m *CacheManager) Check(inputFile string, data []byte, importFileHashes map
 	// 内容指纹校验：meta 中记录 .c 内容哈希，读出的 .c 必须一致；
 	// 旧条目（无 CHash）视为未命中，自然失效并重编译。
 	if meta.CHash == "" || meta.CHash != HashContent(cCode) {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	return CacheResult{Hit: true, CCodePath: cpath}
+}
+
+// CheckWithCOutput 用于前端快照命中后的整程序缓存判定：
+// 源码文本可能因注释/空行变化而哈希不同，但生成的 C 逐字节一致时，
+// 下游 C 编译与链接产物必然等价，可直接复用（避免无谓的 clang 重编译）。
+// 同时校验链接输入指纹与 import 内容哈希，防止引用了新库却复用旧产物。
+func (m *CacheManager) CheckWithCOutput(inputFile string, data []byte, output string, importFileHashes map[string]string, linkFingerprint string) CacheResult {
+	key := m.GetCacheKey(inputFile)
+	cpath := m.cCodePath(key)
+	raw, err := os.ReadFile(m.metaPath(key))
+	if err != nil {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	var meta entryMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	if meta.Version != m.version || meta.Mode != m.mode {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	if meta.LinkFingerprint != "" && linkFingerprint != "" && meta.LinkFingerprint != linkFingerprint {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	if !hashMapsEqual(meta.ImportHashes, importFileHashes) {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	cHash := HashContent([]byte(output))
+	if meta.CHash != "" && meta.CHash != cHash {
+		return CacheResult{Hit: false, CCodePath: cpath}
+	}
+	cCode, err := os.ReadFile(cpath)
+	if err != nil || HashContent(cCode) != cHash {
 		return CacheResult{Hit: false, CCodePath: cpath}
 	}
 	return CacheResult{Hit: true, CCodePath: cpath}

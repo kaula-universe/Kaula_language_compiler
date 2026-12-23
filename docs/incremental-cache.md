@@ -3,10 +3,11 @@
 > 状态：已落地（v1.1.505+）。目标：**改一行只重编对应函数**，并提供带
 > 版本标识的运行时组件缓存，编译器升级自动失效。
 
-## 1. 三层缓存总览
+## 1. 缓存总览
 
 | 层 | 内容 | 粒度 | 失效条件 |
 |---|---|---|---|
+| **前端快照（AST 增量）** | Stage 1 之前的生成 C + 前端派生状态 + Canonical AST / 声明摘要 / 依赖图 | 整程序 / AST 等价 / **TU** | 见 §5 |
 | 整程序 .c 缓存 | 生成的 C 源码 | 整文件 | 源码/import/链接输入指纹/**编译器构建戳**任一变化 |
 | **函数级对象缓存** | ctx.o + frag-\<函数\>-\<哈希\>.o | **函数** | 见 §2 |
 | **运行时组件缓存** | std/runtime .o + PCH，RUNTIME-STAMP.json | 模块/组件 | 源码/C 编译器/优化级别/目标/**kaulac 版本标识**任一变化 |
@@ -73,3 +74,93 @@ frag-<name>-<key>.c   片段 TU：#include "ctx.h" + 单个函数的定义（含
 - `cmd/kaulac/runtime_stamp_test.go`：版本标识判活/判死（5 字段逐一变异）
 - `internal/codegen/default_ctor_regression_test.go`：默认构造函数合成
 - 语料 `test/incremental_func_cache.kl`（拆分编译语义一致性）
+
+## 5. 前端快照与 AST 增量编译
+
+旧缓存的命中点在「生成 C 之后」：即使源码一字未改，parse → 语义 → SOR →
+codegen 仍会完整跑完，只省掉 C 编译。前端快照把命中点前移到 Stage 1 之前，
+形成三级递进（源码维度与上下文维度正交）：
+
+```
+上下文代次 = 链接输入指纹（运行时头/源、std-objects、pkglib）
+           + 编译器构建戳 + 优化级别 + 目标/语义宏 + flags
+       └─ 一变 → 全量失效，AST 都不必比
+          └─ 不变 →
+             1) 源文本 + 参与编译的全部 .kl 哈希一致 → 跳过整个前端
+             2) 否则 parse 出 canonical AST，全等价 → 同样跳过整个前端
+             3) 否则声明级 diff + 依赖传播 → 只重跑失效 TU，复用其余 TU
+```
+
+### 5.1 上下文与 AST 正交
+
+`frontendContextKey` 汇总 `optLevel`、编译器构建戳、目标/语义宏、flags、
+`runtimeHeaderDigestFromArgs`（`kaula.h` / `kaula_runtime.h` /
+`kmm_scoped_allocator_v4.h` 内容摘要）；`frontendContextFP` 为
+`ComputeLinkFingerprint(collectLinkFingerprintRoots(...))`。运行时组件或头一变，
+上下文代次即变，前端快照与对象/PCH/链接各级缓存同步失效，**自动用最新组件**。
+AST 摘要只负责源码这一维，不重复维护清单。
+
+### 5.2 Canonical AST 摘要
+
+`canonicalText` 以反射遍历 AST，剥离 `ast.Position` 与 `Pos` 等位置字段，
+按确定性顺序序列化（map 按键规范化文本排序、指针环检测），因此文件开头加
+空行、改注释都不会改变摘要。快照 `cache/frontend/<key>.json` 保存：
+
+- `ast_hash`：入口 canonical AST 摘要
+- `tu_asts` / `tu_decls` / `tu_deps` / `tu_exports`：全部参与编译 `.kl` 的
+  AST 摘要、每声明的 (接口摘要, 函数体摘要)、依赖图与声明归属
+- `tu_reuse`：多 TU 模式下每个本地 TU 的派生产物（符号表条目、C 源、prelude/header、
+  泛型定义、usedModules），供 AST 未变时直接恢复
+- `output`：独立 `.c` 文件保存，`c_hash` 校验完整性；多 TU 产物在 `<key>-tu/`
+  下逐个校验后经 `MaterializeFrontendTUDir` 物化到运行目录
+
+### 5.3 声明级 diff 与接口摘要隔离
+
+`ExtractDeclDigests` 为每个顶层声明生成两个哈希：
+
+- **接口摘要**：剔掉 `Body` 字段，覆盖签名、类型布局、属性等对外可见部分
+- **函数体摘要**：仅覆盖 `Body`
+
+`DiffDeclDigests` 区分「仅函数体变化」与「接口变化」；`PropagateInvalidation`
+只沿接口变化反向传播依赖闭包。改了某个函数实现、导出签名与布局未动时，
+依赖它的 TU / 函数不会被打穿。
+
+`PlanTUInvalidation` 在多 TU 场景生成 `Reusable` / `Stale` 计划：全量接口段
+（`TUHeaderBlock`）变化或 TU 集合变化时保守全量失效；否则 AST 完全一致的 TU
+直接复用，AST 变化的 TU 按接口摘要隔离与跨 TU 导出引用传播失效。
+`pendingTUReuse` 注入 `localCompileState.tuReuse`，`compileFile` 在 parse 后核对
+canonical AST，命中即 `applyTUReuse` 跳过语义分析与代码生成。
+
+### 5.4 整程序 C 缓存按生成内容判等
+
+前端等价命中时源码文本已变（注释/空行），若整程序 `.c` 缓存仍按源文本哈希判活，
+会误判未命中并触发整份 clang 重编译。`CacheManager.CheckWithCOutput` 在前端命中路径上
+改为核对生成 C 的内容哈希（同时仍校验 `.meta` 版本/模式、链接输入指纹与 import 内容哈希），
+C 逐字节一致即复用已有可执行文件，注释改动与一字未动同速。
+
+### 5.5 诊断与验收
+
+- `KAULAC_DEBUG_FRONTEND_CACHE=1`：输出上下文代次、命中情况与 TUPlan
+- `KAULAC_NO_FRONTEND_CACHE=1`：关闭前端快照，用于 A/B 验证
+- `internal/cache/frontend_snapshot_test.go`：位置剥离、接口/body 分离、依赖传播、
+  TU 失效计划、快照判活/上下文隔离、AST 等价查找、生成 C 判等复用
+- 实测 `test/incremental_func_cache.kl`（默认模式）：
+
+  | 场景 | 耗时 | 命中情况 |
+  |---|---|---|
+  | 冷启动（清 cache） | 2194 ms | `FE_hit=false` |
+  | 一字未动 | **9 ms** | `FE_hit=true` + 生成 C 判等 |
+  | 仅注释/空行改动（4 种位置） | **9–11 ms** | `FE_hit=true` + 生成 C 判等 |
+  | 改 1 个函数体 | **173 ms** | 全量重编校验 2114 ms |
+  | 改 2 个函数体 | **179 ms** | 全量重编校验 2206 ms |
+  | 改函数签名（`pub`） | **136 ms** | 全量重编校验 2161 ms |
+
+  各组产物运行结果均与清 cache 全量重编逐字节一致。
+
+- `--verbose` 诊断模式（关闭前端快照，走函数级对象缓存）：注释改动
+  `obj(reuse=4,comp=0)` 137ms；改 1 个函数体 `reuse=3,comp=1` 190ms；
+  改 2 个函数体 176ms。
+- 实测 `test/prefix_xfile.kl`（本地 import 多 TU）：冷启动 1.88s，一字未动 **6ms**，
+  本地 import 仅加注释 **20ms**；改本地 import 函数体 → `body=[util_version]`、
+  `iface=[]`，仅该 TU 失效；改入口函数体 → `TUPlan reusable=1 stale=1` 且
+  `TU reused: prefix_helper.kl`；产物与无缓存基线逐字节一致

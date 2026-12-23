@@ -245,6 +245,13 @@ func precompileLocalImportsWithHeader(program *ast.Program, inputDir string, std
 	// 入口 TU 靠 localImportCode 前置，定义 TU 靠 TUHeaderStubs 前置。
 	// 探针不收集时，正式构建拿到的 headers 仍是空，库 TU 编译通过、链接期 undefined。
 	state.collectHeaders = collectHeaders
+	// AST 增量探测得出的可复用 TU：仅正式构建（有全量接口段）启用，
+	// probe 阶段 headerBlock 为空，不复用以保证泛型归属判定走完整流程。
+	if headerBlock != "" && len(pendingTUReuse) > 0 &&
+		(pendingTUBaseline == nil || pendingTUBaseline.TUHeaderBlock == "" ||
+			pendingTUBaseline.TUHeaderBlock == cache.HashContent([]byte(headerBlock))) {
+		state.tuReuse = pendingTUReuse
+	}
 
 	var localFiles []string
 	for _, stmt := range program.Statements {
@@ -255,9 +262,14 @@ func precompileLocalImportsWithHeader(program *ast.Program, inputDir string, std
 	for _, localPath := range localFiles {
 		state.compileFile(localPath, inputDir)
 	}
+	lastLocalReuseLog = state.reuseLog
 
 	return state.pubFuncs, state.exportFuncs, state.localHeaders, state.usedModules, state.fileHashes, state.tuResult()
 }
+
+// lastLocalReuseLog 最近一次本地 import 预编译记录的 TU 派生产物，
+// 供前端快照缓存落盘（与 tuOwnerIndex 同风格，避免改动多层函数签名）。
+var lastLocalReuseLog map[string]cache.TUReuseEntry
 
 // newLocalCompileState 构造一个字段齐备的编译状态。
 //
@@ -280,6 +292,8 @@ func newLocalCompileState(cfg *config.Config, stdlibConfig *stdlib.StdlibConfig,
 		cfg:                 cfg,
 		stdlibConfig:        stdlibConfig,
 		errorCollector:      ec,
+		tuReuse:             make(map[string]cache.TUReuseEntry),
+		reuseLog:            make(map[string]cache.TUReuseEntry),
 	}
 }
 
@@ -326,6 +340,11 @@ type localCompileState struct {
 	tuHeaderBlock string
 	// tuPreludeParts probe 阶段收集到的 prelude/header 片段（按文件去重后汇总）
 	tuPreludeParts []string
+	// tuReuse AST 比对后判定可复用的 TU 派生产物（absPath -> entry）；
+	// 命中时跳过该 TU 的语义分析与代码生成，直接恢复符号表与 C 源。
+	tuReuse map[string]cache.TUReuseEntry
+	// reuseLog 记录本次编译每个 TU 的完整派生产物，供前端快照缓存落盘。
+	reuseLog map[string]cache.TUReuseEntry
 }
 
 // tuResult 汇总 TU 拆分结果；未开启拆分时返回 nil。
@@ -651,6 +670,58 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 		return
 	}
 
+	// 记录本 TU 的派生产物供快照落盘；defer 覆盖 probe/正式/复用所有返回路径。
+	reuseEntry := cache.TUReuseEntry{
+		ASTHash: cache.CanonicalASTHash(localProgram),
+	}
+	for _, stmt := range localProgram.Statements {
+		if fn, ok := stmt.(*ast.FunctionStatement); ok {
+			if fn.IsPublic {
+				reuseEntry.PubFuncs = append(reuseEntry.PubFuncs, fn.Name)
+			}
+			if fn.IsExported {
+				reuseEntry.ExportFuncs = append(reuseEntry.ExportFuncs, fn.Name)
+			}
+			if fn.Generic || len(fn.TypeParams) > 0 {
+				reuseEntry.DefinedGenerics = append(reuseEntry.DefinedGenerics, fn.Name)
+			}
+		}
+	}
+	var lastTUProduced *localImportTU
+	var lastAllCode string
+	s.reuseLog[absPath] = reuseEntry
+	defer func() {
+		dst := s.reuseLog[absPath]
+		if dst.Source == "" && lastTUProduced != nil && lastTUProduced.Path == absPath {
+			dst.Source = lastTUProduced.Source
+			dst.Prelude = lastTUProduced.Prelude
+			dst.Header = lastTUProduced.Header
+			dst.GenericDefs = lastTUProduced.GenericDefs
+			dst.UsedModules = lastTUProduced.UsedModules
+		}
+		if dst.AllCode == "" && lastAllCode != "" {
+			dst.AllCode = lastAllCode
+		}
+		if len(dst.LocalHeaders) == 0 {
+			dst.LocalHeaders = append([]string{}, s.localHeaders...)
+		}
+		if len(dst.UsedModules) == 0 {
+			dst.UsedModules = append([]string{}, s.usedModules...)
+		}
+		s.reuseLog[absPath] = dst
+	}()
+
+	// AST 级复用：canonical AST 与上次快照一致则跳过语义分析与代码生成，
+	// 直接恢复该 TU 的派生产物（符号表、头文件集合、C 源）。
+	if reuse, ok := s.tuReuse[absPath]; ok && reuse.ASTHash != "" &&
+		reuse.ASTHash == cache.CanonicalASTHash(localProgram) {
+		if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" {
+			fmt.Fprintf(os.Stderr, "[FrontendCache] TU reused: %s\n", absPath)
+		}
+		s.applyTUReuse(absPath, reuse)
+		return
+	}
+
 	// 先编译该文件自身的依赖（嵌套本地 import / 路径库导入）
 	for _, stmt := range localProgram.Statements {
 		if importStmt, ok := stmt.(*ast.ImportStatement); ok && importStmt.IsLocal {
@@ -803,6 +874,7 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 			GenericDefs: art.GenericDefs,
 			UsedModules: art.UsedModules,
 		})
+		lastTUProduced = s.tus[len(s.tus)-1]
 		if verboseMode {
 			fmt.Printf("[Multi-file] TU: %s (%d bytes)\n", absPath, len(art.Source))
 		}
@@ -814,7 +886,64 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 	if funcCode != "" {
 		fmt.Printf("[Multi-file] Compiled local import: %s\n", localPath)
 		s.allCode += funcCode + "\n"
+		lastAllCode = funcCode
 	}
+}
+
+// applyTUReuse 恢复一个 AST 未变 TU 的全部派生产物。
+// 字段与 compileFile 的写入一一对应，漏项会导致跨文件符号表不一致。
+func (s *localCompileState) applyTUReuse(absPath string, r cache.TUReuseEntry) {
+	for _, n := range r.PubFuncs {
+		s.pubFuncs[n] = true
+	}
+	for _, n := range r.ExportFuncs {
+		s.exportFuncs[n] = true
+	}
+	for _, n := range r.DefinedGenerics {
+		s.definedGenerics[n] = true
+	}
+	for _, n := range r.ProbeGenerics {
+		s.tuGenerics[n] = true
+	}
+	for _, n := range r.ProbeGenericDefs {
+		s.tuProbeByPath[absPath] = append(s.tuProbeByPath[absPath], n)
+	}
+	for _, n := range r.LocalHeaders {
+		if !s.localHeaderSet[n] {
+			s.localHeaderSet[n] = true
+			s.localHeaders = append(s.localHeaders, n)
+		}
+	}
+	for _, m := range r.UsedModules {
+		if !s.usedModuleSet[m] {
+			s.usedModuleSet[m] = true
+			s.usedModules = append(s.usedModules, m)
+		}
+	}
+	if r.AllCode != "" {
+		s.allCode += r.AllCode + "\n"
+	}
+	if s.tuSplit {
+		if s.tuProbe {
+			if r.Prelude != "" {
+				s.tuPreludeParts = append(s.tuPreludeParts, r.Prelude)
+			}
+			if r.Header != "" {
+				guard := codegen.TUHeaderGuard(absPath)
+				s.tuPreludeParts = append(s.tuPreludeParts, "#ifndef "+guard+"\n#define "+guard+"\n"+r.Header+"#endif\n")
+			}
+			return
+		}
+		s.tus = append(s.tus, &localImportTU{
+			Path:        absPath,
+			Source:      r.Source,
+			Prelude:     r.Prelude,
+			Header:      r.Header,
+			GenericDefs: r.GenericDefs,
+			UsedModules: r.UsedModules,
+		})
+	}
+	s.reuseLog[absPath] = r
 }
 
 // extractFunctionDefs 从 C 代码中提取函数定义（去掉 #include 和 main 函数）
@@ -1888,6 +2017,36 @@ func main() {
 	// 解析优化级别（优先级：--opt > --sor > --release > 默认 O2）
 	optLevel := cfg.ResolveOptLevel(cfg.OptLevel)
 
+	// 前端快照快速路径（AST 增量缓存第 1 级）：
+	// 在 Stage 1 之前用「源文件内容 + 全部 .kl 内容 + 上下文代次」判活，
+	// 命中则跳过 parse / 语义 / SOR / codegen，直接复用上一次生成的 C 与
+	// 派生状态。上下文判活由 kaulac 现有机制负责（编译器构建戳、关键运行时
+	// 头内容摘要、目标/语义宏、链接输入指纹），AST 摘要只负责源码维度。
+	frontendAbsPath, _ := filepath.Abs(inputFile)
+	frontendKeyExtra := frontendContextKey(cwd, optLevel, cacheModeParts, cfg)
+	frontendLinkFP := cache.ComputeLinkFingerprint(collectLinkFingerprintRoots(cwd, cfg))
+	frontendContextFP := frontendLinkFP
+	var frontendSnap *cache.FrontendSnapshot
+	var program *ast.Program
+	frontendAllowed := cacheManager != nil && !cfg.NoCache && !verbose && !cfg.SourceMap &&
+		os.Getenv("KAULAC_DUMP") == "" && os.Getenv("KAULAC_NO_FRONTEND_CACHE") != "1"
+	if frontendAllowed {
+		// 第 1 级：源文本与自然上下文完全一致 → 直接跳过整个前端。
+		frontendSnap = cacheManager.FrontendCheck(frontendAbsPath, data, frontendKeyExtra, frontendContextFP)
+		if frontendSnap == nil {
+			// 第 2/3 级：AST 等价命中，或按声明 diff + 依赖传播定位可复用 TU。
+			var entryProg *ast.Program
+			frontendSnap, entryProg, _ = astIncrementalProbe(cacheManager, frontendAbsPath,
+				frontendKeyExtra, frontendContextFP, cfg)
+			if frontendSnap != nil {
+				program = entryProg
+			}
+		}
+	}
+	if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" {
+		fmt.Fprintf(os.Stderr, "[FrontendCache] context=%s hit=%v\n", frontendContextFP[:12], frontendSnap != nil)
+	}
+
 	if verbose {
 		fmt.Println("=== Concurrent Compilation Pipeline ===")
 		fmt.Printf("Starting at %v\n\n", totalStart.Format("15:04:05.000"))
@@ -1978,371 +2137,403 @@ func main() {
 		}
 	}()
 
-	// Stage 1: Lex + Parse（与 stdlib 加载并行）
-	if verbose {
-		fmt.Println(i18n.T(i18n.MsgStage1))
-	}
-	stage1Start := time.Now()
-
-	lex := lexer.NewLexer(input)
-	lex.SetErrorCollector(errorCollector)
-
-	p := parser.NewParser(lex)
-	p.SetErrorCollector(errorCollector)
-	p.EnableLogging(verbose)
-	if inputFile != "" {
-		p.SetFile(inputFile)
-	}
-	if cfg.Freestanding || testMode {
-		p.SetSkipMainCheck(true)
-	}
-
-	program := p.Parse()
-	stage1Time := time.Since(stage1Start)
-	if verbose {
-		fmt.Printf(i18n.T(i18n.MsgStage1Completed)+"\n", stage1Time)
-	}
-
-	// 单元测试模式必须真的存在 #[test] 函数：否则 runner 不会生成，
-	// 程序会退化成普通 main 并以 0 退出，把「没跑任何测试」伪装成「全部通过」。
-	if testMode && !hasTestFunctions(program) {
-		fmt.Fprintf(os.Stderr, "Error: %s 中没有 #[test] 函数\n", inputFile)
-		fmt.Fprintln(os.Stderr, "提示: 用 fn name() { ... } 声明无参无返回值的测试函数并加上 #[test]")
-		os.Exit(1)
-	}
-
-	// 保存词法分析和语法分析的错误数量
-	stage1ErrorCount := len(errorCollector.Errors())
-
-	// 等待 stdlib 配置加载完成
-	parallelWg.Wait()
-	parallelTime := time.Since(parallelStart)
-	if verboseMode {
-		fmt.Printf("[Parallel] stdlib config loaded in %v\n", parallelTime)
-	}
-
-	// Stage 2: Semantic Analysis (concurrent)
-	if verbose {
-		fmt.Println(i18n.T(i18n.MsgStage2))
-	}
-	stage2Start := time.Now()
-
-	localPubFuncs := collectLocalPubFuncs(program, inputDir)
-	localAllFuncs := collectLocalAllFuncs(program, inputDir)
-	localPubVars := collectLocalPubVars(program, inputDir)
-	localPubTypes := collectLocalPubTypes(program, inputDir)
-	localImportReturns := collectLocalPubFuncReturns(program, inputDir)
-
-	// 让语义分析知道"哪些 if 链会被前端自动折叠成跳转表"，从而抑制已无意义的
-	// "建议改用 match" 告警。只在前端优化确实会运行时注入：-O0 或
-	// KAULA_OPT_DISABLE=1 下链不会被优化，告警也就仍然成立。
-	if opt.Enabled(optLevel) {
-		optOpts := opt.DefaultOptions()
-		sema.IfChainWillBeOptimized = func(stmt *ast.IfStatement) bool {
-			return opt.CanConvertIfChain(stmt, optOpts)
-		}
-	}
-
-	localPrefixStmts, localPrefixFuncs := collectLocalPrefixDefs(program, inputDir)
-
-	// 导入文件解析错误在此注入共享收集器：collectLocal* 各自独立解析被导入
-	// 文件，此前失败被静默丢弃，主文件只报 undefined_function。注入后
-	// fail-fast gate 会把语法错误与语义错误一起呈现。
-	flushLocalImportParseErrors(errorCollector)
-
-	concurrentSemanticAnalysisWithConfig(program, stdlibPath, stdlibConfig, errorCollector, cfg.SOR, cfg.Freestanding, localPubFuncs, localAllFuncs, localPubVars, localPubTypes, localPrefixStmts, localPrefixFuncs)
-	stage2Time := time.Since(stage2Start)
-	if verbose {
-		fmt.Printf(i18n.T(i18n.MsgStage2Completed)+"\n", stage2Time)
-	}
-
-	// Stage 2.5: SOR Ownership Analysis (--sor)
-	var sorErrors []sor.SORError
-	var sorResult map[string]interface{}
-	var escapeResult map[string]interface{} // 默认流程的轻量逃逸分析（--sor 时包含在 sorResult 内）
-	poolCapacity := 0                       // KMM V4 池容量（0=使用默认值）
-	if cfg.SOR {
-		fmt.Println(i18n.T(i18n.MsgStage25))
-		sorStart := time.Now()
-		// 运行完整分析流水线：安全检查 + 内存决策 + 逃逸 + 大小估算 + 活跃性 + 跨函数
-		fullResult := sor.AnalyzeFullFromAST(program)
-		sorErrors = fullResult.SORErrors
-		// 序列化结果供 CodeGen 使用
-		sorResult = sor.SerializeFullAnalysisResult(fullResult)
-		// 提取静态分析估算的池容量
-		poolCapacity = fullResult.PoolCapacity
-		sorTime := time.Since(sorStart)
+	// 前端派生状态：命中快照时由快照恢复，未命中时由完整前端产生。
+	var (
+		output           string
+		usedModules      []string
+		localUsedModules []string
+		importFileHashes map[string]string
+		poolCapacity     int
+		tuDir            string
+		multiTUEnabled   bool
+		cg               *codegen.CodeGenerator
+		errorCount       int
+		warningCount     int
+		frontendWarnings []*errors.Error
+		stage1ErrorCount int
+		stage1Time       time.Duration
+		stage2Time       time.Duration
+		sorErrors        []sor.SORError
+		stage1Errs       []*errors.Error
+		stage2Errs       []*errors.Error
+		stage3Start      = time.Now()
+		codegenStart     = time.Now()
+	)
+	if frontendSnap == nil {
+		// Stage 1: Lex + Parse（与 stdlib 加载并行）
 		if verbose {
-			fmt.Printf(i18n.T(i18n.MsgStage25Completed)+"\n", sorTime)
+			fmt.Println(i18n.T(i18n.MsgStage1))
 		}
-		if os.Getenv("KAULA_SOR_DUMP") != "" {
-			fmt.Println(sor.FormatDecisionsSummary(fullResult.Decisions))
-			fmt.Println(sor.FormatEscapeSummary(fullResult.Escape))
-			fmt.Println(sor.FormatInterProcSummary(fullResult.InterProc))
-			fmt.Println(sor.FormatExternEscapeWarnings(fullResult.Warnings))
+		stage1Start := time.Now()
+
+		lex := lexer.NewLexer(input)
+		lex.SetErrorCollector(errorCollector)
+
+		p := parser.NewParser(lex)
+		p.SetErrorCollector(errorCollector)
+		p.EnableLogging(verbose)
+		if inputFile != "" {
+			p.SetFile(inputFile)
 		}
-		if poolCapacity > 0 {
-			fmt.Printf("         Pool Capacity: %d bytes (%.2f MB)\n", poolCapacity, float64(poolCapacity)/(1024.0*1024.0))
+		if cfg.Freestanding || testMode {
+			p.SetSkipMainCheck(true)
 		}
 
-		if len(sorErrors) > 0 {
-			fmt.Printf("\n[SOR Ownership Errors] (%d errors)\n", len(sorErrors))
-			for i, err := range sorErrors {
-				fmt.Printf("  %d. [%s] line %d: %s\n", i+1, err.Kind.String(), err.SourceLine, err.Message)
-				if err.Details != "" {
-					fmt.Printf("      %s\n", err.Details)
-				}
-				// 把 SOR 错误并入主 errorCollector，让 fail-fast gate 触发。
-				// 旧实现只 print 不进 collector（审计 §4.2.4），导致 SOR 报错但
-				// codegen 照跑、C 照进缓存，违反"前端报错 codegen 不得跑"的原则。
-				errorCollector.AddSemanticError(
-					"SOR: "+err.Message,
-					err.SourceLine, 0, "", "")
+		program = p.Parse()
+		stage1Time = time.Since(stage1Start)
+		if verbose {
+			fmt.Printf(i18n.T(i18n.MsgStage1Completed)+"\n", stage1Time)
+		}
+
+		// 单元测试模式必须真的存在 #[test] 函数：否则 runner 不会生成，
+		// 程序会退化成普通 main 并以 0 退出，把「没跑任何测试」伪装成「全部通过」。
+		if testMode && !hasTestFunctions(program) {
+			fmt.Fprintf(os.Stderr, "Error: %s 中没有 #[test] 函数\n", inputFile)
+			fmt.Fprintln(os.Stderr, "提示: 用 fn name() { ... } 声明无参无返回值的测试函数并加上 #[test]")
+			os.Exit(1)
+		}
+
+		// 保存词法分析和语法分析的错误数量
+		stage1ErrorCount = len(errorCollector.Errors())
+
+		// 等待 stdlib 配置加载完成
+		parallelWg.Wait()
+		parallelTime := time.Since(parallelStart)
+		if verboseMode {
+			fmt.Printf("[Parallel] stdlib config loaded in %v\n", parallelTime)
+		}
+
+		// Stage 2: Semantic Analysis (concurrent)
+		if verbose {
+			fmt.Println(i18n.T(i18n.MsgStage2))
+		}
+		stage2Start := time.Now()
+
+		localPubFuncs := collectLocalPubFuncs(program, inputDir)
+		localAllFuncs := collectLocalAllFuncs(program, inputDir)
+		localPubVars := collectLocalPubVars(program, inputDir)
+		localPubTypes := collectLocalPubTypes(program, inputDir)
+		localImportReturns := collectLocalPubFuncReturns(program, inputDir)
+
+		// 让语义分析知道"哪些 if 链会被前端自动折叠成跳转表"，从而抑制已无意义的
+		// "建议改用 match" 告警。只在前端优化确实会运行时注入：-O0 或
+		// KAULA_OPT_DISABLE=1 下链不会被优化，告警也就仍然成立。
+		if opt.Enabled(optLevel) {
+			optOpts := opt.DefaultOptions()
+			sema.IfChainWillBeOptimized = func(stmt *ast.IfStatement) bool {
+				return opt.CanConvertIfChain(stmt, optOpts)
 			}
 		}
 
-		// extern 逃逸源浅提升警告（非阻断）：extern 返回值移入 SOR 管理域时显式告知，
-		// 避免静默产生悬垂指针
-		if len(fullResult.Warnings) > 0 {
-			fmt.Printf("\n[SOR Extern-Escape Warnings] (%d warnings)\n", len(fullResult.Warnings))
-			for i, w := range fullResult.Warnings {
-				fmt.Printf("  %d. [%s] line %d: %s\n", i+1, w.Kind.String(), w.SourceLine, w.Message)
-				if w.Details != "" {
-					fmt.Printf("      %s\n", w.Details)
-				}
-			}
+		localPrefixStmts, localPrefixFuncs := collectLocalPrefixDefs(program, inputDir)
+
+		// 导入文件解析错误在此注入共享收集器：collectLocal* 各自独立解析被导入
+		// 文件，此前失败被静默丢弃，主文件只报 undefined_function。注入后
+		// fail-fast gate 会把语法错误与语义错误一起呈现。
+		flushLocalImportParseErrors(errorCollector)
+
+		concurrentSemanticAnalysisWithConfig(program, stdlibPath, stdlibConfig, errorCollector, cfg.SOR, cfg.Freestanding, localPubFuncs, localAllFuncs, localPubVars, localPubTypes, localPrefixStmts, localPrefixFuncs)
+		stage2Time = time.Since(stage2Start)
+		if verbose {
+			fmt.Printf(i18n.T(i18n.MsgStage2Completed)+"\n", stage2Time)
 		}
-	} else {
-		// 非 SOR 模式：基于 AST 扫描估算池容量
-		poolCapacity = sor.EstimatePoolCapacityFromAST(program)
-		if poolCapacity > 0 {
+
+		// Stage 2.5: SOR Ownership Analysis (--sor)
+		var sorResult map[string]interface{}
+		var escapeResult map[string]interface{} // 默认流程的轻量逃逸分析（--sor 时包含在 sorResult 内）
+		poolCapacity = 0                        // KMM V4 池容量（0=使用默认值）
+		if cfg.SOR {
+			fmt.Println(i18n.T(i18n.MsgStage25))
+			sorStart := time.Now()
+			// 运行完整分析流水线：安全检查 + 内存决策 + 逃逸 + 大小估算 + 活跃性 + 跨函数
+			fullResult := sor.AnalyzeFullFromAST(program)
+			sorErrors = fullResult.SORErrors
+			// 序列化结果供 CodeGen 使用
+			sorResult = sor.SerializeFullAnalysisResult(fullResult)
+			// 提取静态分析估算的池容量
+			poolCapacity = fullResult.PoolCapacity
+			sorTime := time.Since(sorStart)
 			if verbose {
-				fmt.Printf("[Stage 2.5] Pool Capacity Estimate (AST-only): %d bytes (%.2f MB)\n",
-					poolCapacity, float64(poolCapacity)/(1024.0*1024.0))
+				fmt.Printf(i18n.T(i18n.MsgStage25Completed)+"\n", sorTime)
+			}
+			if os.Getenv("KAULA_SOR_DUMP") != "" {
+				fmt.Println(sor.FormatDecisionsSummary(fullResult.Decisions))
+				fmt.Println(sor.FormatEscapeSummary(fullResult.Escape))
+				fmt.Println(sor.FormatInterProcSummary(fullResult.InterProc))
+				fmt.Println(sor.FormatExternEscapeWarnings(fullResult.Warnings))
+			}
+			if poolCapacity > 0 {
+				fmt.Printf("         Pool Capacity: %d bytes (%.2f MB)\n", poolCapacity, float64(poolCapacity)/(1024.0*1024.0))
+			}
+
+			if len(sorErrors) > 0 {
+				fmt.Printf("\n[SOR Ownership Errors] (%d errors)\n", len(sorErrors))
+				for i, err := range sorErrors {
+					fmt.Printf("  %d. [%s] line %d: %s\n", i+1, err.Kind.String(), err.SourceLine, err.Message)
+					if err.Details != "" {
+						fmt.Printf("      %s\n", err.Details)
+					}
+					// 把 SOR 错误并入主 errorCollector，让 fail-fast gate 触发。
+					// 旧实现只 print 不进 collector（审计 §4.2.4），导致 SOR 报错但
+					// codegen 照跑、C 照进缓存，违反"前端报错 codegen 不得跑"的原则。
+					errorCollector.AddSemanticError(
+						"SOR: "+err.Message,
+						err.SourceLine, 0, "", "")
+				}
+			}
+
+			// extern 逃逸源浅提升警告（非阻断）：extern 返回值移入 SOR 管理域时显式告知，
+			// 避免静默产生悬垂指针
+			if len(fullResult.Warnings) > 0 {
+				fmt.Printf("\n[SOR Extern-Escape Warnings] (%d warnings)\n", len(fullResult.Warnings))
+				for i, w := range fullResult.Warnings {
+					fmt.Printf("  %d. [%s] line %d: %s\n", i+1, w.Kind.String(), w.SourceLine, w.Message)
+					if w.Details != "" {
+						fmt.Printf("      %s\n", w.Details)
+					}
+				}
+			}
+		} else {
+			// 非 SOR 模式：基于 AST 扫描估算池容量
+			poolCapacity = sor.EstimatePoolCapacityFromAST(program)
+			if poolCapacity > 0 {
+				if verbose {
+					fmt.Printf("[Stage 2.5] Pool Capacity Estimate (AST-only): %d bytes (%.2f MB)\n",
+						poolCapacity, float64(poolCapacity)/(1024.0*1024.0))
+				}
+			}
+			// 非 SOR 模式同样执行轻量逃逸分析（SOR EscapeAnalyzer，Pass 2.5c）：
+			// 逃逸信息是分配路径路由的前提（作用域内使用 → alloc_auto 快速路径，
+			// 逃逸 → alloc_global survivor 段）。逃逸分析是单次全程序遍历、代价很低，
+			// 不跑完整 SOR 流水线（所有权检查/内存决策/跨函数等仍仅在 --sor 下执行）。
+			escapeStart := time.Now()
+			escapeResult = sor.SerializeEscapeResult(sor.AnalyzeEscapeFromAST(program))
+			if verbose {
+				fmt.Printf("[Stage 2.5] Escape Analysis: %v\n", time.Since(escapeStart))
 			}
 		}
-		// 非 SOR 模式同样执行轻量逃逸分析（SOR EscapeAnalyzer，Pass 2.5c）：
-		// 逃逸信息是分配路径路由的前提（作用域内使用 → alloc_auto 快速路径，
-		// 逃逸 → alloc_global survivor 段）。逃逸分析是单次全程序遍历、代价很低，
-		// 不跑完整 SOR 流水线（所有权检查/内存决策/跨函数等仍仅在 --sor 下执行）。
-		escapeStart := time.Now()
-		escapeResult = sor.SerializeEscapeResult(sor.AnalyzeEscapeFromAST(program))
+
+		// Frontend fail-fast gate: 前端（lex/parse/sema）一旦有错，立即打印诊断并
+		// 退出，不再进入 codegen。
+		//
+		// 历史问题：旧流程不区分"前端有错"和"codegen 有错"，codegen 会在错误 AST
+		// 上白跑一遍，再由下游跳过 clang。这既浪费，又让 codegen 兜底诊断与前端
+		// 错误混在一份输出里，用户分不清根因。本 gate 把"前端错误"变成硬阻断，
+		// 后续新增的 sema 检查因此天然就是 error 级别。
+		if errorCollector.HasErrors() {
+			gateStage1Errs, gateStage1Warns := splitErrorsWarnings(errorCollector.Errors()[:stage1ErrorCount])
+			gateStage2Errs, gateStage2Warns := splitErrorsWarnings(errorCollector.Errors()[stage1ErrorCount:])
+			gateWarns := append(append([]*errors.Error{}, gateStage1Warns...), gateStage2Warns...)
+			gateErrCount := len(gateStage1Errs) + len(gateStage2Errs)
+
+			fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgCompilationErrorsWarnings), errors.ColorReset)
+			if len(gateStage1Errs) > 0 {
+				fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgLexParseErrors, len(gateStage1Errs)), errors.ColorReset)
+				for _, err := range gateStage1Errs {
+					fmt.Print(errors.FormatErrorWithContext(err))
+				}
+			}
+			if len(gateStage2Errs) > 0 {
+				fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgSemanticAnalysisErrors, len(gateStage2Errs)), errors.ColorReset)
+				for _, err := range gateStage2Errs {
+					fmt.Print(errors.FormatErrorWithContext(err))
+				}
+			}
+			if len(gateWarns) > 0 {
+				fmt.Printf("\n%s%s%s\n", errors.ColorYellow, i18n.T(i18n.MsgWarningsHeader, len(gateWarns)), errors.ColorReset)
+				for _, err := range gateWarns {
+					fmt.Print(errors.FormatErrorWithContext(err))
+				}
+			}
+			fmt.Printf("\n%s错误: 前端 %d 个错误，已中止代码生成%s\n", errors.ColorRed, gateErrCount, errors.ColorReset)
+			os.Exit(1)
+		}
+
+		// Stage 3: Code Gen + C Compile (concurrent)
 		if verbose {
-			fmt.Printf("[Stage 2.5] Escape Analysis: %v\n", time.Since(escapeStart))
+			fmt.Println(i18n.T(i18n.MsgStage3))
 		}
-	}
-
-	// Frontend fail-fast gate: 前端（lex/parse/sema）一旦有错，立即打印诊断并
-	// 退出，不再进入 codegen。
-	//
-	// 历史问题：旧流程不区分"前端有错"和"codegen 有错"，codegen 会在错误 AST
-	// 上白跑一遍，再由下游跳过 clang。这既浪费，又让 codegen 兜底诊断与前端
-	// 错误混在一份输出里，用户分不清根因。本 gate 把"前端错误"变成硬阻断，
-	// 后续新增的 sema 检查因此天然就是 error 级别。
-	if errorCollector.HasErrors() {
-		gateStage1Errs, gateStage1Warns := splitErrorsWarnings(errorCollector.Errors()[:stage1ErrorCount])
-		gateStage2Errs, gateStage2Warns := splitErrorsWarnings(errorCollector.Errors()[stage1ErrorCount:])
-		gateWarns := append(append([]*errors.Error{}, gateStage1Warns...), gateStage2Warns...)
-		gateErrCount := len(gateStage1Errs) + len(gateStage2Errs)
-
-		fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgCompilationErrorsWarnings), errors.ColorReset)
-		if len(gateStage1Errs) > 0 {
-			fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgLexParseErrors, len(gateStage1Errs)), errors.ColorReset)
-			for _, err := range gateStage1Errs {
-				fmt.Print(errors.FormatErrorWithContext(err))
-			}
+		cg = codegen.NewCodeGenerator(cfg)
+		cg.TestMode = testMode
+		if stdlibConfig != nil {
+			cg.SetStdlibConfig(stdlibConfig)
 		}
-		if len(gateStage2Errs) > 0 {
-			fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgSemanticAnalysisErrors, len(gateStage2Errs)), errors.ColorReset)
-			for _, err := range gateStage2Errs {
-				fmt.Print(errors.FormatErrorWithContext(err))
-			}
+		if sorResult != nil {
+			cg.SetSORResult(sorResult)
 		}
-		if len(gateWarns) > 0 {
-			fmt.Printf("\n%s%s%s\n", errors.ColorYellow, i18n.T(i18n.MsgWarningsHeader, len(gateWarns)), errors.ColorReset)
-			for _, err := range gateWarns {
-				fmt.Print(errors.FormatErrorWithContext(err))
-			}
+		// 默认流程：注入轻量逃逸分析结果，供分配路径路由（TLAB 快路径 / survivor 慢路径）使用
+		if escapeResult != nil {
+			cg.SetEscapeAnalysis(escapeResult)
 		}
-		fmt.Printf("\n%s错误: 前端 %d 个错误，已中止代码生成%s\n", errors.ColorRed, gateErrCount, errors.ColorReset)
-		os.Exit(1)
-	}
+		cg.SetSourceFile(inputFile)
 
-	// Stage 3: Code Gen + C Compile (concurrent)
-	if verbose {
-		fmt.Println(i18n.T(i18n.MsgStage3))
-	}
-	stage3Start := time.Now()
-
-	codegenStart := time.Now()
-	cg := codegen.NewCodeGenerator(cfg)
-	cg.TestMode = testMode
-	if stdlibConfig != nil {
-		cg.SetStdlibConfig(stdlibConfig)
-	}
-	if sorResult != nil {
-		cg.SetSORResult(sorResult)
-	}
-	// 默认流程：注入轻量逃逸分析结果，供分配路径路由（TLAB 快路径 / survivor 慢路径）使用
-	if escapeResult != nil {
-		cg.SetEscapeAnalysis(escapeResult)
-	}
-	cg.SetSourceFile(inputFile)
-
-	// 本地 import 预编译：收集 pub/export 函数名、被导入文件内容哈希，
-	// 并按需产出 TU 拆分（每个 .kl 一份完整 C 源）。
-	//
-	// 顺序很关键：codegen 靠这些符号表决定跨文件调用的 C 名，所以预编译必须
-	// 早于入口 TU 生成；而 TU 拆分本身又要用同一份泛型归属探测结果。因此这里
-	// 一次跑完，再分发给后续两步。
-	var localImportFuncs, localImportExportFuncs map[string]bool
-	var localImportCode string
-	var localHeaders, localUsedModules []string
-	var importFileHashes map[string]string
-	var split *tuSplitResult
-	wantMultiTU := hasLocalImports(program)
-	/*
-	 * 裸机（--freestanding）暂不支持多 TU 拆分：链接走
-	 * linkFreestandingDirectly + ld.lld，输入组织与托管路径不同
-	 * （见 concurrentCompile 里的门控）。
-	 *
-	 * 关键在于**必须在这里就退回去**，而不是只在下游选编译函数时挡住：
-	 * 这里传 split=true 会让 localCompileState 走 TUArtifacts 路径，
-	 * 从而不再产出可注入的 localImportCode；下游再退回单 TU，就成了
-	 * "既不拆 TU、也不注入"——跨文件符号（stat_helper.report 等）凭空消失，
-	 * 表现是 C 编译期 implicit declaration 或链接期 undefined symbol，
-	 * 与"注入这一步被跳过了"隔了好几层（test/memA..memD、memMT_* 全中）。
-	 *
-	 * 退回后走 split=false，即引入多 TU 之前的单 TU + 注入路径。
-	 */
-	tuSplitSupported := cfg == nil || !cfg.Freestanding
-	if wantMultiTU && tuSplitSupported {
-		// 两遍：probe 只算泛型归属并收集接口段，第二遍才真正产出 C 源。
-		// 接口段必须先在 probe 里齐备——每个 TU 生成时都要看到全部 TU 的
-		// 接口（库之间可互相调用），而它只能在"全部文件都跑过一遍"之后完整。
-		tuOwnerIndex = buildGenericOwnerIndex(program, inputDir, stdlibConfig, cfg, errorCollector)
-		localImportFuncs, localImportExportFuncs, localHeaders, localUsedModules, importFileHashes, split =
-			precompileLocalImportsWithHeader(program, inputDir, stdlibConfig, cfg, errorCollector, true, tuOwnerIndex.Lookup, tuOwnerIndex.HeaderBlock, false)
-	} else if wantMultiTU {
+		// 本地 import 预编译：收集 pub/export 函数名、被导入文件内容哈希，
+		// 并按需产出 TU 拆分（每个 .kl 一份完整 C 源）。
+		//
+		// 顺序很关键：codegen 靠这些符号表决定跨文件调用的 C 名，所以预编译必须
+		// 早于入口 TU 生成；而 TU 拆分本身又要用同一份泛型归属探测结果。因此这里
+		// 一次跑完，再分发给后续两步。
+		var localImportFuncs, localImportExportFuncs map[string]bool
+		var localImportCode string
+		var localHeaders []string
+		var split *tuSplitResult
+		wantMultiTU := hasLocalImports(program)
 		/*
-		 * 裸机：不支持多 TU 拆分，走"单 TU + 注入"。
+		 * 裸机（--freestanding）暂不支持多 TU 拆分：链接走
+		 * linkFreestandingDirectly + ld.lld，输入组织与托管路径不同
+		 * （见 concurrentCompile 里的门控）。
 		 *
-		 * 必须走 precompileLocalImports（它会拼出可注入的 C 代码），
-		 * 而不是上面那条 split=false 的 WithHeader 分支：后者的返回值
-		 * tuResult() 在 tuSplit==false 时是 nil，既拿不到 Source 也不产出
-		 * 注入代码，等于本地 import 的定义被整个丢掉。
+		 * 关键在于**必须在这里就退回去**，而不是只在下游选编译函数时挡住：
+		 * 这里传 split=true 会让 localCompileState 走 TUArtifacts 路径，
+		 * 从而不再产出可注入的 localImportCode；下游再退回单 TU，就成了
+		 * "既不拆 TU、也不注入"——跨文件符号（stat_helper.report 等）凭空消失，
+		 * 表现是 C 编译期 implicit declaration 或链接期 undefined symbol，
+		 * 与"注入这一步被跳过了"隔了好几层（test/memA..memD、memMT_* 全中）。
+		 *
+		 * 退回后走 split=false，即引入多 TU 之前的单 TU + 注入路径。
 		 */
-		localImportFuncs, localImportExportFuncs, localImportCode, localHeaders, localUsedModules, importFileHashes =
-			precompileLocalImports(program, inputDir, stdlibConfig, cfg, errorCollector)
+		tuSplitSupported := cfg == nil || !cfg.Freestanding
+		if wantMultiTU && tuSplitSupported {
+			// 两遍：probe 只算泛型归属并收集接口段，第二遍才真正产出 C 源。
+			// 接口段必须先在 probe 里齐备——每个 TU 生成时都要看到全部 TU 的
+			// 接口（库之间可互相调用），而它只能在"全部文件都跑过一遍"之后完整。
+			tuOwnerIndex = buildGenericOwnerIndex(program, inputDir, stdlibConfig, cfg, errorCollector)
+			localImportFuncs, localImportExportFuncs, localHeaders, localUsedModules, importFileHashes, split =
+				precompileLocalImportsWithHeader(program, inputDir, stdlibConfig, cfg, errorCollector, true, tuOwnerIndex.Lookup, tuOwnerIndex.HeaderBlock, false)
+		} else if wantMultiTU {
+			/*
+			 * 裸机：不支持多 TU 拆分，走"单 TU + 注入"。
+			 *
+			 * 必须走 precompileLocalImports（它会拼出可注入的 C 代码），
+			 * 而不是上面那条 split=false 的 WithHeader 分支：后者的返回值
+			 * tuResult() 在 tuSplit==false 时是 nil，既拿不到 Source 也不产出
+			 * 注入代码，等于本地 import 的定义被整个丢掉。
+			 */
+			localImportFuncs, localImportExportFuncs, localImportCode, localHeaders, localUsedModules, importFileHashes =
+				precompileLocalImports(program, inputDir, stdlibConfig, cfg, errorCollector)
+		} else {
+			localImportFuncs, localImportExportFuncs, localImportCode, localHeaders, localUsedModules, importFileHashes =
+				precompileLocalImports(program, inputDir, stdlibConfig, cfg, errorCollector)
+		}
+
+		if len(localImportFuncs) > 0 {
+			cg.SetLocalImportFuncs(localImportFuncs)
+		}
+		if len(localImportExportFuncs) > 0 {
+			cg.SetLocalImportExportFuncs(localImportExportFuncs)
+		}
+		if len(localPubTypes) > 0 {
+			cg.SetLocalPubTypes(localPubTypes)
+		}
+		// 跨文件可见的前缀模板：缺失时 @Name(...) 会被静默展开为空（无错误、无代码）
+		if len(localPrefixStmts) > 0 || len(localPrefixFuncs) > 0 {
+			cg.SetLocalExternalPrefixes(localPrefixStmts, localPrefixFuncs)
+		}
+		cg.SetLocalImportReturnTypes(localImportReturns)
+
+		// 前端 AST 优化：语义分析与 SOR/逃逸分析都已完成，此处改写 AST 是安全的。
+		// pass 只产出 codegen 已支持的节点（如 SwitchStatement），因此 codegen 无需感知优化。
+		// 必须早于入口 TU 生成：优化改写的是 AST，两条路径（多 TU / 单 TU）都要看到它。
+		if opt.Enabled(optLevel) {
+			optRes := opt.OptimizeProgram(program, opt.DefaultOptions())
+			if optRes.JumpTables > 0 && os.Getenv("KAULAC_VERBOSE") != "" {
+				fmt.Printf("[opt] if 链转跳转表: %d 处\n", optRes.JumpTables)
+			}
+		}
+
+		// 多 TU：把拆分结果组装成完整构建（入口 TU + 各定义 TU），落盘备编。
+		multiTUEnabled = false
+		var tuBuild *multiTUBuild
+		/*
+		 * 裸机（--freestanding）暂不支持多 TU 拆分：它的链接走
+		 * linkFreestandingDirectly + ld.lld，输入组织与托管路径完全不同，
+		 * 见 concurrentCompile 里的门控。
+		 *
+		 * 这里必须**在启用时就挡住**，不能只在下游挡：一旦 multiTUEnabled
+		 * 为 true，下面"本地 import 函数定义注入"那一步就会被跳过，而定义
+		 * TU 又不会被编进裸机链接 —— 结果是 stat_helper.report 这类跨文件
+		 * 符号凭空消失，报错是链接期 undefined symbol，与"注入没做"这件事
+		 * 隔着好几层，极难定位（test/memA..memD、memMT_* 全部命中）。
+		 *
+		 * 挡住之后退回单 TU + 注入，行为与引入多 TU 之前完全一致。
+		 */
+		if wantMultiTU && tuSplitSupported && split != nil && len(split.TUs) > 0 {
+			tuBuild = assembleMultiTU(split, tuOwnerIndex, cfg, func(c *codegen.CodeGenerator) string {
+				// c 是刻意新建的实例：cg 的 TU 状态字段在 Generate 时复位，
+				// 复用会让单 TU 回退路径读到多 TU 残留。注入项这里逐项补齐 ——
+				// 漏一项都是静默的语义漂移（escape/SOR 直接影响分配路径）。
+				if stdlibConfig != nil {
+					c.SetStdlibConfig(stdlibConfig)
+				}
+				if sorResult != nil {
+					c.SetSORResult(sorResult)
+				}
+				if escapeResult != nil {
+					c.SetEscapeAnalysis(escapeResult)
+				}
+				c.SetSourceFile(inputFile)
+				c.SetLocalImportFuncs(localImportFuncs)
+				c.SetLocalImportExportFuncs(localImportExportFuncs)
+				c.SetLocalPubTypes(localPubTypes)
+				c.SetLocalImportReturnTypes(localImportReturns)
+				// 跨文件前缀模板：入口 TU 是新建的 codegen 实例，
+				// 漏这一项的话 @trace(...) 会静默展开为空（无错误、无代码）
+				c.SetLocalExternalPrefixes(localPrefixStmts, localPrefixFuncs)
+				c.TestMode = testMode
+				return c.Generate(program)
+			}, strings.Join(localHeaders, "\n"))
+			if tuBuild != nil {
+				dir, err := materializeMultiTU(tuBuild)
+				if err != nil {
+					// 落盘失败不是语义错误：单 TU 路径仍能产出正确结果，如实告知即可
+					fmt.Printf("[Multi-TU] 落盘失败，回退单 TU: %v\n", err)
+					tuBuild = nil
+				} else {
+					tuDir = dir
+					localUsedModules = tuBuild.DefModules
+					multiTUEnabled = true
+				}
+			}
+		}
+
+		// 生成 C 源。多 TU 下"入口 TU"就是主 C：定义代码各自独立，不再注入。
+		output = ""
+		if multiTUEnabled {
+			output = tuBuild.Sources[entryTUBasename+".c"]
+		} else {
+			output = cg.Generate(program)
+		}
+		usedModules = cg.GetUsedModules()
+
+		// 将本地导入的函数定义注入到主输出中（在 main 函数之前）。
+		// 本地文件依赖的 std 模块头文件（库内部 import std.xxx）随函数一起注入，
+		// 保证声明先于函数体可见，且与主程序自身 include 去重（头文件均有守卫）。
+		// 多 TU 下每个定义 TU 自带 include，不存在"注入"这一步。
+		if !multiTUEnabled {
+			if len(localHeaders) > 0 {
+				localImportCode = strings.Join(localHeaders, "\n") + "\n" + localImportCode
+			}
+			if localImportCode != "" {
+				output = injectLocalCode(output, localImportCode)
+			}
+		}
+		if os.Getenv("KAULAC_DUMP") != "" {
+			os.WriteFile(filepath.Join(os.TempDir(), "klc_final.c"), []byte(output), 0644)
+		}
+
 	} else {
-		localImportFuncs, localImportExportFuncs, localImportCode, localHeaders, localUsedModules, importFileHashes =
-			precompileLocalImports(program, inputDir, stdlibConfig, cfg, errorCollector)
-	}
-
-	if len(localImportFuncs) > 0 {
-		cg.SetLocalImportFuncs(localImportFuncs)
-	}
-	if len(localImportExportFuncs) > 0 {
-		cg.SetLocalImportExportFuncs(localImportExportFuncs)
-	}
-	if len(localPubTypes) > 0 {
-		cg.SetLocalPubTypes(localPubTypes)
-	}
-	// 跨文件可见的前缀模板：缺失时 @Name(...) 会被静默展开为空（无错误、无代码）
-	if len(localPrefixStmts) > 0 || len(localPrefixFuncs) > 0 {
-		cg.SetLocalExternalPrefixes(localPrefixStmts, localPrefixFuncs)
-	}
-	cg.SetLocalImportReturnTypes(localImportReturns)
-
-	// 前端 AST 优化：语义分析与 SOR/逃逸分析都已完成，此处改写 AST 是安全的。
-	// pass 只产出 codegen 已支持的节点（如 SwitchStatement），因此 codegen 无需感知优化。
-	// 必须早于入口 TU 生成：优化改写的是 AST，两条路径（多 TU / 单 TU）都要看到它。
-	if opt.Enabled(optLevel) {
-		optRes := opt.OptimizeProgram(program, opt.DefaultOptions())
-		if optRes.JumpTables > 0 && os.Getenv("KAULAC_VERBOSE") != "" {
-			fmt.Printf("[opt] if 链转跳转表: %d 处\n", optRes.JumpTables)
+		// 前端快照命中：直接恢复上次完整前端的派生状态，不跑 parse/语义/SOR/codegen。
+		output = frontendSnap.Output
+		usedModules = append([]string{}, frontendSnap.UsedModules...)
+		localUsedModules = append([]string{}, frontendSnap.LocalUsedModules...)
+		importFileHashes = frontendSnap.MainImportHashes
+		poolCapacity = frontendSnap.PoolCapacity
+		errorCount = 0
+		warningCount = 0
+		if frontendSnap.MultiTU {
+			multiTUEnabled = true
+			tuDir = cacheManager.MaterializeFrontendTUDir(frontendAbsPath, data, frontendSnap, frontendKeyExtra, frontendContextFP, frontendSnap.MainImportHashes)
 		}
-	}
-
-	// 多 TU：把拆分结果组装成完整构建（入口 TU + 各定义 TU），落盘备编。
-	multiTUEnabled := false
-	var tuBuild *multiTUBuild
-	var tuDir string
-	/*
-	 * 裸机（--freestanding）暂不支持多 TU 拆分：它的链接走
-	 * linkFreestandingDirectly + ld.lld，输入组织与托管路径完全不同，
-	 * 见 concurrentCompile 里的门控。
-	 *
-	 * 这里必须**在启用时就挡住**，不能只在下游挡：一旦 multiTUEnabled
-	 * 为 true，下面"本地 import 函数定义注入"那一步就会被跳过，而定义
-	 * TU 又不会被编进裸机链接 —— 结果是 stat_helper.report 这类跨文件
-	 * 符号凭空消失，报错是链接期 undefined symbol，与"注入没做"这件事
-	 * 隔着好几层，极难定位（test/memA..memD、memMT_* 全部命中）。
-	 *
-	 * 挡住之后退回单 TU + 注入，行为与引入多 TU 之前完全一致。
-	 */
-	if wantMultiTU && tuSplitSupported && split != nil && len(split.TUs) > 0 {
-		tuBuild = assembleMultiTU(split, tuOwnerIndex, cfg, func(c *codegen.CodeGenerator) string {
-			// c 是刻意新建的实例：cg 的 TU 状态字段在 Generate 时复位，
-			// 复用会让单 TU 回退路径读到多 TU 残留。注入项这里逐项补齐 ——
-			// 漏一项都是静默的语义漂移（escape/SOR 直接影响分配路径）。
-			if stdlibConfig != nil {
-				c.SetStdlibConfig(stdlibConfig)
-			}
-			if sorResult != nil {
-				c.SetSORResult(sorResult)
-			}
-			if escapeResult != nil {
-				c.SetEscapeAnalysis(escapeResult)
-			}
-			c.SetSourceFile(inputFile)
-			c.SetLocalImportFuncs(localImportFuncs)
-			c.SetLocalImportExportFuncs(localImportExportFuncs)
-			c.SetLocalPubTypes(localPubTypes)
-			c.SetLocalImportReturnTypes(localImportReturns)
-			// 跨文件前缀模板：入口 TU 是新建的 codegen 实例，
-			// 漏这一项的话 @trace(...) 会静默展开为空（无错误、无代码）
-			c.SetLocalExternalPrefixes(localPrefixStmts, localPrefixFuncs)
-			c.TestMode = testMode
-			return c.Generate(program)
-		}, strings.Join(localHeaders, "\n"))
-		if tuBuild != nil {
-			dir, err := materializeMultiTU(tuBuild)
-			if err != nil {
-				// 落盘失败不是语义错误：单 TU 路径仍能产出正确结果，如实告知即可
-				fmt.Printf("[Multi-TU] 落盘失败，回退单 TU: %v\n", err)
-				tuBuild = nil
-			} else {
-				tuDir = dir
-				localUsedModules = tuBuild.DefModules
-				multiTUEnabled = true
-			}
-		}
-	}
-
-	// 生成 C 源。多 TU 下"入口 TU"就是主 C：定义代码各自独立，不再注入。
-	var output string
-	if multiTUEnabled {
-		output = tuBuild.Sources[entryTUBasename+".c"]
-	} else {
-		output = cg.Generate(program)
-	}
-	usedModules := cg.GetUsedModules()
-
-	// 将本地导入的函数定义注入到主输出中（在 main 函数之前）。
-	// 本地文件依赖的 std 模块头文件（库内部 import std.xxx）随函数一起注入，
-	// 保证声明先于函数体可见，且与主程序自身 include 去重（头文件均有守卫）。
-	// 多 TU 下每个定义 TU 自带 include，不存在"注入"这一步。
-	if !multiTUEnabled {
-		if len(localHeaders) > 0 {
-			localImportCode = strings.Join(localHeaders, "\n") + "\n" + localImportCode
-		}
-		if localImportCode != "" {
-			output = injectLocalCode(output, localImportCode)
-		}
-	}
-	if os.Getenv("KAULAC_DUMP") != "" {
-		os.WriteFile(filepath.Join(os.TempDir(), "klc_final.c"), []byte(output), 0644)
 	}
 
 	// 函数级增量缓存（Rust 式源码级缓存）：按 __KAULA_FUNC_BEGIN/END 标记
@@ -2350,25 +2541,29 @@ func main() {
 	// 内容哈希缓存——改一行只重编对应函数。拆分资格由代码生成器判定
 	//（类/lambda/泛型实例化/static 全局等跨 TU 限制整体回退单 TU 路径）。
 	var funcSplit *cache.FuncSplit
-	if !multiTUEnabled {
-		if s, ok := cache.SplitFuncFragments(output); ok && s != nil {
-			funcSplit = s
-			funcSplit.Eligible = cg.ObjectSplitEligible() && !cfg.SourceMap
-			// 片段 TU 需要 ctx 头（全局定义 → extern）；main 片段必须存在
-			//（无用户 main 的模板壳路径不拆）。
-			hasMain := false
-			for _, f := range funcSplit.Frags {
-				if f.Name == "main" {
-					hasMain = true
-					break
+	if frontendSnap == nil {
+		if !multiTUEnabled {
+			if s, ok := cache.SplitFuncFragments(output); ok && s != nil {
+				funcSplit = s
+				funcSplit.Eligible = cg.ObjectSplitEligible() && !cfg.SourceMap
+				// 片段 TU 需要 ctx 头（全局定义 → extern）；main 片段必须存在
+				//（无用户 main 的模板壳路径不拆）。
+				hasMain := false
+				for _, f := range funcSplit.Frags {
+					if f.Name == "main" {
+						hasMain = true
+						break
+					}
+				}
+				if header, ok := cache.ExternHeader(funcSplit.Ctx, cg.GlobalDefsBlock(), cg.GlobalExternBlock()); ok && hasMain {
+					funcSplit.CtxHeader = header
+				} else {
+					funcSplit.Eligible = false
 				}
 			}
-			if header, ok := cache.ExternHeader(funcSplit.Ctx, cg.GlobalDefsBlock(), cg.GlobalExternBlock()); ok && hasMain {
-				funcSplit.CtxHeader = header
-			} else {
-				funcSplit.Eligible = false
-			}
 		}
+	} else {
+		funcSplit = buildFuncSplitFromSnapshot(output, frontendSnap, cfg)
 	}
 	// 本地文件依赖的 std 模块实现也需要参与链接（如库内部使用 std.math/memory）
 	if len(localUsedModules) > 0 {
@@ -2390,24 +2585,27 @@ func main() {
 	}
 
 	// 检查所有阶段的诊断信息（错误与警告分开统计）
-	// 统计在此计算, 输出统一放到 Generated Code 之后、Compilation Results 之前
-	stage1Errs, stage1Warns := splitErrorsWarnings(errorCollector.Errors()[:stage1ErrorCount])
-	stage2Errs, stage2Warns := splitErrorsWarnings(errorCollector.Errors()[stage1ErrorCount:])
-	frontendWarnings := append(stage1Warns, stage2Warns...)
-	// codegen 诊断并入前端警告：递归 + 每层 KMM 作用域（嵌套深度受
-	// KMM_V4_MAX_SCOPE_DEPTH 约束，超出即运行期 FATAL abort）
-	for _, fn := range cg.RecursionScopeNotes() {
-		frontendWarnings = append(frontendWarnings, &errors.Error{
-			Type:    errors.ErrorWarning,
-			Code:    "recursion_scope_depth",
-			File:    inputFile,
-			Message: fmt.Sprintf("函数 '%s' 递归且每层使用 KMM 作用域：嵌套深度上限 %d 层，超出即运行期 FATAL abort", fn, kmmMaxScopeDepth),
-			Suggestion: "改用循环/尾调用改写；或给该函数加 #[no_kmm]（放弃作用域托管，" +
-				"改用显式释放）；或用 -DKMM_V4_MAX_SCOPE_DEPTH=N 放宽",
-		})
+	// 命中前端快照时，上次编译无错误无警告，直接保持 0（快照只缓存干净结果）。
+	if frontendSnap == nil {
+		var stage1Warns, stage2Warns []*errors.Error
+		stage1Errs, stage1Warns = splitErrorsWarnings(errorCollector.Errors()[:stage1ErrorCount])
+		stage2Errs, stage2Warns = splitErrorsWarnings(errorCollector.Errors()[stage1ErrorCount:])
+		frontendWarnings = append(stage1Warns, stage2Warns...)
+		// codegen 诊断并入前端警告：递归 + 每层 KMM 作用域（嵌套深度受
+		// KMM_V4_MAX_SCOPE_DEPTH 约束，超出即运行期 FATAL abort）
+		for _, fn := range cg.RecursionScopeNotes() {
+			frontendWarnings = append(frontendWarnings, &errors.Error{
+				Type:    errors.ErrorWarning,
+				Code:    "recursion_scope_depth",
+				File:    inputFile,
+				Message: fmt.Sprintf("函数 '%s' 递归且每层使用 KMM 作用域：嵌套深度上限 %d 层，超出即运行期 FATAL abort", fn, kmmMaxScopeDepth),
+				Suggestion: "改用循环/尾调用改写；或给该函数加 #[no_kmm]（放弃作用域托管，" +
+					"改用显式释放）；或用 -DKMM_V4_MAX_SCOPE_DEPTH=N 放宽",
+			})
+		}
+		errorCount = len(stage1Errs) + len(stage2Errs) + len(cg.Errors()) + len(sorErrors)
+		warningCount = len(frontendWarnings)
 	}
-	errorCount := len(stage1Errs) + len(stage2Errs) + len(cg.Errors()) + len(sorErrors)
-	warningCount := len(frontendWarnings)
 
 	// 增量编译：检查缓存
 	var cacheFile string
@@ -2433,7 +2631,13 @@ func main() {
 		linkFp := cache.ComputeLinkFingerprint(linkFpRoots)
 
 		// 检查缓存是否命中（校验含被 import 文件的内容哈希与链接输入指纹）
-		cacheResult := cacheManager.Check(inputFile, data, importFileHashes, linkFp)
+		var cacheResult cache.CacheResult
+		if frontendSnap != nil {
+			// 前端等价命中：以生成的 C 内容判等，注释/空行变化不再触发 clang 重编译。
+			cacheResult = cacheManager.CheckWithCOutput(inputFile, data, output, importFileHashes, linkFp)
+		} else {
+			cacheResult = cacheManager.Check(inputFile, data, importFileHashes, linkFp)
+		}
 		if cacheResult.Hit {
 			cacheHit = true
 			// 缓存命中: 跳过编译, 不显示任何消息
@@ -2460,8 +2664,17 @@ func main() {
 		}
 	}
 
+	// 前端快照写入：仅在完整前端产出且无错误/警告时落盘。
+	// 命中路径不产生诊断，因此永远不会掩盖错误或警告。
+	if frontendSnap == nil && errorCount == 0 && warningCount == 0 && cg != nil {
+		storeFrontendSnapshot(cacheManager, frontendAbsPath, data,
+			frontendKeyExtra, frontendContextFP, importFileHashes,
+			importFileHashes, program, output, usedModules, localUsedModules,
+			poolCapacity, multiTUEnabled, tuDir, entryTUBasename, cg, cfg)
+	}
+
 	// 生成 source map
-	if cfg.SourceMap {
+	if cfg.SourceMap && cg != nil {
 		sm := cg.GetSourceMap()
 		if sm != nil {
 			sm.Target = cacheFile
@@ -2501,7 +2714,7 @@ func main() {
 	}
 
 	// 输出所有阶段的诊断信息（错误与警告分开统计）— 放在 Generated Code 之后、Compilation Results 之前
-	if errorCount > 0 || warningCount > 0 {
+	if frontendSnap == nil && (errorCount > 0 || warningCount > 0) {
 		fmt.Printf("\n%s%s%s\n", errors.ColorRed, i18n.T(i18n.MsgCompilationErrorsWarnings), errors.ColorReset)
 
 		// 输出词法分析和语法分析错误（阶段 1 的错误）
@@ -4657,6 +4870,7 @@ func compileMultiTU(cacheFile, outputFile, workDir, tuDir, entrySrc string, used
 //   - cfg 为 nil（兼容旧调用点）→ 开启；
 //   - --no-lto 显式关闭；
 //   - --debug（-O0）自动跳过，避免优化干扰行号调试。
+//
 // 保持为纯函数以便单测覆盖三条分支。
 func ltoEnabled(cfg *config.Config) bool {
 	if cfg == nil {
@@ -6897,4 +7111,244 @@ func removeFlag(args []string, target string) []string {
 		}
 	}
 	return out
+}
+
+// ===== 前端快照缓存（AST 增量编译第 1 级：跳过完整前端）=====
+
+// frontendContextKey 汇总「AST 之外」的全部上下文维度。
+// 与 AST 摘要正交：运行时头 / stdlib.json / 语义宏 / flags / 编译器构建戳
+// 任一变化都会让前端快照失效，确保上下文永远自动取最新。
+func frontendContextKey(cwd, optLevel string, cacheModeParts []string, cfg *config.Config) string {
+	var flags []string
+	flags = append(flags, cfg.CFlags...)
+	flags = append(flags, cfg.CDefines...)
+	var incArgs []string
+	if src := findBootKaulaSrcPath(cwd); src != "" {
+		incArgs = append(incArgs, "-I"+src)
+	}
+	if std := findBootKaulaStdPath(cwd); std != "" {
+		incArgs = append(incArgs, "-I"+std)
+	}
+	// runtimeHeaderDigestFromArgs 从 -I 参数解析搜索目录，按编译器搜索顺序取首个命中。
+	headerDigest := runtimeHeaderDigestFromArgs(cwd, incArgs)
+	return fmt.Sprintf("fe1|%s|%s|%s|%t|%s|%s|%s|%s|%s",
+		optLevel, compilerBuildStamp(), strings.Join(cacheModeParts, ","),
+		cfg.Freestanding, cfg.TargetTriple, cfg.Boot, cfg.BootArch,
+		strings.Join(flags, ","), headerDigest)
+}
+
+// buildFuncSplitFromSnapshot 在前端命中路径上从缓存的 C 与快照元信息重建拆分标记，
+// 与全量路径使用完全相同的判据，避免两条路径的对象缓存行为漂移。
+func buildFuncSplitFromSnapshot(output string, snap *cache.FrontendSnapshot, cfg *config.Config) *cache.FuncSplit {
+	if snap == nil || snap.MultiTU {
+		return nil
+	}
+	s, ok := cache.SplitFuncFragments(output)
+	if !ok || s == nil {
+		return nil
+	}
+	s.Eligible = snap.SplitEligible && !cfg.SourceMap
+	if !s.Eligible {
+		return s
+	}
+	hasMain := false
+	for _, f := range s.Frags {
+		if f.Name == "main" {
+			hasMain = true
+			break
+		}
+	}
+	if header, ok := cache.ExternHeader(s.Ctx, snap.GlobalDefsBlock, snap.GlobalExternBlock); ok && hasMain {
+		s.CtxHeader = header
+	} else {
+		s.Eligible = false
+	}
+	return s
+}
+
+// storeFrontendSnapshot 把一次成功编译的前端派生状态写入快照缓存。
+// 仅 errorCount == 0 且无警告时调用：有诊断的结果不缓存，保证命中路径不会吞掉诊断。
+func storeFrontendSnapshot(cm *cache.CacheManager, absPath string, data []byte,
+	keyExtra, contextFP string, klHashes map[string]string,
+	mainImportHashes map[string]string, program *ast.Program, output string,
+	usedModules, localUsedModules []string, poolCapacity int,
+	multiTUEnabled bool, tuDir, entryTUBasename string,
+	cg *codegen.CodeGenerator, cfg *config.Config) {
+	if cm == nil || program == nil || cfg.NoCache || cfg.SourceMap {
+		return
+	}
+	snap := cache.SnapshotOfProgram(program, output)
+	// 第 2/3 级元数据：全部 .kl 的 canonical AST / 声明摘要 / 依赖图，
+	// 以及多 TU 的派生产物，供下次 AST 比对与 TU 局部复用。
+	// 参与编译的源文件 = 入口 + 编译器实际解析的本地 import。
+	allKLFiles := make(map[string]string, len(klHashes)+1)
+	allKLFiles[absPath] = cache.HashContent(data)
+	for p, h := range klHashes {
+		allKLFiles[p] = h
+	}
+	snap.TUASTs = make(map[string]string, len(allKLFiles))
+	snap.TUDecls = make(map[string][]cache.DeclDigest, len(allKLFiles))
+	snap.TUDeps = make(map[string][]cache.Dependency, len(allKLFiles))
+	snap.TUExports = make(map[string]string)
+	for p := range allKLFiles {
+		prog := program
+		if p != absPath {
+			var ok bool
+			prog, ok = parseKLForIncremental(p, true)
+			if !ok {
+				return // 有解析问题则不落快照，保守正确
+			}
+		}
+		snap.TUASTs[p] = cache.CanonicalASTHash(prog)
+		snap.TUDecls[p] = cache.ExtractDeclDigests(prog)
+		snap.TUDeps[p] = cache.ExtractDependencies(prog)
+		for _, d := range snap.TUDecls[p] {
+			if _, exists := snap.TUExports[d.Name]; !exists {
+				snap.TUExports[d.Name] = p
+			}
+		}
+	}
+	if multiTUEnabled && tuOwnerIndex != nil {
+		snap.TUHeaderBlock = cache.HashContent([]byte(tuOwnerIndex.HeaderBlock))
+	}
+	if multiTUEnabled && len(lastLocalReuseLog) > 0 {
+		snap.TUREuse = make(map[string]cache.TUReuseEntry, len(lastLocalReuseLog))
+		for p, e := range lastLocalReuseLog {
+			snap.TUREuse[p] = e
+		}
+	}
+	snap.UsedModules = append([]string{}, usedModules...)
+	snap.LocalUsedModules = append([]string{}, localUsedModules...)
+	snap.MainImportHashes = mainImportHashes
+	snap.PoolCapacity = poolCapacity
+	snap.MultiTU = multiTUEnabled
+	snap.EntryTUBasename = entryTUBasename
+	if multiTUEnabled {
+		snap.EntrySource = output
+		snap.TUFiles = make(map[string]string)
+		if tuDir != "" {
+			entries, err := os.ReadDir(tuDir)
+			if err == nil {
+				for _, de := range entries {
+					if de.IsDir() || !strings.HasSuffix(de.Name(), ".c") {
+						continue
+					}
+					b, rerr := os.ReadFile(filepath.Join(tuDir, de.Name()))
+					if rerr == nil {
+						snap.TUFiles[de.Name()] = string(b)
+					}
+				}
+			}
+		}
+	} else if cg != nil {
+		snap.SplitEligible = cg.ObjectSplitEligible()
+		snap.GlobalDefsBlock = cg.GlobalDefsBlock()
+		snap.GlobalExternBlock = cg.GlobalExternBlock()
+	}
+	if err := cm.FrontendStore(absPath, data, snap, keyExtra, contextFP, klHashes); err != nil {
+		fmt.Printf("[FrontendCache] Warning: failed to store snapshot: %v\n", err)
+	}
+}
+
+// pendingTUReuse 是 AST 增量探测得出的一批可复用 TU 派生产物。
+// 在 precompileLocalImportsWithHeader 构造 localCompileState 时注入，
+// 命中 TU 直接跳过语义分析与代码生成。
+var pendingTUReuse map[string]cache.TUReuseEntry
+var pendingTUBaseline *cache.FrontendSnapshot
+
+// parseKLForIncremental 仅做词法+语法分析，使用私有错误收集器，
+// 不污染主编译流程的诊断输出。
+func parseKLForIncremental(path string, skipMainCheck bool) (*ast.Program, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	ec := errors.NewErrorCollector()
+	lex := lexer.NewLexer(string(data))
+	lex.SetErrorCollector(ec)
+	p := parser.NewParser(lex)
+	p.SetErrorCollector(ec)
+	p.SetFile(path)
+	p.EnableLogging(false)
+	p.SetSkipMainCheck(skipMainCheck)
+	prog := p.Parse()
+	if len(ec.Errors()) > 0 {
+		return nil, false
+	}
+	return prog, true
+}
+
+// astIncrementalProbe 在 Stage 1 之前用 AST 比对推进增量缓存：
+//   - 源码文本变了但 canonical AST 未变（注释/空白/位置）→ 整程序前端快照命中；
+//   - AST 有局部变动 → 用声明摘要 diff 与依赖传播算出「可复用 TU 集合」，
+//     只重跑失效 TU 与入口 TU，接口未变的依赖方不传播失效。
+//
+// 返回 hit != nil 时调用方可直接跳过 Stage 1..3a；
+// 返回 hit == nil 时 plan 仍可能给出可复用的 TU（写入 pendingTUReuse）。
+func astIncrementalProbe(cm *cache.CacheManager, absPath string, keyExtra, contextFP string,
+	cfg *config.Config) (hit *cache.FrontendSnapshot, entryProg *ast.Program, plan *cache.TUPlan) {
+	if cm == nil {
+		return nil, nil, nil
+	}
+	cand := cm.FindEquivalentSnapshot(keyExtra, contextFP, absPath)
+	if cand == nil {
+		return nil, nil, nil
+	}
+	entryProg, ok := parseKLForIncremental(absPath, cfg.Freestanding)
+	if !ok {
+		return nil, nil, nil
+	}
+	entryAST := cache.CanonicalASTHash(entryProg)
+	// 以快照登记的实际参与编译文件集合为准，逐一核对 canonical AST。
+	klPaths := make([]string, 0, len(cand.TUASTs))
+	for p := range cand.TUASTs {
+		klPaths = append(klPaths, p)
+	}
+	curASTs := make(map[string]string, len(klPaths))
+	curDecls := make(map[string][]cache.DeclDigest, len(klPaths))
+	curDeps := make(map[string][]cache.Dependency, len(klPaths))
+	curExports := make(map[string]string, len(klPaths))
+	allASTEqual := entryAST == cand.ASTHash
+	for _, p := range klPaths {
+		prog, ok := parseKLForIncremental(p, true)
+		if !ok {
+			return nil, nil, nil
+		}
+		h := cache.CanonicalASTHash(prog)
+		curASTs[p] = h
+		curDecls[p] = cache.ExtractDeclDigests(prog)
+		curDeps[p] = cache.ExtractDependencies(prog)
+		for _, d := range curDecls[p] {
+			if _, exists := curExports[d.Name]; !exists {
+				curExports[d.Name] = p
+			}
+		}
+		if snapHash, exists := cand.TUASTs[p]; !exists || snapHash != h {
+			allASTEqual = false
+		}
+	}
+	if allASTEqual && entryProg != nil {
+		return cand, entryProg, &cache.TUPlan{Reason: "ast-equivalent"}
+	}
+
+	// 部分 TU 变动：按接口摘要隔离 + 依赖传播计算可复用 TU 集合。
+	// 全量接口段是否变化在 tuOwnerIndex 算出后再复核（见 applyPendingTUReuse）。
+	pendingTUBaseline = cand
+	candForPlan := *cand
+	candForPlan.TUExports = curExports
+	plan = cache.PlanTUInvalidation(&candForPlan, cand.TUHeaderBlock, curASTs, curDecls, curDeps)
+	if len(plan.Reusable) > 0 {
+		pendingTUReuse = make(map[string]cache.TUReuseEntry)
+		for _, tu := range plan.Reusable {
+			if e, ok := cand.TUREuse[tu]; ok {
+				e.ASTHash = curASTs[tu]
+				pendingTUReuse[tu] = e
+			}
+		}
+	}
+	if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" && plan != nil {
+		fmt.Fprintf(os.Stderr, "[FrontendCache] TUPlan reusable=%d stale=%d reason=%s iface=%v body=%v\n",
+			len(plan.Reusable), len(plan.Stale), plan.Reason, plan.Diff.InterfaceChanged, plan.Diff.BodyOnlyChanged)
+	}
+	return nil, nil, plan
 }
