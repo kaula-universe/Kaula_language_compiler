@@ -405,16 +405,56 @@ func (eg *ExpressionGenerator) emitPointerBoundsCheck(e *ast.IndexExpression) st
 }
 
 // emitStringIndex 对字符串下标 s[i] 发射运行期越界护栏。
-// extent 即 string_length(s)。字符串长度运行时才可知（编译器不做跨语句
-// 字符串常量传播），故保守对所有字符串下标发射护栏 —— 绝对越界安全。
+// extent 即 string_length(s)。以下两类场景可静态省略护栏（与定长数组口径一致）：
+//   1. sema 值域分析已证明安全（BoundsProvenSafe）；
+//   2. 字符串字面量 + 非负整数字面量索引，且索引 < 字面量解码后的字节长度。
+// 其余场景一律保守发射护栏 —— 绝对越界安全。
+//
+// 对象表达式求值：objCode 同时用于 string_data 与 string_length。
+// 纯对象表达式（标识符 / 字面量 / 字段链）重复求值无副作用，直接内联；
+// 含副作用的对象表达式（如函数调用、赋值）用 GNU 语句表达式求值一次，
+// 语句表达式的末项是 string_data(...)[...]，仍是合法左值，写入 s[0]='x' 同样成立。
 func (eg *ExpressionGenerator) emitStringIndex(e *ast.IndexExpression) string {
 	if !eg.codegen.enableBoundsCheck {
 		return "" // --no-bounds-check：裸访问
 	}
+	if e.BoundsProvenSafe {
+		return ""
+	}
+	if idxLit, ok := e.Index.(*ast.IntegerLiteral); ok {
+		if strLit, ok := e.Object.(*ast.StringLiteral); ok {
+			slen := decodedCStringLen(escapeCString(strLit.Value))
+			if idxLit.Value < uint64(slen) {
+				return ""
+			}
+		}
+	}
 	idxCode := eg.GenerateExpression(e.Index)
 	objCode := eg.GenerateExpression(e.Object)
+	if !isPureStringIndexObject(e.Object) {
+		// 语句表达式内局部名独立作用域，嵌套下标访问互相遮蔽但不影响外层。
+		return "({ String __kaula_str_idx = (" + objCode + "); " +
+			"string_data(__kaula_str_idx)[kaula_bounds_idx((uint64_t)(" + idxCode +
+			"), (uint64_t)string_length(__kaula_str_idx))]; })"
+	}
 	return "string_data(" + objCode + ")[kaula_bounds_idx((uint64_t)(" + idxCode +
 		"), (uint64_t)string_length(" + objCode + "))]"
+}
+
+// isPureStringIndexObject 判断字符串下标的对象表达式是否无副作用且可安全重复求值。
+// 白名单之外的表达式（调用、赋值、自增、条件等）一律走语句表达式单次求值。
+func isPureStringIndexObject(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case *ast.Identifier, *ast.StringLiteral, *ast.IntegerLiteral,
+		*ast.FloatLiteral, *ast.BooleanLiteral, *ast.CharLiteral:
+		return true
+	case *ast.ParenExpression:
+		return isPureStringIndexObject(e.Inner)
+	case *ast.MemberAccessExpression:
+		return isPureStringIndexObject(e.Object)
+	default:
+		return false
+	}
 }
 
 // emitFixedArrayBoundsCheck 对定长数组下标 arr[i] / s.arr[i] 发射护栏。

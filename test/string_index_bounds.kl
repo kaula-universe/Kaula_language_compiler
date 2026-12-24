@@ -1,0 +1,33 @@
+# string_index_bounds.kl —— 字符串下标护栏静态消除 + 单次求值回归语料
+#
+# 覆盖：
+#   1. 有副作用的对象表达式（makeBox().s[i]）只求值一次；
+#   2. 语句表达式生成的下标是合法左值，读取值正确；
+#   3. 越界索引仍触发运行期护栏（KAULA FATAL），不因优化放行。
+#
+# 注：越界用例通过子进程/独立驱动验证，本文件只覆盖正常路径。
+
+import std.io
+
+struct Box {
+    s: string
+}
+
+i64 calls = 0
+
+fn makeBox() Box {
+    calls = calls + 1
+    Box b = Box{}
+    b.s = "hello"
+    return b
+}
+
+fn main() {
+    i64 i = 1
+    i64 ch = makeBox().s[i]
+    if ch == 101 && calls == 1 {
+        std.io.println("PASS string_index_bounds_single_eval")
+    } else {
+        std.io.println("FAIL string_index_bounds_single_eval ch=", ch, " calls=", calls)
+    }
+}

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"kaula/internal/ast"
 	"kaula/internal/config"
 	"kaula/internal/sema"
 )
@@ -315,4 +316,88 @@ func containsAny(s []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// 8. 字符串下标静态消除（字面量 + 字面量索引 < 字节长度 → 零检查）。
+// 直接构造 AST：解析器当前不把字符串字面量后的 [i] 接成后缀链，
+// 故此处直接验证 emitStringIndex 的静态消除规则。
+func TestStringIndexBoundsElidedForLiteralSafe(t *testing.T) {
+	cfg := config.DefaultConfig()
+	eg := NewCodeGenerator(cfg).expressionGenerator
+	// decode/escape 后 "hello" 为 5 字节
+	got := eg.emitStringIndex(&ast.IndexExpression{
+		Object: &ast.StringLiteral{Value: "hello"},
+		Index:  &ast.IntegerLiteral{Value: 2},
+	})
+	if got != "" {
+		t.Fatalf("字符串字面量安全索引应零检查，得到：%q", got)
+	}
+	// 边界：最后一字节 4 安全
+	got = eg.emitStringIndex(&ast.IndexExpression{
+		Object: &ast.StringLiteral{Value: "hello"},
+		Index:  &ast.IntegerLiteral{Value: 4},
+	})
+	if got != "" {
+		t.Fatalf("索引 4 < 5 应零检查，得到：%q", got)
+	}
+}
+
+// 9. 字符串字面量越界索引 / 变量索引仍保留护栏（绝对越界安全）。
+func TestStringIndexBoundsKeptForLiteralOOBAndRuntimeIndex(t *testing.T) {
+	eg := NewCodeGenerator(config.DefaultConfig()).expressionGenerator
+	got := eg.emitStringIndex(&ast.IndexExpression{
+		Object: &ast.StringLiteral{Value: "hello"},
+		Index:  &ast.IntegerLiteral{Value: 5},
+	})
+	if !strings.Contains(got, "kaula_bounds_idx") {
+		t.Fatalf("越界字面量索引必须保留护栏，得到：%q", got)
+	}
+	src := `fn main() {
+    string s = "hello"
+    i64 i = 10
+    i64 ch = s[i]
+}`
+	c := genBounds(src, config.DefaultConfig())
+	if !strings.Contains(c, "kaula_bounds_idx") {
+		t.Fatalf("变量索引不得静态消除，得到：\n%s", c)
+	}
+}
+
+// 10. sema 值域分析已证明安全 → 零检查。
+func TestStringIndexBoundsElidedBySemaProvenSafe(t *testing.T) {
+	eg := NewCodeGenerator(config.DefaultConfig()).expressionGenerator
+	got := eg.emitStringIndex(&ast.IndexExpression{
+		Object:           &ast.Identifier{Name: "s"},
+		Index:            &ast.IntegerLiteral{Value: 1},
+		BoundsProvenSafe: true,
+	})
+	if got != "" {
+		t.Fatalf("BoundsProvenSafe 应零检查，得到：%q", got)
+	}
+}
+
+// 11. 有副作用的对象表达式只求值一次（GNU 语句表达式 + 保留左值语义）。
+func TestStringIndexImpureObjectEvaluatedOnce(t *testing.T) {
+	src := `struct Box {
+    s: string
+}
+fn makeBox() -> Box {
+    Box b = Box{}
+    b.s = "hello"
+    return b
+}
+fn main() {
+    i64 i = 1
+    i64 ch = makeBox().s[i]
+}`
+	c := genBounds(src, config.DefaultConfig())
+	if strings.Contains(c, "string_length(makeBox()") || strings.Contains(c, "string_data(makeBox()") {
+		t.Fatalf("对象表达式不得求值两次，得到：\n%s", c)
+	}
+	if !strings.Contains(c, "({ String __kaula_str_idx = (") {
+		t.Fatalf("应生成单次求值语句表达式，得到：\n%s", c)
+	}
+	if !strings.Contains(c, "string_data(__kaula_str_idx)[kaula_bounds_idx") {
+		t.Fatalf("应使用语句表达式临时变量做护栏，得到：\n%s", c)
+	}
 }
