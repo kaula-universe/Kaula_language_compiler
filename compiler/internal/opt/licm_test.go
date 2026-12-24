@@ -40,7 +40,6 @@ func TestLICMHoistsInvariantComparison(t *testing.T) {
 	cond := bin(idn("i"), "<", invariant)
 	incI := exprStmt(bin(idn("i"), "=", bin(idn("i"), "+", lit(1))))
 	body := exprStmt(bin(bin(idn("sum"), "=", idn("sum")), "+", bin(idn("mask"), "&", lit(7))))
-	_ = incI
 	prog := &ast.Program{Statements: []ast.Statement{
 		fnWithBody("f", decl("i", "i64", lit(0)), decl("mask", "i64", lit(255)),
 			decl("sum", "i64", lit(0)), whileCond(cond, incI, body)),
@@ -172,4 +171,59 @@ func TestLICMDisabled(t *testing.T) {
 	if res := OptimizeProgram(prog, opts); res.LICMHoisted != 0 {
 		t.Fatalf("关闭 LICM 后不得外提，实际 %d", res.LICMHoisted)
 	}
+}
+
+//  8. 字符串字面量拼接与 string 变量不参与外提：
+//     字面量拼接在 codegen 中有上下文敏感折叠（std.string.create("a" + "b")
+//     期待 C const char*），外提会改成 __auto_type String 导致 C 编译失败；
+//     string 的 + 还会触发堆分配，不是纯标量运算。
+func TestLICMRejectsStringExpressions(t *testing.T) {
+	concat := bin(bin(&ast.StringLiteral{Value: "[======"}, "+",
+		&ast.StringLiteral{Value: "------"}), "+", &ast.StringLiteral{Value: "======]"})
+	call := &ast.CallExpression{
+		Function: &ast.MemberAccessExpression{
+			Object: &ast.MemberAccessExpression{
+				Object: &ast.Identifier{Name: "std"},
+				Member: "string",
+			},
+			Member: "create",
+		},
+		Args: []ast.Expression{concat},
+	}
+	strAdd := bin(idn("s1"), "+", idn("s2"))
+	prog := &ast.Program{Statements: []ast.Statement{
+		fnWithBody("f",
+			decl("s1", "string", &ast.StringLiteral{Value: "aa"}),
+			decl("s2", "string", &ast.StringLiteral{Value: "bb"}),
+			decl("mask", "i64", lit(255)),
+			whileCond(bin(idn("i"), "<", lit(2)),
+				exprStmt(bin(idn("i"), "=", bin(idn("i"), "+", lit(1)))),
+				exprStmt(call),
+				exprStmt(bin(idn("sum"), "=", strAdd)),
+				exprStmt(bin(idn("x"), "=", bin(idn("mask"), "&", lit(7)))))),
+	}}
+	res := runLICM(prog, true)
+	// 只有 mask & 7 允许外提；字符串拼接与 string 变量加法不得外提
+	if res.LICMHoisted != 1 {
+		t.Fatalf("期望仅外提 1 处纯算术，实际 %d", res.LICMHoisted)
+	}
+	w := prog.Statements[0].(*ast.FunctionStatement).Body[len(prog.Statements[0].(*ast.FunctionStatement).Body)-1].(*ast.WhileStatement)
+	if e, ok := w.Body[1].(*ast.ExpressionStatement).Expression.(*ast.CallExpression); !ok {
+		t.Fatalf("调用语句被误改: %T", w.Body[1])
+	} else if _, ok := e.Args[0].(*ast.BinaryExpression); !ok {
+		t.Fatalf("字符串字面量拼接被误外提: %T", e.Args[0])
+	}
+	a, ok := w.Body[2].(*ast.ExpressionStatement).Expression.(*ast.BinaryExpression)
+	if !ok {
+		t.Fatalf("赋值形态被误改: %T", w.Body[2])
+	}
+	add, ok := a.Right.(*ast.BinaryExpression)
+	if !ok || add.Operator != "+" || !isIdentVal(add.Right, "s2") {
+		t.Fatalf("string 变量加法被误外提: %+v", a.Right)
+	}
+}
+
+func isIdentVal(e ast.Expression, name string) bool {
+	id, ok := e.(*ast.Identifier)
+	return ok && id.Name == name
 }

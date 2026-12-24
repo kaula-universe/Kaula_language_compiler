@@ -2,6 +2,7 @@ package opt
 
 import (
 	"fmt"
+	"strings"
 
 	"kaula/internal/ast"
 )
@@ -19,6 +20,9 @@ import (
  *     Release 模式额外允许 + - *（debug 下这些运算带溢出检查，若循环 0 次，
  *     外提会把本不会触发的溢出提前触发，故 debug 不外提）；
  *     绝不外提 /、%、移位、调用、下标、成员、字符串、内存分配。
+ *     字符串字面量与 string 类型标识符一律排除：字面量拼接在 codegen 里有
+ *     上下文敏感的编译期折叠（如 string_create("a" + "b") 期待 C const char*），
+ *     外提后会变成 String 结构体，破坏折叠；string 的 + 还会触发堆分配。
  *  2. 操作数只能是字面量，或「整个函数内从未被赋值、未取地址、非全局」的标识符；
  *     这样无论循环里有无 opaque 调用、别名写或并发，都不可能改变其值。
  *  3. 只有完全识别的语句/表达式形态才改写；遇到未知节点直接跳过整个函数，
@@ -40,6 +44,7 @@ type licmEnv struct {
 	globals    map[string]bool // 顶层变量/常量名（可能被 opaque 调用改写）
 	loopAssign map[string]bool // 循环体内被赋值/重声明的标识符
 	addrTaken  map[string]bool // 函数内被取地址/解引用的标识符（可能被间接写穿）
+	stringVars map[string]bool // string 类型局部/形参，不参与外提运算
 	p          *licmOptimizer
 }
 
@@ -92,8 +97,10 @@ func (p *licmOptimizer) optimizeFunction(fn *ast.FunctionStatement, globals map[
 		globals:    globals,
 		loopAssign: make(map[string]bool),
 		addrTaken:  make(map[string]bool),
+		stringVars: make(map[string]bool),
 		p:          p,
 	}
+	collectStringVars(fn.Body, env.stringVars)
 	if !collectInvariants(fn.Body, false, env.loopAssign, env.addrTaken) {
 		return // 含未知语句/表达式形态，放弃整个函数
 	}
@@ -433,11 +440,15 @@ func (p *licmOptimizer) isSafeOp(op string) bool {
 func isPureInvariant(e ast.Expression, env *licmEnv, allowArith bool) bool {
 	switch x := e.(type) {
 	case *ast.IntegerLiteral, *ast.FloatLiteral, *ast.BooleanLiteral,
-		*ast.CharLiteral, *ast.StringLiteral:
+		*ast.CharLiteral:
 		return true
+	case *ast.StringLiteral:
+		// 字面量拼接/比较有上下文敏感的代码生成，且可能产生堆 String
+		return false
 	case *ast.Identifier:
-		// 全局可能被 opaque 调用改写；循环内被赋值或被取地址的均排除
-		return !env.globals[x.Name] && !env.loopAssign[x.Name] && !env.addrTaken[x.Name]
+		// 全局可能被 opaque 调用改写；循环内被赋值、取地址、string 类型的均排除
+		return !env.globals[x.Name] && !env.loopAssign[x.Name] &&
+			!env.addrTaken[x.Name] && !env.stringVars[x.Name]
 	case *ast.ParenExpression:
 		return isPureInvariant(x.Inner, env, allowArith)
 	case *ast.BinaryExpression:
@@ -626,4 +637,45 @@ func collectAllIdentifiers(node interface{}, out map[string]bool) {
 func hasUnknownStmt(stmts []ast.Statement) bool {
 	loopAssign, addrTaken := make(map[string]bool), make(map[string]bool)
 	return !collectInvariants(stmts, false, loopAssign, addrTaken)
+}
+
+func isStringTypeName(t string) bool {
+	if t == "" {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t), "?"))
+	return base == "string" || base == "str"
+}
+
+// collectStringVars 收集函数体内显式声明为 string 类型的变量名。
+func collectStringVars(stmts []ast.Statement, out map[string]bool) {
+	for _, st := range stmts {
+		switch x := st.(type) {
+		case *ast.VariableDeclaration:
+			if isStringTypeName(x.Type) {
+				out[x.Name] = true
+			}
+			for _, m := range x.More {
+				if m != nil && isStringTypeName(m.Type) {
+					out[m.Name] = true
+				}
+			}
+		case *ast.IfStatement:
+			collectStringVars(x.Body, out)
+			collectStringVars(x.Else, out)
+		case *ast.WhileStatement:
+			collectStringVars(x.Body, out)
+		case *ast.ForInStatement:
+			collectStringVars(x.Body, out)
+		case *ast.ForStatement:
+			if x.Init != nil {
+				collectStringVars([]ast.Statement{x.Init}, out)
+			}
+			collectStringVars(x.Body, out)
+		case *ast.BlockStatement:
+			collectStringVars(x.Statements, out)
+		case *ast.CallStatement:
+			collectStringVars(x.Body, out)
+		}
+	}
 }
