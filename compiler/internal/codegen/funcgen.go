@@ -649,6 +649,7 @@ func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStateme
 	// 必须在 useKMM 判定之前完成——bodyHasSurvivorType 依赖它豁免
 	// 「全程仅字面量赋值」的局部 String 变量。
 	fg.codegen.ScanStringVarOrigins(stmt.Body)
+	fg.codegen.ScanNullOnlyPointerVars(stmt.Body, stmt.Params)
 
 	// #[no_kmm]：整段函数体生成期间禁止一切 KMM 自动发射（作用域、
 	// checkpoint/rewind、per-object survivor_free、promote、region 回收）。
@@ -1153,8 +1154,9 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 	code.WriteString("int " + funcName + "() {\n")
 	fg.codegen.indent++
 
-	// Phase 3：main 的 SSO-only String 来源扫描（与普通函数同语义）
+	// Phase 3：main 的 SSO-only String / null-only 指针来源扫描（与普通函数同语义）
 	fg.codegen.ScanStringVarOrigins(stmt.Body)
+	fg.codegen.ScanNullOnlyPointerVars(stmt.Body, nil)
 
 	// #[no_kmm]：main 同样受"函数内不发射任何 KMM 代码"约束
 	restoreNoKMM := fg.codegen.SetFuncNoKMM(stmt.NoKMM)

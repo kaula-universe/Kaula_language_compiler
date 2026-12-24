@@ -24,6 +24,11 @@ type Options struct {
 	// MinJumpCases 触发跳转表改写所需的最少等值 case 数。
 	// 过短的链（1~2 个）改写成 switch 没有收益，还会让 C 侧代码更难读。
 	MinJumpCases int
+	// EnableLICM 是否启用保守的 AST 层循环不变量外提。
+	EnableLICM bool
+	// LICMAllowArithmetic 是否允许外提 + - *：仅在 Release（无 debug 溢出检查）下开启，
+	// 避免把循环 0 次时本不会触发的溢出检查提前到 preheader。
+	LICMAllowArithmetic bool
 }
 
 // DefaultOptions 返回默认开关：启用跳转表，最少 3 个 case。
@@ -31,6 +36,7 @@ func DefaultOptions() Options {
 	return Options{
 		EnableJumpTable: true,
 		MinJumpCases:    3,
+		EnableLICM:      true,
 	}
 }
 
@@ -56,6 +62,8 @@ func CanConvertIfChain(ifs *ast.IfStatement, opts Options) bool {
 type Result struct {
 	// JumpTables 被改写成跳转表的 if 链数量。
 	JumpTables int
+	// LICMHoisted 被外提到 preheader 的循环不变量表达式数量。
+	LICMHoisted int
 }
 
 // Enabled 返回本轮是否应当运行前端优化。
@@ -73,15 +81,20 @@ func Enabled(optLevel string) bool {
 // OptimizeProgram 对整棵 AST 运行全部已启用的前端优化 pass。
 func OptimizeProgram(program *ast.Program, opts Options) Result {
 	var res Result
-	if program == nil || !opts.EnableJumpTable {
+	if program == nil {
 		return res
 	}
 	if opts.MinJumpCases <= 0 {
 		opts.MinJumpCases = DefaultOptions().MinJumpCases
 	}
 
-	p := &ifChainOptimizer{opts: opts}
-	p.run(program)
-	res.JumpTables = p.converted
+	if opts.EnableJumpTable {
+		p := &ifChainOptimizer{opts: opts}
+		p.run(program)
+		res.JumpTables = p.converted
+	}
+	licm := &licmOptimizer{opts: opts}
+	licm.run(program)
+	res.LICMHoisted = licm.hoisted
 	return res
 }

@@ -566,6 +566,10 @@ type CodeGenerator struct {
 	ssoStringScanned map[string]bool
 	ssoStringTainted map[string]bool
 	ssoStringEdges   map[string][]string
+
+	// nullOnlyPtrVars: 全程只被 null/NULL 赋值的局部指针变量（无堆对象），
+	// 不触发函数级 survivor_checkpoint 与循环级 mark_save/restore。
+	nullOnlyPtrVars map[string]bool
 	klAllocBuilt     bool
 	klAllocTable     map[string]bool
 	klKnownFuncs     map[string]bool

@@ -33,6 +33,12 @@ Kaula 编译器使用 Go 1.21+ 实现，零外部依赖，将 `.kl` 源文件编
        │
        ▼
 ┌─────────────┐
+│  AST 优化   │  opt/ - if 链转跳转表 + 保守 LICM（非 -O0 时启用）
+│  (opt/)     │  → 等价 AST 改写，codegen 无需感知
+└──────┬──────┘
+       │
+       ▼
+┌─────────────┐
 │  代码生成    │  codegen/ - 模块化生成器
 │  (Codegen)  │  → C 源代码
 └──────┬──────┘
@@ -53,6 +59,7 @@ Kaula 编译器使用 Go 1.21+ 实现，零外部依赖，将 `.kl` 源文件编
 Stage 1: Lexing + Parsing        // 并发处理多个文件
 Stage 2: Semantic Analysis       // 并发语义分析
 Stage 2.5: SOR Analysis          // 可选的所有权分析
+Stage 2.6: AST Optimization      // if 链转跳转表 + 保守 LICM（-O0 关闭）
 Stage 3: Code Generation + C 编译 // 并发生成 C 代码并调用 Clang
 ```
 
@@ -95,6 +102,23 @@ compiler/
 ├── stdlib.json                  # 标准库函数签名
 └── go.mod                       # Go 模块定义
 ```
+
+## AST 优化阶段（opt/）
+
+语义分析与 SOR/逃逸分析完成后、代码生成之前运行，`-opt O0` 关闭。当前两个 pass：
+
+- **if 链转跳转表**：等值比较的连续 `if/else if` 改写为 `SwitchStatement`。
+- **保守循环不变量外提（LICM）**：把 `while` / `for` / `for-in` 循环体内
+  与条件中的不变量表达式提到循环前的 preheader，以 `__auto_type` 临时变量
+  接收并原位替换为标识符。只外提无副作用、可静态判定的纯表达式（字面量、
+  标识符、算术/位/比较/逻辑运算、类型转换、括号），且要求操作数全部是
+  「循环不变量」：不是全局变量（可能被 opaque 调用改写）、不在循环内被
+  赋值、不被取地址或解引用。函数体含未知语句/表达式形态时整体放弃。
+  名称冲突通过全函数标识符集合扫描 + 单调自增后缀规避。
+  算术运算外提仅在 `-release` 下启用，避免调试构建的查看/打桩体验受影响；
+  多 TU 与本地导入文件走同一开关，保证前后端形态一致。
+  `KAULAC_VERBOSE=1` 时输出 `[opt] LICM 外提不变量: N 处`。
+  回归语料：`compiler/internal/opt/licm_test.go`（含不变量安全性反例）。
 
 ## 核心设计原则
 

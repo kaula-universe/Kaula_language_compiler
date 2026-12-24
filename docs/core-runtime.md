@@ -809,6 +809,14 @@ TLS 元数据与 survivor checkpoint 开销。
 SSO 变量间赋值边不动点传播）不进堆——函数级 wrapper、survivor free、
 返回时的 `string_clone_global` 全部省略，`return s` 按值拷贝即移交所有权。
 
+**null-only 指针豁免**：局部指针变量若每次赋值都来自 `null`/`NULL` 或另一个
+同类干净变量，且从未取地址、不是参数/全局变量、未出现在嵌套函数内，则全程
+不可能持有 KMM 堆对象。这类变量豁免函数级 `survivor_checkpoint`、循环级
+`mark_save`/`mark_restore`、逐对象 `survivor_free`/深释放及提前释放；污点沿
+别名边传播至不动点，任何非 null 来源（调用、`&local`、字段/下标、未知表达式）
+一律拉黑，误判方向只允许「保守多留 checkpoint」。典型收益是循环里
+`Node* q = null` 不再把堆对象生命周期吊到函数出口。
+
 实测：10M 次 match 返回 String + 100M 次 POD 累加（O2 单线程）
 290ms → 135ms（约 2.1 倍）；运行输出逐字节一致。
 回归语料：`internal/codegen/kmm_precision_test.go`（含安全下界反例）。

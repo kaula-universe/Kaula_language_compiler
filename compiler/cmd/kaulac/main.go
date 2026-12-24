@@ -805,10 +805,12 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 		localCG.SetLocalExternalPrefixes(prefixStmts, prefixFuncs)
 	}
 	localCG.SetLocalImportReturnTypes(collectLocalPubFuncReturns(localProgram, depDir))
-	// 前端 AST 优化（if 链转跳转表）：被导入文件同样要走一遍，
+	// 前端 AST 优化（if 链转跳转表 + 保守 LICM）：被导入文件同样要走一遍，
 	// 否则本地库与主程序会拿到不同形态的代码。
 	if opt.Enabled(s.cfg.ResolveOptLevel(s.cfg.OptLevel)) {
-		opt.OptimizeProgram(localProgram, opt.DefaultOptions())
+		localOptOpts := opt.DefaultOptions()
+		localOptOpts.LICMAllowArithmetic = s.cfg.Release
+		opt.OptimizeProgram(localProgram, localOptOpts)
 	}
 	localOutput := localCG.Generate(localProgram)
 
@@ -2432,12 +2434,20 @@ func main() {
 		cg.SetLocalImportReturnTypes(localImportReturns)
 
 		// 前端 AST 优化：语义分析与 SOR/逃逸分析都已完成，此处改写 AST 是安全的。
-		// pass 只产出 codegen 已支持的节点（如 SwitchStatement），因此 codegen 无需感知优化。
+		// pass 只产出 codegen 已支持的节点（如 SwitchStatement / __auto_type 标量声明），
+		// 因此 codegen 无需感知优化。
 		// 必须早于入口 TU 生成：优化改写的是 AST，两条路径（多 TU / 单 TU）都要看到它。
 		if opt.Enabled(optLevel) {
-			optRes := opt.OptimizeProgram(program, opt.DefaultOptions())
-			if optRes.JumpTables > 0 && os.Getenv("KAULAC_VERBOSE") != "" {
-				fmt.Printf("[opt] if 链转跳转表: %d 处\n", optRes.JumpTables)
+			optOpts := opt.DefaultOptions()
+			optOpts.LICMAllowArithmetic = cfg.Release
+			optRes := opt.OptimizeProgram(program, optOpts)
+			if os.Getenv("KAULAC_VERBOSE") != "" {
+				if optRes.JumpTables > 0 {
+					fmt.Printf("[opt] if 链转跳转表: %d 处\n", optRes.JumpTables)
+				}
+				if optRes.LICMHoisted > 0 {
+					fmt.Printf("[opt] LICM 外提不变量: %d 处\n", optRes.LICMHoisted)
+				}
 			}
 		}
 

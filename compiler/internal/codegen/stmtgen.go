@@ -2209,6 +2209,11 @@ func typeDeclMaySurvive(decl *ast.VariableDeclaration, cg *CodeGenerator) bool {
 	if (base == "string" || base == "str") && cg.IsSSOOnlyStringVar(decl.Name) {
 		return false
 	}
+	// null-only 指针：全程只持有 null，从不产生 KMM 堆对象 → 无需 survivor，
+	// 避免纯类型判定把函数级 checkpoint 生命周期吊到函数出口。
+	if cg.IsNullOnlyPointerVar(decl.Name) {
+		return false
+	}
 	return cg.typeMayNeedKMM(decl.Type)
 }
 
@@ -3925,6 +3930,11 @@ func (sg *StatementGenerator) generateEarlyFreeForStmtIndex(lastUse map[string]i
 		if freed[name] {
 			continue
 		}
+		// null-only 指针：全程只持有 null，提前释放纯属死代码
+		if sg.codegen.IsNullOnlyPointerVar(name) {
+			freed[name] = true
+			continue
+		}
 		if name == excludeName {
 			continue
 		}
@@ -5288,6 +5298,11 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 			b.WriteString(" (borrowed alias) */\n")
 			continue
 		}
+		// null-only 指针：全程只持有 null，不可能指向 KMM 对象，
+		// 跳过 deepfree / survivor_free（与默认模式豁免 checkpoint 口径一致）
+		if sg.codegen.IsNullOnlyPointerVar(name) {
+			continue
+		}
 		// 基础层：必须是 C 指针类型或 String 类型（kmm_v4_alloc_auto 返回指针，String 含 ptr 字段）
 		if !sg.isPointerTyped(name) && !sg.isStringTyped(name) {
 			continue
@@ -5366,6 +5381,10 @@ func (sg *StatementGenerator) generateSurvivorFreeForScope() string {
 			b.WriteString("/* structural: skip survivor_free for ")
 			b.WriteString(name)
 			b.WriteString(" (sso-only, payload inline) */\n")
+			continue
+		}
+		// null-only 指针：全程只持有 null，不可能指向 KMM 对象 → 跳过释放
+		if sg.codegen.IsNullOnlyPointerVar(name) {
 			continue
 		}
 		// SOR 优化层：统一通过 ShouldSkipSurvivorFree 判定

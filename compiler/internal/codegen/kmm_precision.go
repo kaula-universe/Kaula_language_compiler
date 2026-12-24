@@ -21,6 +21,7 @@ package codegen
 // 所有权分析）都维持原判定。所有优化只做"证明不需要"，不做"猜测不需要"。
 
 import (
+	"reflect"
 	"fmt"
 	"strings"
 
@@ -970,4 +971,265 @@ func (cg *CodeGenerator) debugSSOOnly() string {
 		}
 	}
 	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Null-only 指针变量来源分析（默认模式 survivor 判定收紧）
+//
+// 背景：bodyHasSurvivorType 过去纯按声明类型判，循环体里 `Node* q = null`
+// 这类从不持有堆对象的指针也会逼出函数级 survivor_checkpoint + 循环级
+// mark_save/mark_restore + 函数出口 rewind，把对象生命周期吊到函数出口，
+// 峰值内存与局部性略差。
+//
+// 本分析只放行最窄的一类：局部指针变量**每次**赋值都来自 null/NULL 或
+// 另一个同样干净的变量，且从未被取地址、从未出现在嵌套函数内、不是参数/
+// 全局变量。任何其它来源（调用、alloc、&local、字段/下标、未知表达式）
+// 一律拉黑。误判方向只允许「保守多留 checkpoint」，不允许漏掉真正的堆对象。
+// ---------------------------------------------------------------------------
+
+func (cg *CodeGenerator) ScanNullOnlyPointerVars(body []ast.Statement, paramNames []string) {
+	blocked := make(map[string]bool)
+	for _, p := range paramNames {
+		blocked[p] = true
+	}
+	if cg.program != nil {
+		for _, top := range cg.program.Statements {
+			switch d := top.(type) {
+			case *ast.VariableDeclaration:
+				blocked[d.Name] = true
+			case *ast.FunctionStatement:
+				blocked[d.Name] = true
+			case *ast.StructStatement:
+				blocked[d.Name] = true
+			case *ast.ClassStatement:
+				blocked[d.Name] = true
+			case *ast.EnumStatement:
+				blocked[d.Name] = true
+			}
+		}
+	}
+
+	s := &nullPtrScan{
+		declared: make(map[string]bool),
+		scanned:  make(map[string]bool),
+		tainted:  make(map[string]bool),
+		edges:    make(map[string][]string),
+		blocked:  blocked,
+	}
+	s.stmts(body)
+	// 污点沿别名边传播至不动点：p ← q 且 q 被拉黑 ⇒ p 被拉黑
+	for changed := true; changed; {
+		changed = false
+		for name, srcs := range s.edges {
+			if s.tainted[name] {
+				continue
+			}
+			for _, src := range srcs {
+				if s.tainted[src] || !s.scanned[src] {
+					s.tainted[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	cg.nullOnlyPtrVars = make(map[string]bool)
+	for name := range s.declared {
+		if s.scanned[name] && !s.tainted[name] && !blocked[name] {
+			cg.nullOnlyPtrVars[name] = true
+		}
+	}
+}
+
+// IsNullOnlyPointerVar 返回变量是否经分析确认全程只持有 null（不产生 KMM 堆对象）。
+func (cg *CodeGenerator) IsNullOnlyPointerVar(name string) bool {
+	return cg != nil && cg.nullOnlyPtrVars != nil && cg.nullOnlyPtrVars[name]
+}
+
+type nullPtrScan struct {
+	declared map[string]bool
+	scanned  map[string]bool
+	tainted  map[string]bool
+	edges    map[string][]string
+	blocked  map[string]bool
+}
+
+func isNullIdent(e ast.Expression) bool {
+	id, ok := e.(*ast.Identifier)
+	return ok && id != nil && (id.Name == "null" || id.Name == "NULL")
+}
+
+func (s *nullPtrScan) bind(name string, val ast.Expression) {
+	if s.blocked[name] {
+		return
+	}
+	s.declared[name] = true
+	if isNullIdent(val) {
+		s.scanned[name] = true
+		return
+	}
+	if id, ok := val.(*ast.Identifier); ok && id != nil {
+		s.scanned[name] = true
+		s.edges[name] = append(s.edges[name], id.Name)
+		return
+	}
+	s.tainted[name] = true
+}
+
+func (s *nullPtrScan) stmts(list []ast.Statement) {
+	for _, stmt := range list {
+		if stmt == nil {
+			continue
+		}
+		switch st := stmt.(type) {
+		case *ast.VariableDeclaration:
+			s.bind(st.Name, st.Value)
+			s.expr(st.Value)
+			for _, m := range st.More {
+				if m != nil {
+					s.bind(m.Name, m.Value)
+					s.expr(m.Value)
+				}
+			}
+		case *ast.ExpressionStatement:
+			s.expr(st.Expression)
+		case *ast.ReturnStatement:
+			s.expr(st.Value)
+		case *ast.IfStatement:
+			s.expr(st.Condition)
+			s.stmts(st.Body)
+			s.stmts(st.Else)
+		case *ast.WhileStatement:
+			s.expr(st.Condition)
+			s.stmts(st.Body)
+		case *ast.ForInStatement:
+			s.expr(st.Iterable)
+			s.stmts(st.Body)
+		case *ast.ForStatement:
+			s.stmts([]ast.Statement{st.Init, st.Update})
+			s.expr(st.Condition)
+			s.stmts(st.Body)
+		case *ast.BlockStatement:
+			s.stmts(st.Statements)
+		case *ast.CallStatement:
+			s.expr(st.Target)
+			s.stmts(st.Body)
+		case *ast.FunctionStatement:
+			// 嵌套函数可能改写外层变量：保守拉黑其中出现的所有名字
+			s.taintAllInNestedFunc(st)
+		}
+	}
+}
+
+func (s *nullPtrScan) expr(e ast.Expression) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *ast.BinaryExpression:
+		if isAssignOp(x.Operator) {
+			if id, ok := x.Left.(*ast.Identifier); ok && id != nil {
+				s.bind(id.Name, x.Right)
+			} else {
+				s.expr(x.Left)
+			}
+		} else {
+			s.expr(x.Left)
+		}
+		s.expr(x.Right)
+	case *ast.UnaryExpression:
+		if x.Operator == "&" {
+			if id, ok := x.Right.(*ast.Identifier); ok && id != nil {
+				s.tainted[id.Name] = true
+			}
+		}
+		s.expr(x.Right)
+	case *ast.ParenExpression:
+		s.expr(x.Inner)
+	case *ast.ConditionalExpression:
+		s.expr(x.Condition)
+		s.expr(x.TrueExpr)
+		s.expr(x.FalseExpr)
+	case *ast.CallExpression:
+		s.expr(x.Function)
+		for _, a := range x.Args {
+			s.expr(a)
+		}
+	case *ast.PrefixCallExpression:
+		for _, a := range x.VarArgs {
+			s.expr(a)
+		}
+		for _, a := range x.Params {
+			s.expr(a)
+		}
+		s.stmts(x.Body)
+	case *ast.IndexExpression:
+		s.expr(x.Object)
+		s.expr(x.Index)
+	case *ast.MemberAccessExpression:
+		s.expr(x.Object)
+	case *ast.TypeCastExpression:
+		s.expr(x.Expression)
+	case *ast.ArrayLiteral:
+		for _, el := range x.Elements {
+			s.expr(el)
+		}
+	case *ast.LambdaExpression:
+		s.stmts(x.Body)
+	}
+}
+
+func (s *nullPtrScan) taintAllInNestedFunc(fn *ast.FunctionStatement) {
+	if fn == nil {
+		return
+	}
+	collectNestedFuncIdentifiers(fn, make(map[uintptr]bool), s.tainted)
+}
+
+// collectNestedFuncIdentifiers 收集嵌套函数体内出现的所有标识符名，供保守拉黑。
+func collectNestedFuncIdentifiers(node interface{}, seen map[uintptr]bool, out map[string]bool) {
+	if node == nil {
+		return
+	}
+	// 用类型开关覆盖 AST 主要语句/表达式节点；未知节点通过反射兜底扫描指针字段。
+	switch n := node.(type) {
+	case *ast.Identifier:
+		out[n.Name] = true
+		return
+	case *ast.FunctionStatement:
+		out[n.Name] = true
+		for _, p := range n.Params {
+			out[p] = true
+		}
+		collectNestedFuncIdentifiers(n.Body, seen, out)
+		return
+	case []ast.Statement:
+		for _, st := range n {
+			collectNestedFuncIdentifiers(st, seen, out)
+		}
+		return
+	}
+	v := reflect.ValueOf(node)
+	if v.Kind() != reflect.Ptr || v.IsNil() {
+		return
+	}
+	ptr := v.Pointer()
+	if seen[ptr] {
+		return
+	}
+	seen[ptr] = true
+	v = v.Elem()
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		switch f.Kind() {
+		case reflect.Interface, reflect.Ptr, reflect.Slice:
+			if !f.IsNil() {
+				collectNestedFuncIdentifiers(f.Interface(), seen, out)
+			}
+		}
+	}
 }
