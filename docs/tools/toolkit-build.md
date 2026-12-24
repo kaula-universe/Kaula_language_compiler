@@ -45,6 +45,33 @@ python toolkit_build.py --install-dir D:/kaula # 自定义输出目录
 python toolkit_build.py --clean                # 清理所有构建产物
 ```
 
+## Release LTO
+
+`--release` 构建时，脚本会先做一次端到端能力探测（编译 `-O3 -flto` 目标 → 用
+LTO 感知归档器打包 → 用同一编译器链接并运行验证），通过才启用：
+
+| 组件 | Release 编译参数 | 归档器 |
+|------|------------------|--------|
+| `std`、`runtime` | `-O3 -DNDEBUG -flto` | `gcc-ar`（gcc）/ `llvm-ar`（clang） |
+| `freestanding` | `-O3 -DNDEBUG`（**不含 `-flto`**） | 同上 |
+
+原因：kaulac 的用户代码在 Release 下带 `-flto`，而预编译的 `libkaula_std.a` /
+`libkaula_runtime.a` 原先只有 `-O2` 机器码，跨「用户代码 ↔ 运行时」无法内联
+（`kmm_v4_alloc`、`string_length` 等热点每次都是真实 call）。开启 LTO 后链接期
+可以把运行时小函数一并内联进调用点。
+
+边界与回退：
+
+- 没有 `gcc-ar`/`llvm-ar`、MSVC 工具链或探测失败时自动回退 `-O2 -DNDEBUG`，
+  不交付无法链接的库；`flags` 参与 SHA256 增量哈希，切换自动触发全量重建。
+- 归档器按编译器族匹配：`gcc` 优先 `gcc-ar`，`clang` 优先 `llvm-ar`，避免普通
+  `ar` 产生 `plugin needed to handle lto object`。
+- `freestanding` 库面向 `-nostdlib` 裸机流水线（kaulac 现场编译裸机 runtime 时
+  不保证携带相同 LTO 后端），因此强制不带 LTO 位。
+- **toolkit 与 kaulac 需使用同一 C 编译器族**：LTO 中间表示不跨 gcc/clang 后
+  端；用 gcc 构建的 LTO 静态库请配 `-cc gcc` 编译用户代码。链接端已有
+  `skipLLDForGCCLTO` 保证 gcc + `-flto` 时不启用 `ld.lld`。
+
 ## 依赖
 
 - Python 3.8+

@@ -30,6 +30,7 @@ import json
 import shutil
 import time
 import threading
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -98,7 +99,12 @@ class BuildConfig:
             self.c_standard = "gnu11"
 
         self.debug_flags = ["-g", "-O0", "-DKMM_V4_DEBUG"]
+        # Release LTO 由 configure_release_lto() 在探测到 LTO 感知归档器后启用：
+        #   - 可用：["-O3", "-DNDEBUG", "-flto"]
+        #   - 不可用（无 gcc-ar/llvm-ar 或工具链不支持）：回退 ["-O2", "-DNDEBUG"]
+        # 注意：flags 参与 .o 增量哈希，debug/release/LTO 切换会自动触发全量重建。
         self.release_flags = ["-O2", "-DNDEBUG"]
+        self.lto_enabled = False
         self.common_flags = [
             f"-std={self.c_standard}",
             "-Wall",
@@ -305,7 +311,13 @@ class ToolDetector:
         return None
 
     @staticmethod
-    def detect_archiver(is_windows):
+    def detect_archiver(is_windows, compiler=None):
+        """检测归档工具；Release LTO 要求归档器与 C 编译器同族（gcc-ar / llvm-ar）。
+
+        GCC 的 LTO 目标文件含 .gnu.lto_* 节，普通 ar 不带 LTO 插件，
+        归档后链接会报 "plugin needed to handle lto object"；llvm-ar 虽然
+        可以原样归档 GCC LTO 对象，但优先选与编译器匹配的归档器更稳妥。
+        """
         if is_windows:
             for archiver in ["llvm-lib", "lib"]:
                 try:
@@ -319,7 +331,10 @@ class ToolDetector:
             print("[-] 错误: Windows 构建需要 llvm-lib 或 lib.exe")
             return None
 
-        for ar in ["llvm-ar", "gcc-ar", "ar"]:
+        base = (compiler or "").lower()
+        is_gcc_family = base in ("gcc", "cc", "g++", "clang2gcc") or base.startswith("gcc-")
+        candidates = ["gcc-ar", "llvm-ar", "ar"] if is_gcc_family else ["llvm-ar", "gcc-ar", "ar"]
+        for ar in candidates:
             try:
                 result = subprocess.run(
                     [ar, "--version"],
@@ -331,6 +346,50 @@ class ToolDetector:
             except (subprocess.TimeoutExpired, FileNotFoundError):
                 continue
         return "ar"
+
+    @staticmethod
+    def check_release_lto(compiler, archiver, is_windows):
+        """端到端探测 Release LTO 是否可用，返回 (enabled: bool, reason: str)。
+
+        只检查工具链能力，不改全局状态。探测流程模拟 kaulac 的真实用法：
+          1) 编译一个 -O3 -flto 目标文件；
+          2) 用 LTO 感知归档器打包成 .a；
+          3) 用同一编译器把该 .a 链进可执行文件（带 -flto）并运行验证。
+        任何一步失败都安全回退到 -O2，绝不把不可链接的库交付出去。
+        """
+        if is_windows or compiler == "cl":
+            return False, "MSVC 工具链未启用 Release LTO（链接端 /LTCG 口径不一致）"
+        if archiver not in ("gcc-ar", "llvm-ar"):
+            return False, f"归档器 {archiver} 非 LTO 感知（需 gcc-ar / llvm-ar）"
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="kaula_lto_probe_") as td:
+                lib_c = Path(td) / "lib.c"
+                main_c = Path(td) / "main.c"
+                obj = Path(td) / "lib.o"
+                lib = Path(td) / "libprobe.a"
+                exe = Path(td) / "probe"
+                lib_c.write_text("int kaula_lto_probe(void) { return 42; }\n", encoding="ascii")
+                main_c.write_text("int kaula_lto_probe(void); int main(void) { return kaula_lto_probe(); }\n",
+                                  encoding="ascii")
+                c = subprocess.run([compiler, "-O3", "-flto", "-c", str(lib_c), "-o", str(obj)],
+                                   capture_output=True, **_TEXT_MODE, timeout=30)
+                if c.returncode != 0:
+                    return False, f"编译器不支持 -flto: {c.stderr.strip()[:160]}"
+                a = subprocess.run([archiver, "rcs", str(lib), str(obj)],
+                                   capture_output=True, **_TEXT_MODE, timeout=30)
+                if a.returncode != 0:
+                    return False, f"归档器无法处理 LTO 对象: {a.stderr.strip()[:160]}"
+                l = subprocess.run([compiler, "-O3", "-flto", str(main_c), str(lib), "-o", str(exe)],
+                                   capture_output=True, **_TEXT_MODE, timeout=30)
+                if l.returncode != 0:
+                    return False, f"LTO 链接探测失败: {l.stderr.strip()[:160]}"
+                r = subprocess.run([str(exe)], capture_output=True, timeout=10)
+                if r.returncode != 42:
+                    return False, "LTO 探测程序返回值异常"
+            return True, "ok"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"LTO 探测异常: {exc}"
 
     @staticmethod
     def detect_go():
@@ -613,11 +672,20 @@ class CBuilder:
 
         old_objs = list(self.obj_files)
         self.obj_files = []
-        # freestanding 库自包含：仅 -I freestanding/ 即可解析所有 "base/types.h" 等
-        freestanding_include_dirs = [str(self.config.freestanding_dir)]
-        ok, fail = self._parallel_compile(
-            sources, "编译 freestanding", include_dirs=freestanding_include_dirs
-        )
+        # freestanding 库面向 -nostdlib 裸机流水线：kaulac 现场编译裸机 runtime
+        # 时不保证携带与 toolkit 相同的 LTO 插件/后端，故即使 Release 也强制
+        # 去掉 -flto，产出普通机器码对象，避免跨工具链 LTO 链接失败。
+        # _compile_one 的增量哈希包含 self.flags，恢复后不会污染 std/runtime 缓存。
+        saved_flags = self.flags
+        self.flags = [f for f in saved_flags if f != "-flto"]
+        try:
+            # freestanding 库自包含：仅 -I freestanding/ 即可解析所有 "base/types.h" 等
+            freestanding_include_dirs = [str(self.config.freestanding_dir)]
+            ok, fail = self._parallel_compile(
+                sources, "编译 freestanding", include_dirs=freestanding_include_dirs
+            )
+        finally:
+            self.flags = saved_flags
 
         if fail > 0:
             print(f"[-] freestanding 库编译失败: {fail} 个文件")
@@ -858,12 +926,30 @@ class GoBuilder:
         return True
 
 
+def configure_release_lto(config, c_compiler, archiver, release):
+    """根据工具链能力决定是否启用 Release LTO（-O3 -flto）。
+
+    幂等：可在 build_all 之前安全调用，探测只做一次。
+    """
+    if release and c_compiler and archiver:
+        ok, reason = ToolDetector.check_release_lto(c_compiler, archiver, config.is_windows)
+        config.lto_enabled = ok
+        config.release_flags = ["-O3", "-DNDEBUG", "-flto"] if ok else ["-O2", "-DNDEBUG"]
+        if ok:
+            print(f"[+] Release LTO: 已启用 (-O3 -flto, {archiver})")
+        else:
+            print(f"[-] Release LTO: 未启用，回退 -O2（{reason}）")
+    else:
+        config.lto_enabled = False
+        config.release_flags = ["-O2", "-DNDEBUG"]
+
+
 def build_all(config, c_compiler, archiver, go_cmd, release=False):
     """构建所有组件"""
     print("=" * 60)
     print("  Kaula Toolkit 一键构建系统")
     print("=" * 60)
-    print(f"  模式: {'Release' if release else 'Debug'}")
+    print(f"  模式: {'Release (LTO)' if release and config.lto_enabled else 'Release' if release else 'Debug'}")
     print(f"  平台: {'Windows' if config.is_windows else 'macOS' if config.is_macos else 'Linux'}")
     print(f"  输出目录: {config.build_dir}")
     print("=" * 60)
@@ -1006,7 +1092,8 @@ def main():
             print("[-] 错误: 构建 C 组件需要 C 编译器")
             sys.exit(1)
 
-    archiver = ToolDetector.detect_archiver(config.is_windows) if c_compiler else None
+    archiver = ToolDetector.detect_archiver(config.is_windows, c_compiler) if c_compiler else None
+    configure_release_lto(config, c_compiler, archiver, args.release)
     go_cmd = ToolDetector.detect_go()
 
     if args.target == "all":

@@ -77,6 +77,10 @@ kaulac.exe --sor main.kl
 spectralnorm 在未启用 LTO 时为 6.92s，启用后 1.36s。
 
 - 默认开启，无需手动配置。
+- 安装模式链接的预编译 `libkaula_std.a` / `libkaula_runtime.a` 在 Release 下
+  同样以 `-O3 -flto` + `gcc-ar`/`llvm-ar` 构建（`toolkit_build.py --release`），
+  使 LTO 覆盖范围从用户多 TU 扩展到标准库与运行时；探测失败自动回退 `-O2`。
+  注意 toolkit 与 kaulac 需使用同一 C 编译器族（LTO 位不跨 gcc/clang 后端）。
 - `--no-lto`（或配置 `no_lto: true`）显式关闭：仅在自定义工具链或链接脚本与
   LTO 冲突时使用。
 - `--debug` 模式自动跳过 LTO，避免优化干扰行号调试。
