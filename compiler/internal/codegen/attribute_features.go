@@ -10,7 +10,7 @@ import (
 
 // mainShellRegex 匹配模板里包�?{{main_code}} �?main 壳，对空�?换行不敏�?
 // （CRLF、缩进差异、int main(void) 都能命中）�?
-var mainShellRegex = regexp.MustCompile(`int\s+main\s*\(\s*(?:void)?\s*\)\s*\{\s*\{\{main_code\}\}\s*return\s+0\s*;\s*\}`)
+var mainShellRegex = regexp.MustCompile(`int\s+main\s*\([^)]*\)\s*\{\s*(?:kaula_args_init\s*\([^;]*\);\s*)?\{\{main_code\}\}\s*return\s+0\s*;\s*\}`)
 
 // replaceMainShellWithRunner 用测�?runner（自�?int main）整体替换模板的 main 壳�?
 // 不能退化为只替�?{{main_code}}：那会把 runner �?#include、全局变量和函�?
@@ -139,6 +139,7 @@ func (af *AttributeFeatures) GenerateTestRunner(tests []TestFunctionInfo) string
 
 	// main 函数
 	sb.WriteString("int main(int argc, char* argv[]) {\n")
+	sb.WriteString("    kaula_args_init(argc, argv);\n")
 	sb.WriteString("    printf(\"\\nRunning Kaula tests...\\n\\n\");\n")
 	sb.WriteString("    clock_t start = clock();\n\n")
 

@@ -1,4 +1,24 @@
 {
+  "std.args": {
+    "header": "std/args/args.h",
+    "kaula_args_count": {
+      "args": [],
+      "return": "i64"
+    },
+    "kaula_args_get": {
+      "args": [
+        "i32"
+      ],
+      "return": "String"
+    },
+    "kaula_args_get_i64": {
+      "args": [
+        "i32",
+        "i64"
+      ],
+      "return": "i64"
+    }
+  },
   "std.io": {
     "header": "std/io/io.h",
     "println": {

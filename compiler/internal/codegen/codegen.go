@@ -3063,6 +3063,11 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 		allIncludes.WriteString("#ifndef string_cdata\n")
 		allIncludes.WriteString("#define string_cdata(s) ((s).ptr)\n")
 		allIncludes.WriteString("#endif\n")
+		// 用户态入口初始化 std.args 的命令行参数快照（实现位于 libkaula_std.a）。
+		// 裸机/用户态内核模式（freestanding）不链接标准库，不生成此声明。
+		if cg.config == nil || !cg.config.Freestanding {
+			allIncludes.WriteString("extern void kaula_args_init(int argc, char** argv);\n")
+		}
 	}
 
 	if cg.stdlibConfig != nil {
@@ -3616,7 +3621,7 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				resultBuilder.WriteString(cg.attributeFeat.GenerateTestRunner(testFunctions))
 				result = resultBuilder.String()
 			} else {
-				mainHeader := "\n\nint main() {\n    "
+				mainHeader := "\n\nint main(int argc, char** argv) {\n    kaula_args_init(argc, argv);\n    "
 				mainOffset = funcOffset + strings.Count(functionCode.String(), "\n") + strings.Count(mainHeader, "\n")
 				resultBuilder.WriteString(mainHeader)
 				resultBuilder.WriteString(mainCode.String())
@@ -3776,7 +3781,10 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				payload += mainCode.String()
 			}
 			mainFunc := functionCode.String()
-			idx := strings.Index(mainFunc, "int main() {")
+			idx := strings.Index(mainFunc, "int main(int argc, char** argv) {")
+			if idx < 0 {
+				idx = strings.Index(mainFunc, "int main() {")
+			}
 			if idx < 0 {
 				idx = strings.Index(mainFunc, "void main() {")
 			}

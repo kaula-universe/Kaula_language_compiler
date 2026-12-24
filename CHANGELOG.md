@@ -10,6 +10,23 @@
 
 ## [Unreleased]
 
+### Added
+- **`std.args` 命令行参数访问与入口自动捕获**：
+  - 用户态生成的 `main(int argc, char** argv)`、`#[test]` runner 入口以及无 `fn main`
+    的模板壳均在入口调用 `kaula_args_init(argc, argv)`；裸机 `kaula_main(void)`
+    与 `--boot user` 入口签名保持不变，不链接 `libkaula_std.a`。
+  - 新增 `std/args/args.{h,c}` 与 `compiler/stdlib.json` 的 `std.args` 模块登记，
+    提供 `kaula_args_count()`、`kaula_args_get(i32)`、`kaula_args_get_i64(i32, i64)`
+    三个函数。字符串返回值为拷贝（KMM 管理），不别名 `argv` 进程内存；
+    数值解析严格十进制，拒绝空白、尾随字符与 `i64` 溢出/下溢，越界与负索引
+    安全降级为空串 / fallback。
+  - 验证：`go test ./...` 全绿（新增 `args_entry_test.go` 覆盖用户态/裸机/测试
+    runner 三条入口路径）；`test/stdlib_args_test.py` 覆盖无参数、空串、SSO
+    临界、4096 字节长参数、i64 上下界、12 类非法数值与 501 参数压测，全部通过；
+    现有 `.kl` 回归样本与 `kaulac unittest` 无退化。
+  - 文档：新增 [命令行参数 (std.args)](docs/tutorials/command-line-args.md)，
+    更新教程索引、标准库使用、标准库集成统计与 [Unreleased] 记录。
+
 ### Fixed
 - **修复纯空白/注释改动仍触发全量重编译（前端缓存判等的两处漏洞）**：
   - 现象：一万行 `-release` 源码仅追加空行/注释时编译耗时约 330–450 ms

@@ -1151,7 +1151,14 @@ func (fg *FunctionGenerator) generateMainFunction(stmt *ast.FunctionStatement) s
 		//   fn kaula_main() → UserFuncCName 给出原名 kaula_main，与模板声明一致
 		funcName = "kaula_main"
 	}
-	code.WriteString("int " + funcName + "() {\n")
+	if funcName == "main" {
+		// 用户态入口接收 argc/argv，初始化 std.args 的命令行参数快照。
+		// 注意：freestanding 的 kaula_main(void) 保持原签名不变。
+		code.WriteString("int main(int argc, char** argv) {\n")
+		code.WriteString("    kaula_args_init(argc, argv);\n")
+	} else {
+		code.WriteString("int " + funcName + "() {\n")
+	}
 	fg.codegen.indent++
 
 	// Phase 3：main 的 SSO-only String / null-only 指针来源扫描（与普通函数同语义）

@@ -2,17 +2,17 @@
 
 编译器通过 `stdlib.json` 管理标准库函数签名，支持自动发现第三方库。实现位于 `internal/stdlib/` 目录。
 
-当前标准库包含 **67 个模块键**（62 个 `std.*` + 5 个 `freestanding.*`）、**1547 个已登记函数签名**，分为标准库和 freestanding 无依赖标准库两大体系：
+当前标准库包含 **68 个模块键**（63 个 `std.*` + 5 个 `freestanding.*`）、**1626 个已登记函数签名**，分为标准库和 freestanding 无依赖标准库两大体系：
 
 | 体系 | 模块键 | 函数签名 | 特点 |
 |------|--------|----------|------|
-| **std (标准库)** | 62 | 1426 | 主体功能，依赖 libc，用户态应用首选 |
+| **std (标准库)** | 63 | 1505 | 主体功能，依赖 libc，用户态应用首选 |
 | **freestanding (无依赖库)** | 5 | 121 | 零依赖，弱符号，裸机/内核/嵌入式首选 |
-| **合计** | **67** | **1547** | `std/` 下共 60 个物理目录（含未登记目录） |
+| **合计** | **68** | **1626** | `std/` 下共 59 个物理目录（含未登记目录） |
 
 > 统计口径：模块与函数签名以 `compiler/stdlib.json` 为准，运行
-> `python scripts/stdlib_stats.py` 复核。`std/` 下 60 个物理目录中，57 个目录登记了
-> 62 个 `std.*` 模块（`hash` / `container` / `testing` / `toml` / `xml` 等目录拆出
+> `python scripts/stdlib_stats.py` 复核。`std/` 下 59 个物理目录中，58 个目录登记了
+> 63 个 `std.*` 模块（`hash` / `container` / `testing` / `toml` / `xml` 等目录拆出
 > `.ext` 子模块）；`prefix` 为编译器内部模块。尚未完整登记 / 仅占位的模块
 > （logging、serialize、gui、i18n 等）现状与待办统一见
 > [已知限制清单 · §2](known-limitations.md)。
@@ -90,7 +90,7 @@ type Module struct {
 }
 ```
 
-模块示例：`std.io`、`std.math`、`std.memory`、`std.string` 等 62 个模块。
+模块示例：`std.io`、`std.args`、`std.math`、`std.memory`、`std.string` 等 63 个模块。
 
 ### freestanding 无依赖标准库（`--freestanding` 模式）
 

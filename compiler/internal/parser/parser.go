@@ -6058,6 +6058,7 @@ func (p *Parser) validateImports(program *ast.Program) {
 
 		// 标准库模块（带 std. 前缀）
 		"std.io":         true,
+		"std.args":       true,
 		"std.string":     true,
 		"std.memory":     true,
 		"std.container":  true,

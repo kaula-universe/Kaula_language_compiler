@@ -246,3 +246,25 @@ fn main() {
   返回静态字符串（零拷贝视图）；
 - **单写者假设**（与 `std.task` 的队列同级约束）：多线程请各自持有独立
   Logger；分配走 KMM，`logger_destroy` 归还（TLAB 载荷随作用域回收）。
+
+### std.args — 命令行参数
+
+入口自动捕获 `argc`/`argv`，无需手写形参。`std.args` 提供 3 个函数：
+
+| 函数 | 说明 |
+|------|------|
+| `std.args.kaula_args_count()` | 参数总数（含 `argv[0]`） |
+| `std.args.kaula_args_get(index)` | 取第 `index` 个参数（`0` 为程序名），越界返回空串 |
+| `std.args.kaula_args_get_i64(index, fallback)` | 严格十进制解析为 `i64`，无效时返回 `fallback` |
+
+```kaula
+import std.io
+import std.args
+
+fn main() {
+    i64 n = std.args.kaula_args_get_i64(1, 10)
+    std.io.println("N = ", n)
+}
+```
+
+详见[命令行参数 (std.args)](command-line-args.md)。

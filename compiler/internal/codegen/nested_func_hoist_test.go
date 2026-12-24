@@ -32,7 +32,7 @@ var wsRe = regexp.MustCompile(`[ \t]+`)
 // hasDefOutsideMain 判断 "<type> name(params) {" 形式的定义是否出现在 main 之外
 func hasDefOutsideMain(cCode, header string) bool {
 	norm := wsRe.ReplaceAllString(cCode, " ")
-	mainIdx := strings.Index(norm, "int main()")
+	mainIdx := strings.Index(norm, "int main(int argc, char** argv)")
 	defIdx := strings.Index(norm, header+" {")
 	if defIdx < 0 || mainIdx < 0 {
 		return false
@@ -61,7 +61,7 @@ func TestNestedFuncHoistedOutOfFunctionBody(t *testing.T) {
 		t.Errorf("forward declaration for nested function missing; got:\n%s", cCode)
 	}
 	// 3) main 的函数体内部不得出现函数定义
-	if idx := strings.Index(norm, "int main() {"); idx >= 0 {
+	if idx := strings.Index(norm, "int main(int argc, char** argv) {"); idx >= 0 {
 		body := norm[idx:]
 		end := matchBraceEnd(body)
 		if i := strings.Index(body[:end], "kaula_nested_main_add2(int64_t x) {"); i >= 0 {
@@ -123,7 +123,7 @@ func TestNestedFuncCaptureHoisted(t *testing.T) {
 	if defIdx < 0 {
 		t.Fatalf("capturing nested function definition not found; got:\n%s", cCode)
 	}
-	if mainIdx := strings.Index(norm, "int main()"); mainIdx < 0 || defIdx < mainIdx {
+	if mainIdx := strings.Index(norm, "int main(int argc, char** argv)"); mainIdx < 0 || defIdx < mainIdx {
 		t.Errorf("capturing nested function must be hoisted out of main's body (def@%d main@%d):\n%s",
 			defIdx, mainIdx, cCode)
 	}
@@ -137,7 +137,7 @@ func TestTopLevelFuncNotHoisted(t *testing.T) {
 	cCode := nestedFnCode(t, "fn helper(i64 x) i64 {\n    return x + 1\n}\n"+
 		"fn main() {\n    i64 v = helper(1)\n}\n")
 	norm := wsRe.ReplaceAllString(cCode, " ")
-	mainIdx := strings.Index(norm, "int main()")
+	mainIdx := strings.Index(norm, "int main(int argc, char** argv)")
 	defIdx := strings.Index(norm, "int64_t helper(int64_t x) {")
 	if defIdx < 0 || mainIdx < 0 || defIdx > mainIdx {
 		t.Errorf("top-level function must stay at file scope before main (def@%d main@%d):\n%s",
@@ -200,7 +200,7 @@ func TestNoFunctionDefinitionNestedInAnyBody(t *testing.T) {
 		"}\n"+
 		"fn main() {\n    i64 v = outer(1)\n}\n")
 	norm := wsRe.ReplaceAllString(cCode, " ")
-	mainIdx := strings.Index(norm, "int main()")
+	mainIdx := strings.Index(norm, "int main(int argc, char** argv)")
 	for _, header := range []string{
 		"int64_t outer(int64_t x)",
 		"static int64_t kaula_nested_outer_branch(int64_t y)",
