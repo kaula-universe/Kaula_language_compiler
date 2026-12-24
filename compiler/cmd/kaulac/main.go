@@ -711,24 +711,32 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 		s.reuseLog[absPath] = dst
 	}()
 
-	// AST 级复用：canonical AST 与上次快照一致则跳过语义分析与代码生成，
-	// 直接恢复该 TU 的派生产物（符号表、头文件集合、C 源）。
-	if reuse, ok := s.tuReuse[absPath]; ok && reuse.ASTHash != "" &&
-		reuse.ASTHash == cache.CanonicalASTHash(localProgram) {
-		if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" {
-			fmt.Fprintf(os.Stderr, "[FrontendCache] TU reused: %s\n", absPath)
-		}
-		s.applyTUReuse(absPath, reuse)
-		return
-	}
-
-	// 先编译该文件自身的依赖（嵌套本地 import / 路径库导入）
+	// 先编译该文件自身的依赖（嵌套本地 import / 路径库导入）。
+	// 必须在 AST 级复用之前遍历：TU 复用只跳过本 TU 的语义分析与代码生成，
+	// 不能连同它的依赖链一起跳过，否则依赖链上的定义 TU 不会进入 s.tus /
+	// s.fileHashes / s.reuseLog，链接期出现 undefined reference（且下一轮
+	// 快照的 TU 集合被截断，错误会持续放大）。
 	for _, stmt := range localProgram.Statements {
 		if importStmt, ok := stmt.(*ast.ImportStatement); ok && importStmt.IsLocal {
 			for _, nestedPath := range localImportFiles(importStmt) {
 				s.compileFile(nestedPath, filepath.Dir(absPath))
 			}
 		}
+	}
+
+	// AST 级复用：canonical AST 与上次快照一致则跳过语义分析与代码生成，
+	// 直接恢复该 TU 的派生产物（符号表、头文件集合、C 源）。
+	// 多 TU 正式构建要求复用条目带有 C 源，避免历史损坏快照的空源条目让定义消失。
+	reuse, hasReuse := s.tuReuse[absPath]
+	reuseValid := hasReuse && reuse.ASTHash != "" &&
+		reuse.ASTHash == cache.CanonicalASTHash(localProgram) &&
+		(!s.tuSplit || s.tuProbe || reuse.Source != "")
+	if reuseValid {
+		if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" {
+			fmt.Fprintf(os.Stderr, "[FrontendCache] TU reused: %s\n", absPath)
+		}
+		s.applyTUReuse(absPath, reuse)
+		return
 	}
 
 	// 收集 pub 函数名
@@ -895,6 +903,9 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 // applyTUReuse 恢复一个 AST 未变 TU 的全部派生产物。
 // 字段与 compileFile 的写入一一对应，漏项会导致跨文件符号表不一致。
 func (s *localCompileState) applyTUReuse(absPath string, r cache.TUReuseEntry) {
+	// 复用条目本身就是本 TU 的完整派生产物，必须同步写回 reuseLog：
+	// defer 会以初始化的空 Source 条目覆盖它，使下一轮快照丢失该 TU 的 C 源。
+	s.reuseLog[absPath] = r
 	for _, n := range r.PubFuncs {
 		s.pubFuncs[n] = true
 	}

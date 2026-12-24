@@ -131,6 +131,16 @@ AST 摘要只负责源码这一维，不重复维护清单。
 `pendingTUReuse` 注入 `localCompileState.tuReuse`，`compileFile` 在 parse 后核对
 canonical AST，命中即 `applyTUReuse` 跳过语义分析与代码生成。
 
+TU 复用必须守住两条不变式，否则会出现链接期 `undefined reference`：
+
+1. **依赖链照常遍历**：复用只跳过本 TU 的语义分析与代码生成，嵌套本地 import
+   必须仍由 `compileFile` 递归走完。若随复用一并跳过，链上定义 TU 不会进入
+   `s.tus` / `s.fileHashes` / `s.reuseLog`，既导致当前链接缺符号，也会让下一轮
+   快照的 TU 集合被截断、错误持续放大。
+2. **复用条目完整落盘**：`applyTUReuse` 需将复用条目写回 `reuseLog`（否则 defer
+   回填的空 `Source` 会覆盖它，下一轮快照丢失该 TU 的 C 源）；多 TU 正式构建
+   遇到 `Source` 为空的历史损坏条目时直接回退完整编译，实现自愈。
+
 ### 5.4 整程序 C 缓存按生成内容判等
 
 前端等价命中时源码文本已变（注释/空行），若整程序 `.c` 缓存仍按源文本哈希判活，
