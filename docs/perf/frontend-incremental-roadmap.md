@@ -15,35 +15,10 @@
 - 快照读取廉价元数据（上下文 / 路径 / 源哈希）先比对，再读大体积 `.c` / TU 产物校验。
 - `ComputeLinkFingerprint` 进程内 memo，消除一次编译内两次重复全目录扫描。
 - 快照 TU 产物 / 入口 C 去重写盘：JSON 只存内容哈希，源只落 `-tu/` 与独立 `.c`。
+- **B1（已落地）**：`localImportRegistry` 一次 parse 本地 import 闭包，各 `collectLocal*`
+  收集器复用同一份 AST，消除重复词法/语法解析；保留环检测、错误记录与先到先得语义。
 
 ## 待办（按预期收益排序）
-
-### B1（P0）：消除本地 import 重复 parse
-
-**现象**：同一个被导入的 `.kl` 被解析 5–6 次。`cmd/kaulac/main.go` 中以下收集器各自
-独立走一遍本地 import 依赖图，并在各自闭包内 `lexer.NewLexer + parser.Parse()` 解析每个
-导入文件：
-
-| 收集器 | 位置 | 收集内容 |
-| --- | --- | --- |
-| `collectLocalImportSymbols` | `main.go:4202` | pubFuncs / exportSet |
-| `collectLocalPubFuncReturns` | `main.go:4267` | 函数返回类型 |
-| `collectLocalAllFuncs` | `main.go:4394` | 全部函数名 |
-| `collectLocalPubVars` | `main.go:4444` | pub/export 变量名 |
-| `collectLocalPrefixDefs` | `main.go:4327` | prefix 模板 / 前缀函数 |
-| `collectLocalPubTypes` | `main.go:4500` | 导出类型信息 |
-
-**方案**：
-1. 新增 `parseLocalImportRegistry(program, inputDir) map[string]*ast.Program`：按入口的本地
-   import 闭包做一次带环检测的遍历，每个绝对路径只 parse 一次，结果按路径登记。
-2. 上述收集器改为消费这份注册表，去掉各自闭包内的 `lexer/parser` 调用；保留现有的环检测、
-   `noteLocalImportParseErrors` 报错记录与遍历顺序语义。
-3. `storeFrontendSnapshot`（`main.go:7192`）目前对非入口 TU 再 `parseKLForIncremental`
-   一遍取 AST 摘要；在注册表已保留 AST 的前提下直接复用，去掉这一遍 parse。
-
-**风险**：语义归属（哪些符号归哪个文件、裸名重导出转发）、解析报错路径必须与现状一致。
-**门槛**：收集器输出（函数 / 变量 / 类型 / 返回类型 / 前缀）在回归语料上与改造前逐键一致；
-41 文件工程冷编前端耗时显著下降。
 
 ### B2（P1）：全量 prelude 下沉为共享头文件
 

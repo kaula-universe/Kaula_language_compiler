@@ -765,12 +765,13 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 	}
 	// 本文件依赖的跨文件 pub/export 符号也注册给本地分析器
 	depDir := filepath.Dir(absPath)
-	localPubTypes := collectLocalPubTypes(localProgram, depDir)
-	localAnalyzer.SetLocalImportFuncs(collectLocalPubFuncs(localProgram, depDir))
-	localAnalyzer.SetLocalModuleFuncs(collectLocalAllFuncs(localProgram, depDir))
-	localAnalyzer.SetLocalPubVars(collectLocalPubVars(localProgram, depDir))
+	localReg := newLocalImportRegistry(localProgram, depDir)
+	localPubTypes := collectLocalPubTypes(localReg)
+	localAnalyzer.SetLocalImportFuncs(collectLocalPubFuncs(localReg))
+	localAnalyzer.SetLocalModuleFuncs(collectLocalAllFuncs(localReg))
+	localAnalyzer.SetLocalPubVars(collectLocalPubVars(localReg))
 	localAnalyzer.SetLocalPubTypes(localPubTypes)
-	prefixStmts, prefixFuncs := collectLocalPrefixDefs(localProgram, depDir)
+	prefixStmts, prefixFuncs := collectLocalPrefixDefs(localReg)
 	flushLocalImportParseErrors(s.errorCollector)
 	if len(prefixStmts) > 0 || len(prefixFuncs) > 0 {
 		localAnalyzer.SetLocalExternalPrefixes(prefixStmts, prefixFuncs)
@@ -812,7 +813,7 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 	if len(prefixStmts) > 0 || len(prefixFuncs) > 0 {
 		localCG.SetLocalExternalPrefixes(prefixStmts, prefixFuncs)
 	}
-	localCG.SetLocalImportReturnTypes(collectLocalPubFuncReturns(localProgram, depDir))
+	localCG.SetLocalImportReturnTypes(collectLocalPubFuncReturns(localReg))
 	// 前端 AST 优化（if 链转跳转表 + 保守 LICM）：被导入文件同样要走一遍，
 	// 否则本地库与主程序会拿到不同形态的代码。
 	if opt.Enabled(s.cfg.ResolveOptLevel(s.cfg.OptLevel)) {
@@ -2222,11 +2223,12 @@ func main() {
 		}
 		stage2Start := time.Now()
 
-		localPubFuncs := collectLocalPubFuncs(program, inputDir)
-		localAllFuncs := collectLocalAllFuncs(program, inputDir)
-		localPubVars := collectLocalPubVars(program, inputDir)
-		localPubTypes := collectLocalPubTypes(program, inputDir)
-		localImportReturns := collectLocalPubFuncReturns(program, inputDir)
+		localReg := newLocalImportRegistry(program, inputDir)
+		localPubFuncs := collectLocalPubFuncs(localReg)
+		localAllFuncs := collectLocalAllFuncs(localReg)
+		localPubVars := collectLocalPubVars(localReg)
+		localPubTypes := collectLocalPubTypes(localReg)
+		localImportReturns := collectLocalPubFuncReturns(localReg)
 
 		// 让语义分析知道"哪些 if 链会被前端自动折叠成跳转表"，从而抑制已无意义的
 		// "建议改用 match" 告警。只在前端优化确实会运行时注入：-O0 或
@@ -2238,7 +2240,7 @@ func main() {
 			}
 		}
 
-		localPrefixStmts, localPrefixFuncs := collectLocalPrefixDefs(program, inputDir)
+		localPrefixStmts, localPrefixFuncs := collectLocalPrefixDefs(localReg)
 
 		// 导入文件解析错误在此注入共享收集器：collectLocal* 各自独立解析被导入
 		// 文件，此前失败被静默丢弃，主文件只报 undefined_function。注入后
@@ -4179,33 +4181,19 @@ func flushLocalImportParseErrors(ec *errors.ErrorCollector) {
 	localImportParseErrs = nil
 }
 
-// collectLocalPubFuncs 扫描本地 import 的 .kl 文件，收集 pub/export 函数名
-// （在语义分析之前解析，使跨文件调用不被判为未定义）
-func collectLocalPubFuncs(program *ast.Program, inputDir string) map[string]bool {
-	pubFuncs, _ := collectLocalImportSymbols(program, inputDir)
-	return pubFuncs
+// localImportRegistry 一次性解析入口程序本地 import 闭包内的全部 .kl 文件，
+// 供各 collectLocal* 收集器复用同一份 AST，消除对同一文件的重复词法/语法分析。
+// 顺序按 DFS 前序登记，保持各收集器「先到先得」的覆盖语义。
+type localImportRegistry struct {
+	order []string                // 绝对路径，DFS 前序
+	progs map[string]*ast.Program // 绝对路径 -> 已解析 AST（不含入口本身）
 }
 
-// collectLocalExportFuncs 只收集被导入文件中标记 export 的函数名。
-// 与 pubFuncs 分开：codegen 对两者的处理不同（export 保持原名、pub 加 K_ 前缀）。
-func collectLocalExportFuncs(program *ast.Program, inputDir string) map[string]bool {
-	_, exportSet := collectLocalImportSymbols(program, inputDir)
-	return exportSet
-}
-
-// collectLocalImportSymbols 一次扫描同时得到 pubFuncs 与 exportSet。
-//
-// 两个集合在语义上不同（export 含 pub 语义但 C 侧命名保持原名），历史上
-// 只扫了 pubFuncs 而从 compileFile 里单独填 exportFuncs，导致"多 TU 下不跑
-// compileFile"的路径拿不到 export 集合——这会让跨文件 export 函数被加上
-// K_ 前缀，链接期表现为 undefined reference。合并到一处扫描避免再犯。
-func collectLocalImportSymbols(program *ast.Program, inputDir string) (pubFuncs, exportSet map[string]bool) {
-	pubFuncs = make(map[string]bool)
-	exportSet = make(map[string]bool)
-
-	// 循环 import 防护：self-import / 互 import 会造成无限递归（其余
-	// collectLocal* 助手均有 seen 表，唯独这条合并扫描路径漏了）。
-	seen := make(map[string]bool)
+// newLocalImportRegistry 遍历入口程序的本地 import 闭包，每个绝对路径只 parse 一次。
+// 解析失败的文件按既有保守策略跳过并记录诊断，收集器侧视为无该文件符号。
+func newLocalImportRegistry(program *ast.Program, inputDir string) *localImportRegistry {
+	reg := &localImportRegistry{progs: map[string]*ast.Program{}}
+	seen := map[string]bool{}
 	var visit func(p *ast.Program, dir string)
 	visit = func(p *ast.Program, dir string) {
 		for _, stmt := range p.Statements {
@@ -4239,24 +4227,53 @@ func collectLocalImportSymbols(program *ast.Program, inputDir string) (pubFuncs,
 					noteLocalImportParseErrors(localParser)
 					continue
 				}
-				for _, s := range localProgram.Statements {
-					if fn, ok := s.(*ast.FunctionStatement); ok && (fn.IsPublic || fn.IsExported) {
-						pubFuncs[fn.Name] = true
-						if fn.IsExported {
-							exportSet[fn.Name] = true
-						}
-					}
-					// export <name> 裸名导出：转发导出本文件 import 的符号（重导出）
-					if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
-						pubFuncs[exp.Name] = true
-					}
-				}
+				reg.order = append(reg.order, absPath)
+				reg.progs[absPath] = localProgram
 				visit(localProgram, filepath.Dir(absPath))
 			}
 		}
 	}
-
 	visit(program, inputDir)
+	return reg
+}
+
+// collectLocalPubFuncs 收集 pub/export 函数名（复用注册表）。
+func collectLocalPubFuncs(reg *localImportRegistry) map[string]bool {
+	pubFuncs, _ := collectLocalImportSymbols(reg)
+	return pubFuncs
+}
+
+// collectLocalExportFuncs 只收集被导入文件中标记 export 的函数名。
+// 与 pubFuncs 分开：codegen 对两者的处理不同（export 保持原名、pub 加 K_ 前缀）。
+func collectLocalExportFuncs(reg *localImportRegistry) map[string]bool {
+	_, exportSet := collectLocalImportSymbols(reg)
+	return exportSet
+}
+
+// collectLocalImportSymbols 一次扫描同时得到 pubFuncs 与 exportSet。
+//
+// 两个集合在语义上不同（export 含 pub 语义但 C 侧命名保持原名），历史上
+// 只扫了 pubFuncs 而从 compileFile 里单独填 exportFuncs，导致"多 TU 下不跑
+// compileFile"的路径拿不到 export 集合——这会让跨文件 export 函数被加上
+// K_ 前缀，链接期表现为 undefined reference。合并到一处扫描避免再犯。
+func collectLocalImportSymbols(reg *localImportRegistry) (pubFuncs, exportSet map[string]bool) {
+	pubFuncs = make(map[string]bool)
+	exportSet = make(map[string]bool)
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			if fn, ok := s.(*ast.FunctionStatement); ok && (fn.IsPublic || fn.IsExported) {
+				pubFuncs[fn.Name] = true
+				if fn.IsExported {
+					exportSet[fn.Name] = true
+				}
+			}
+			// export <name> 裸名导出：转发导出本文件 import 的符号（重导出）
+			if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
+				pubFuncs[exp.Name] = true
+			}
+		}
+	}
 	return pubFuncs, exportSet
 }
 
@@ -4264,53 +4281,16 @@ func collectLocalImportSymbols(program *ast.Program, inputDir string) (pubFuncs,
 // 函数的返回类型（函数名 -> Kaula 返回类型）。主程序的 AST 不含被导入文件
 // 的 FunctionStatement，codegen 侧 inferType 对此类调用查不到返回类型，
 // 导致 `html + kw_shell_js()` 这类 string 拼接被误判为 int 走 concat_int。
-func collectLocalPubFuncReturns(program *ast.Program, inputDir string) map[string]string {
+func collectLocalPubFuncReturns(reg *localImportRegistry) map[string]string {
 	returns := make(map[string]string)
-
-	var visit func(p *ast.Program, dir string)
-	visit = func(p *ast.Program, dir string) {
-		for _, stmt := range p.Statements {
-			imp, ok := stmt.(*ast.ImportStatement)
-			if !ok || !imp.IsLocal {
-				continue
-			}
-			for _, localPath := range localImportFiles(imp) {
-				absPath := localPath
-				if !filepath.IsAbs(absPath) {
-					if candidate := filepath.Join(dir, absPath); fileExists(candidate) {
-						absPath = candidate
-					}
-				}
-				data, err := os.ReadFile(absPath)
-				if err != nil {
-					continue
-				}
-				localLex := lexer.NewLexer(string(data))
-				localParser := parser.NewParser(localLex)
-				localParser.SetFile(absPath)
-				localParser.SetSkipMainCheck(true)
-				localParser.EnableLogging(false)
-				localProgram := localParser.Parse()
-				if localParser.HasErrors() {
-					noteLocalImportParseErrors(localParser)
-					continue
-				}
-				for _, s := range localProgram.Statements {
-					if fn, ok := s.(*ast.FunctionStatement); ok && (fn.IsPublic || fn.IsExported) && fn.ReturnType != "" {
-						returns[fn.Name] = fn.ReturnType
-					}
-					if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
-						// export <name> 导出的函数：返回类型在相邻定义中，此处跳过，
-						// 由同名 FunctionStatement 分支覆盖
-						_ = exp
-					}
-				}
-				visit(localProgram, filepath.Dir(absPath))
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			if fn, ok := s.(*ast.FunctionStatement); ok && (fn.IsPublic || fn.IsExported) && fn.ReturnType != "" {
+				returns[fn.Name] = fn.ReturnType
 			}
 		}
 	}
-
-	visit(program, inputDir)
 	return returns
 }
 
@@ -4324,172 +4304,69 @@ func collectLocalPubFuncReturns(program *ast.Program, inputDir string) map[strin
 // return 0）。这里按「最近优先」的覆盖顺序收集，由 CLI 注入两侧。
 //
 // 同名冲突按广度优先决定：先被遍历到的层级（离调用方更近）先写入，深层不覆盖。
-func collectLocalPrefixDefs(program *ast.Program, inputDir string) (map[string]*ast.PrefixStatement, map[string]*ast.FunctionStatement) {
+func collectLocalPrefixDefs(reg *localImportRegistry) (map[string]*ast.PrefixStatement, map[string]*ast.FunctionStatement) {
 	stmts := make(map[string]*ast.PrefixStatement)
 	funcs := make(map[string]*ast.FunctionStatement)
-	seen := make(map[string]bool)
-
-	var visit func(p *ast.Program, dir string)
-	visit = func(p *ast.Program, dir string) {
-		for _, stmt := range p.Statements {
-			imp, ok := stmt.(*ast.ImportStatement)
-			if !ok || !imp.IsLocal {
-				continue
-			}
-			for _, localPath := range localImportFiles(imp) {
-				absPath := localPath
-				if !filepath.IsAbs(absPath) {
-					if candidate := filepath.Join(dir, absPath); fileExists(candidate) {
-						absPath = candidate
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			switch def := s.(type) {
+			case *ast.PrefixStatement:
+				if def.Name != "" {
+					if _, exists := stmts[def.Name]; !exists {
+						stmts[def.Name] = def
 					}
 				}
-				absPath = filepath.Clean(absPath)
-				if seen[absPath] {
-					continue
-				}
-				seen[absPath] = true
-
-				data, err := os.ReadFile(absPath)
-				if err != nil {
-					continue
-				}
-				localLex := lexer.NewLexer(string(data))
-				localParser := parser.NewParser(localLex)
-				localParser.SetFile(absPath)
-				localParser.SetSkipMainCheck(true)
-				localParser.EnableLogging(false)
-				localProgram := localParser.Parse()
-				if localParser.HasErrors() {
-					noteLocalImportParseErrors(localParser)
-					continue
-				}
-				for _, s := range localProgram.Statements {
-					switch def := s.(type) {
-					case *ast.PrefixStatement:
-						if def.Name != "" {
-							if _, exists := stmts[def.Name]; !exists {
-								stmts[def.Name] = def
-							}
-						}
-					case *ast.FunctionStatement:
-						ann := def.GetAnnotation()
-						if (ann == ast.TreeAnnotationPrefix || ann == ast.TreeAnnotationPrefixTree) && def.Name != "" {
-							if _, exists := funcs[def.Name]; !exists {
-								funcs[def.Name] = def
-							}
-						}
+			case *ast.FunctionStatement:
+				ann := def.GetAnnotation()
+				if (ann == ast.TreeAnnotationPrefix || ann == ast.TreeAnnotationPrefixTree) && def.Name != "" {
+					if _, exists := funcs[def.Name]; !exists {
+						funcs[def.Name] = def
 					}
 				}
-				visit(localProgram, filepath.Dir(absPath))
 			}
 		}
 	}
-
-	visit(program, inputDir)
 	return stmts, funcs
 }
 
 // collectLocalAllFuncs 扫描本地 import 的 .kl 文件, 收集全部函数名(含非 pub)
 // 用于调用检查: 当代码调用了被 import 模块但非 pub/export 的函数时, 给"未导出"错误
-func collectLocalAllFuncs(program *ast.Program, inputDir string) map[string]bool {
+func collectLocalAllFuncs(reg *localImportRegistry) map[string]bool {
 	allFuncs := make(map[string]bool)
-
-	var visit func(p *ast.Program, dir string)
-	visit = func(p *ast.Program, dir string) {
-		for _, stmt := range p.Statements {
-			imp, ok := stmt.(*ast.ImportStatement)
-			if !ok || !imp.IsLocal {
-				continue
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			if fn, ok := s.(*ast.FunctionStatement); ok {
+				allFuncs[fn.Name] = true
 			}
-			for _, localPath := range localImportFiles(imp) {
-				absPath := localPath
-				if !filepath.IsAbs(absPath) {
-					if candidate := filepath.Join(dir, absPath); fileExists(candidate) {
-						absPath = candidate
-					}
-				}
-				data, err := os.ReadFile(absPath)
-				if err != nil {
-					continue
-				}
-				localLex := lexer.NewLexer(string(data))
-				localParser := parser.NewParser(localLex)
-				localParser.SetFile(absPath)
-				localParser.SetSkipMainCheck(true)
-				localParser.EnableLogging(false)
-				localProgram := localParser.Parse()
-				if localParser.HasErrors() {
-					noteLocalImportParseErrors(localParser)
-					continue
-				}
-				for _, s := range localProgram.Statements {
-					if fn, ok := s.(*ast.FunctionStatement); ok {
-						allFuncs[fn.Name] = true
-					}
-					if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
-						allFuncs[exp.Name] = true
-					}
-				}
-				visit(localProgram, filepath.Dir(absPath))
+			if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
+				allFuncs[exp.Name] = true
 			}
 		}
 	}
-
-	visit(program, inputDir)
 	return allFuncs
 }
 
 // collectLocalPubVars 扫描本地 import 的 .kl 文件，收集 pub/export 变量名
 // （跨文件变量引用不被判为未定义）
-func collectLocalPubVars(program *ast.Program, inputDir string) map[string]bool {
+func collectLocalPubVars(reg *localImportRegistry) map[string]bool {
 	pubVars := make(map[string]bool)
-
-	var visit func(p *ast.Program, dir string)
-	visit = func(p *ast.Program, dir string) {
-		for _, stmt := range p.Statements {
-			imp, ok := stmt.(*ast.ImportStatement)
-			if !ok || !imp.IsLocal {
-				continue
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			if vd, ok := s.(*ast.VariableDeclaration); ok && (vd.IsPublic || vd.IsExported) {
+				// 单语句多变量声明（pub i64 a = 1, b = 2）的每个声明符都导出
+				for _, d := range vd.AllDeclarators() {
+					pubVars[d.Name] = true
+				}
 			}
-			for _, localPath := range localImportFiles(imp) {
-				absPath := localPath
-				if !filepath.IsAbs(absPath) {
-					if candidate := filepath.Join(dir, absPath); fileExists(candidate) {
-						absPath = candidate
-					}
-				}
-				data, err := os.ReadFile(absPath)
-				if err != nil {
-					continue
-				}
-				localLex := lexer.NewLexer(string(data))
-				localParser := parser.NewParser(localLex)
-				localParser.SetFile(absPath)
-				localParser.SetSkipMainCheck(true)
-				localParser.EnableLogging(false)
-				localProgram := localParser.Parse()
-				if localParser.HasErrors() {
-					noteLocalImportParseErrors(localParser)
-					continue
-				}
-				for _, s := range localProgram.Statements {
-					if vd, ok := s.(*ast.VariableDeclaration); ok && (vd.IsPublic || vd.IsExported) {
-						// 单语句多变量声明（pub i64 a = 1, b = 2）的每个声明符都导出
-						for _, d := range vd.AllDeclarators() {
-							pubVars[d.Name] = true
-						}
-					}
-					// export <name> 裸名导出也可能指向变量，一并注册
-					if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
-						pubVars[exp.Name] = true
-					}
-				}
-				visit(localProgram, filepath.Dir(absPath))
+			// export <name> 裸名导出也可能指向变量，一并注册
+			if exp, ok := s.(*ast.ExportStatement); ok && exp.Name != "" {
+				pubVars[exp.Name] = true
 			}
 		}
 	}
-
-	visit(program, inputDir)
 	return pubVars
 }
 
@@ -4497,57 +4374,25 @@ func collectLocalPubVars(program *ast.Program, inputDir string) map[string]bool 
 // （class/struct/enum/interface/type 别名），供跨文件类型引用。
 // class 含完整字段与方法签名（classFieldType/memberObjectClassName 等需要），
 // struct/enum/interface/type 只需注册名称即可参与 isTypeValid / C 类型映射。
-func collectLocalPubTypes(program *ast.Program, inputDir string) map[string]*sema.LocalPubTypeInfo {
+func collectLocalPubTypes(reg *localImportRegistry) map[string]*sema.LocalPubTypeInfo {
 	types := make(map[string]*sema.LocalPubTypeInfo)
-
-	var visit func(p *ast.Program, dir string)
-	visit = func(p *ast.Program, dir string) {
-		for _, stmt := range p.Statements {
-			imp, ok := stmt.(*ast.ImportStatement)
-			if !ok || !imp.IsLocal {
-				continue
-			}
-			for _, localPath := range localImportFiles(imp) {
-				absPath := localPath
-				if !filepath.IsAbs(absPath) {
-					if candidate := filepath.Join(dir, absPath); fileExists(candidate) {
-						absPath = candidate
-					}
-				}
-				data, err := os.ReadFile(absPath)
-				if err != nil {
-					continue
-				}
-				localLex := lexer.NewLexer(string(data))
-				localParser := parser.NewParser(localLex)
-				localParser.SetFile(absPath)
-				localParser.SetSkipMainCheck(true)
-				localParser.EnableLogging(false)
-				localProgram := localParser.Parse()
-				if localParser.HasErrors() {
-					noteLocalImportParseErrors(localParser)
-					continue
-				}
-				for _, s := range localProgram.Statements {
-					switch t := s.(type) {
-					case *ast.ClassStatement:
-						types[t.Name] = &sema.LocalPubTypeInfo{Kind: "class", Class: t}
-					case *ast.StructStatement:
-						types[t.Name] = &sema.LocalPubTypeInfo{Kind: "struct"}
-					case *ast.EnumStatement:
-						types[t.Name] = &sema.LocalPubTypeInfo{Kind: "enum"}
-					case *ast.InterfaceStatement:
-						types[t.Name] = &sema.LocalPubTypeInfo{Kind: "interface"}
-					case *ast.TypeAliasStatement:
-						types[t.Name] = &sema.LocalPubTypeInfo{Kind: "type"}
-					}
-				}
-				visit(localProgram, filepath.Dir(absPath))
+	for _, abs := range reg.order {
+		localProgram := reg.progs[abs]
+		for _, s := range localProgram.Statements {
+			switch t := s.(type) {
+			case *ast.ClassStatement:
+				types[t.Name] = &sema.LocalPubTypeInfo{Kind: "class", Class: t}
+			case *ast.StructStatement:
+				types[t.Name] = &sema.LocalPubTypeInfo{Kind: "struct"}
+			case *ast.EnumStatement:
+				types[t.Name] = &sema.LocalPubTypeInfo{Kind: "enum"}
+			case *ast.InterfaceStatement:
+				types[t.Name] = &sema.LocalPubTypeInfo{Kind: "interface"}
+			case *ast.TypeAliasStatement:
+				types[t.Name] = &sema.LocalPubTypeInfo{Kind: "type"}
 			}
 		}
 	}
-
-	visit(program, inputDir)
 	return types
 }
 

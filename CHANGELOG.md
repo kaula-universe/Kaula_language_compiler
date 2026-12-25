@@ -28,6 +28,7 @@
     更新教程索引、标准库使用、标准库集成统计与 [Unreleased] 记录。
 
 ### Fixed
+- **本地 import 被重复 parse（前端冷编重复劳动）**：`collectLocalPubFuncs / AllFuncs / PubVars / PubTypes / PubFuncReturns / PrefixDefs` 等收集器各自独立遍历本地 import 闭包并重复词法/语法解析每个导入文件。新增 `localImportRegistry`：遍历闭包时按绝对路径只 parse 一次，按 DFS 前序登记 AST，全部收集器复用同一份 AST；保留既有环检测、解析错误记录与「先到先得」覆盖语义。新增注册表去重 / 符号收集用例。
 - **链接指纹重复全目录遍历 + 快照 TU 产物双份落盘（增量/冷编缓存路径固定开销）**：
   - `ComputeLinkFingerprint` 同一进程内被前端上下文指纹与整程序缓存指纹各算一遍，
     两次输入根集合完全相同；新增进程内 memo（根路径归一化排序为键），第二次直接复用
