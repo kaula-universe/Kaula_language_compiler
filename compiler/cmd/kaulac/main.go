@@ -3447,6 +3447,22 @@ func writeObjectStamp(objPath, stamp string) {
 	_ = os.WriteFile(objectStampPath(objPath), []byte(stamp), 0644)
 }
 
+// readExistingObjectNames 一次性列出目录下已存在的 .o 基名集合，供函数级对象
+// 存在性批量检查，替代对每个 frag 逐个 os.Stat（目录缺失时返回空集合，语义同 Stat 失败）。
+func readExistingObjectNames(dir string) map[string]bool {
+	names := map[string]bool{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return names
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".o") {
+			names[e.Name()] = true
+		}
+	}
+	return names
+}
+
 // bootArchArgs 返回裸机分支对模块 .o 追加的"目标相关"参数
 // （-target / -mcmodel / 架构默认特性）。
 //
@@ -6236,11 +6252,12 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 	}
 	fragObjs := make([]string, 0, len(split.Frags))
 	reused, compiled := 0, 0
+	existingObjs := readExistingObjectNames(incDir)
 	for _, frag := range split.Frags {
 		fKey := cache.HashContent([]byte(frag.Code + "\x00" + ctxKey))
 		objPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.o", frag.Name, fKey[:16]))
 		fragPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.c", frag.Name, fKey[:16]))
-		if _, err := os.Stat(objPath); err != nil {
+		if !existingObjs[filepath.Base(objPath)] {
 			fragSrc := "#include \"" + ctxHeaderPath + "\"\n\n" + frag.Code
 			if err := os.WriteFile(fragPath, []byte(fragSrc), 0o644); err != nil {
 				return err

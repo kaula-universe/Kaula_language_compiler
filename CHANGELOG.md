@@ -28,6 +28,7 @@
     更新教程索引、标准库使用、标准库集成统计与 [Unreleased] 记录。
 
 ### Fixed
+- **函数级对象存在性逐个 os.Stat（增量编译链接前开销）**：函数片段复用检查原为对每个 frag 单独 `os.Stat` 对象路径；改为编译前一次性 `ReadDir` 列出 `.o` 基名集合做成员判定，目录缺失与非对象/目录项语义保持不变。补充集合读取的单元用例。
 - **本地 import 被重复 parse（前端冷编重复劳动）**：`collectLocalPubFuncs / AllFuncs / PubVars / PubTypes / PubFuncReturns / PrefixDefs` 等收集器各自独立遍历本地 import 闭包并重复词法/语法解析每个导入文件。新增 `localImportRegistry`：遍历闭包时按绝对路径只 parse 一次，按 DFS 前序登记 AST，全部收集器复用同一份 AST；保留既有环检测、解析错误记录与「先到先得」覆盖语义。新增注册表去重 / 符号收集用例。
 - **链接指纹重复全目录遍历 + 快照 TU 产物双份落盘（增量/冷编缓存路径固定开销）**：
   - `ComputeLinkFingerprint` 同一进程内被前端上下文指纹与整程序缓存指纹各算一遍，
