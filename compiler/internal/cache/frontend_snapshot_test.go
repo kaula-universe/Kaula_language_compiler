@@ -419,3 +419,80 @@ func TestFrontendSnapshotCheapContextIsolation(t *testing.T) {
 		t.Fatal("valid snapshot should still hit alongside broken entry")
 	}
 }
+
+// 多 TU 产物源只落 -tu/ 目录，JSON 内只存哈希；回载后不内嵌源，物化目录仍能还原完整 C。
+func TestFrontendSnapshotRoundTripTUHashesNotEmbedded(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "main.kl")
+	tu := map[string]string{"a.tu.c": "/* TU A */ int a();", "b.tu.c": "/* TU B */ int b();"}
+	storeTestSnapshot(t, cm, src, "v1", "ctx-A", "fp-A", tu)
+
+	jsonEntries, err := filepath.Glob(filepath.Join(dir, "frontend", "*.json"))
+	if err != nil || len(jsonEntries) != 1 {
+		t.Fatalf("want 1 json, got %d", len(jsonEntries))
+	}
+	raw, err := os.ReadFile(jsonEntries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for want := range tu {
+		if strings.Contains(string(raw), tu[want]) {
+			t.Fatalf("TU source embedded in JSON: %q", tu[want])
+		}
+	}
+
+	hit := cm.FrontendCheck(src, []byte("v1"), "ctx-A", "fp-A")
+	if hit == nil {
+		t.Fatal("hit expected")
+	}
+	if hit.Output != "C-code-v1" {
+		t.Fatalf("entry output mismatch: %q", hit.Output)
+	}
+	if len(hit.TUFileHashes) != len(tu) {
+		t.Fatalf("want %d TU hashes, got %d", len(tu), len(hit.TUFileHashes))
+	}
+	if len(hit.TUFiles) != 0 {
+		t.Fatal("loaded snapshot must not embed TU source")
+	}
+
+	runDir := cm.MaterializeFrontendTUDir(src, []byte("v1"), hit, "ctx-A", "fp-A", hit.MainImportHashes)
+	if runDir == "" {
+		t.Fatal("materialize failed")
+	}
+	for name, want := range tu {
+		b, err := os.ReadFile(filepath.Join(runDir, name))
+		if err != nil || string(b) != want {
+			t.Fatalf("TU %s materialize mismatch", name)
+		}
+	}
+}
+
+// 残缺/被篡改的 TU 产物按未命中处理，不得回退到不完整快照。
+func TestFrontendSnapshotRejectsTamperedTU(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "main.kl")
+	tu := map[string]string{"a.tu.c": "int a();"}
+	storeTestSnapshot(t, cm, src, "v1", "ctx-A", "fp-A", tu)
+
+	frontendDir := filepath.Join(dir, "frontend")
+	entries, _ := os.ReadDir(frontendDir)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasSuffix(e.Name(), "-tu") {
+			p := filepath.Join(frontendDir, e.Name(), "a.tu.c")
+			if err := os.WriteFile(p, []byte("int tampered();"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if cm.FrontendCheck(src, []byte("v1"), "ctx-A", "fp-A") != nil {
+		t.Fatal("tampered TU artifact must be a miss")
+	}
+}

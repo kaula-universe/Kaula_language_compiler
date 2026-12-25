@@ -32,3 +32,39 @@ func TestCheckRejectsCorruptedC(t *testing.T) {
 	}
 	_ = strings.TrimSpace
 }
+
+// 同一进程内相同根集合复用 memo；清空 memo 后重算；不同根集合指纹不同。
+func TestComputeLinkFingerprintMemo(t *testing.T) {
+	fpMemoMu.Lock()
+	fpMemo = make(map[string]string)
+	fpMemoMu.Unlock()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.c"), []byte("int a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp1 := ComputeLinkFingerprint([]string{dir})
+
+	// memo 命中：即使根目录新增文件，同进程第二次计算仍返回缓存值（memo 生命周期 = 进程）。
+	if err := os.WriteFile(filepath.Join(dir, "b.c"), []byte("int b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp2 := ComputeLinkFingerprint([]string{dir})
+	if fp1 != fp2 {
+		t.Fatal("memo should return cached fingerprint for same roots")
+	}
+
+	// 清空 memo 后重算必须反映新文件。
+	fpMemoMu.Lock()
+	fpMemo = make(map[string]string)
+	fpMemoMu.Unlock()
+	fp3 := ComputeLinkFingerprint([]string{dir})
+	if fp3 == fp1 {
+		t.Fatal("fresh recompute should reflect added file")
+	}
+
+	other := t.TempDir()
+	if fp4 := ComputeLinkFingerprint([]string{other}); fp4 == fp1 {
+		t.Fatal("different roots should produce different fingerprint")
+	}
+}

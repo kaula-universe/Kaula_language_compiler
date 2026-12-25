@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -106,12 +107,42 @@ func (m *CacheManager) GetCacheKey(inputFile string) string {
 func (m *CacheManager) cCodePath(key string) string { return filepath.Join(m.dir, key+".c") }
 func (m *CacheManager) metaPath(key string) string  { return filepath.Join(m.dir, key+".meta") }
 
+// fpMemoMu / fpMemo 是同一进程内链接指纹的 memo。一次编译过程中 std/src/freestanding/
+// pkglib 等链接输入是稳定源文件，不会在编译中途被改写；而前端上下文指纹与整程序缓存
+// 指纹两次计算的输入完全相同，memo 直接复用结果，避免重复全目录递归 stat + 哈希。
+var (
+	fpMemoMu sync.Mutex
+	fpMemo   = make(map[string]string)
+)
+
+// fingerprintMemoKey 由根路径集合生成 memo 键：归一化为绝对路径并排序，与顺序无关。
+func fingerprintMemoKey(roots []string) string {
+	abs := make([]string, len(roots))
+	for i, r := range roots {
+		if a, err := filepath.Abs(r); err == nil {
+			abs[i] = a
+		} else {
+			abs[i] = r
+		}
+	}
+	sort.Strings(abs)
+	return strings.Join(abs, "\x00")
+}
+
 // ComputeLinkFingerprint 计算链接输入（标准库源、运行时源、第三方库）的指纹。
 // 对每个根递归收集所有普通文件（不按扩展名过滤，最保守），
 // 按绝对路径去重后以 (路径|大小|mtime_ns) 聚合为 SHA256。
 // 任一链接输入文件变更（新增/删除/修改/大小变化）都会改变指纹，
 // 从而让依赖 std/pkglib 源码的缓存条目失效。
 func ComputeLinkFingerprint(roots []string) string {
+	if key := fingerprintMemoKey(roots); key != "" {
+		fpMemoMu.Lock()
+		if fp, ok := fpMemo[key]; ok {
+			fpMemoMu.Unlock()
+			return fp
+		}
+		fpMemoMu.Unlock()
+	}
 	seen := make(map[string]struct{})
 	entries := make([]string, 0, 64)
 	var walk func(dir string)
@@ -158,7 +189,13 @@ func ComputeLinkFingerprint(roots []string) string {
 	}
 	sort.Strings(entries)
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\x00")))
-	return hex.EncodeToString(sum[:])
+	fp := hex.EncodeToString(sum[:])
+	if key := fingerprintMemoKey(roots); key != "" {
+		fpMemoMu.Lock()
+		fpMemo[key] = fp
+		fpMemoMu.Unlock()
+	}
+	return fp
 }
 
 // MaxLinkInputMtime 返回链接输入（std .o、pkglib .a 等）的最大修改时间。

@@ -55,9 +55,10 @@ type FrontendSnapshot struct {
 	PoolCapacity      int               `json:"pool_capacity,omitempty"`
 	MultiTU           bool              `json:"multi_tu,omitempty"`
 	EntryTUBasename   string            `json:"entry_tu_basename,omitempty"`
-	TUFiles           map[string]string `json:"tu_files,omitempty"`
-	EntrySource       string            `json:"entry_source,omitempty"`
-	ErrorCount        int               `json:"error_count,omitempty"` // 恒为 0；仅成功结果入快照
+	TUFiles           map[string]string `json:"-"`                        // 多 TU 生成 C 源（仅内存态；落盘到 -tu/ 目录，不进 JSON）
+	TUFileHashes      map[string]string `json:"tu_file_hashes,omitempty"` // 多 TU 产物名 → 内容哈希
+	EntrySource       string            `json:"-"`                        // 入口生成 C 已存独立 .c 文件，不进 JSON 重复落盘
+	ErrorCount        int               `json:"error_count,omitempty"`    // 恒为 0；仅成功结果入快照
 	SplitEligible     bool              `json:"split_eligible,omitempty"`
 	GlobalDefsBlock   string            `json:"global_defs_block,omitempty"`
 	GlobalExternBlock string            `json:"global_extern_block,omitempty"`
@@ -616,10 +617,11 @@ func (m *CacheManager) verifySnapshotContent(base string, snap *FrontendSnapshot
 		return false
 	}
 	snap.Output = string(cCode)
-	// 多 TU 的产物逐个校验，防止残缺缓存导致链接期 undefined symbol。
-	for name, src := range snap.TUFiles {
+	// 多 TU 的产物逐个按内容哈希校验，防止残缺缓存导致链接期 undefined symbol。
+	// 产物源只落在 -tu/ 目录，JSON 里只存哈希，不重复内嵌完整 C 源。
+	for name, wantHash := range snap.TUFileHashes {
 		b, err := os.ReadFile(filepath.Join(base+"-tu", name))
-		if err != nil || string(b) != src {
+		if err != nil || HashContent(b) != wantHash {
 			return false
 		}
 	}
@@ -712,10 +714,12 @@ func (m *CacheManager) FrontendStore(absPath string, data []byte, snap *Frontend
 		if err := os.MkdirAll(tuDir, 0o755); err != nil {
 			return err
 		}
+		snap.TUFileHashes = make(map[string]string, len(snap.TUFiles))
 		for name, src := range snap.TUFiles {
 			if err := writeAtomic(filepath.Join(tuDir, name), []byte(src), 0o644); err != nil {
 				return err
 			}
+			snap.TUFileHashes[name] = HashContent([]byte(src))
 		}
 	}
 	raw, err := json.Marshal(snap)
@@ -841,7 +845,7 @@ func (m *CacheManager) cleanupOrphanRunDirs(keptKeys map[string]bool) {
 // 不能直接复用快照目录：runMultiTU 会在 tuDir 下创建 obj/ 并重写 TU 源，
 // 直接复用会污染缓存并与并发构建冲突。
 func (m *CacheManager) MaterializeFrontendTUDir(absPath string, data []byte, snap *FrontendSnapshot, keyExtra, linkFingerprint string, importHashes map[string]string) string {
-	if m == nil || snap == nil || len(snap.TUFiles) == 0 {
+	if m == nil || snap == nil || len(snap.TUFileHashes) == 0 {
 		return ""
 	}
 	key := snapshotKey(keyExtra, absPath, HashContent(data), linkFingerprint, importHashes)
@@ -849,16 +853,22 @@ func (m *CacheManager) MaterializeFrontendTUDir(absPath string, data []byte, sna
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return ""
 	}
-	for name, src := range snap.TUFiles {
+	// 产物源只存快照 -tu/ 目录（JSON 内只存哈希），物化时从这里复制到运行目录。
+	srcDir := filepath.Join(m.dir, frontendDirName, key+"-tu")
+	for name, wantHash := range snap.TUFileHashes {
 		// 跳过路径穿越，防止异常缓存条目写出目录外。
 		if filepath.Base(name) != name || !strings.HasSuffix(name, ".tu.c") {
 			continue
 		}
 		p := filepath.Join(runDir, name)
-		if b, err := os.ReadFile(p); err == nil && HashContent(b) == src {
+		if b, err := os.ReadFile(p); err == nil && HashContent(b) == wantHash {
 			continue
 		}
-		if err := writeAtomic(p, []byte(src), 0o644); err != nil {
+		b, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil || HashContent(b) != wantHash {
+			return ""
+		}
+		if err := writeAtomic(p, b, 0o644); err != nil {
 			return ""
 		}
 	}
