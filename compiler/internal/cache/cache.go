@@ -345,7 +345,9 @@ func (m *CacheManager) GetStats() (int, int64, time.Time, time.Time) {
 }
 
 // Clean 清理：先删除超过 maxAge 的条目，再若总大小超过 maxSize 则按最旧优先淘汰。
+// 前端快照（frontend/ 子目录）由独立的键策略管理，一并按其分组/数量上限淘汰。
 func (m *CacheManager) Clean(maxAge time.Duration, maxSize int64) error {
+	m.CleanFrontendSnapshots()
 	entries := m.listEntries()
 	now := time.Now().UTC()
 	var survivors []cacheEntry

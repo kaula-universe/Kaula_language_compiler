@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"kaula/internal/ast"
 	"kaula/internal/lexer"
@@ -556,6 +557,18 @@ func snapshotKey(keyExtra, absPath, sourceHash, linkFingerprint string, importHa
 // FRONTEND_DIR 是前端快照的固定子目录名。
 const frontendDirName = "frontend"
 
+// frontend-run 是快照命中后物化多 TU 产物的独立运行目录（内容寻址）。
+const frontendRunDirName = "frontend-run"
+
+var (
+	// frontendSnapPerGroup 同一上下文分组（keyExtra|linkFP|path）下保留的最新快照数。
+	// 快照键混入源哈希，每次源码改动都会生成一条新条目；旧条目对当前构建不可达，
+	// 只保留最近若干份，避免缓存目录随编辑次数线性膨胀。
+	frontendSnapPerGroup = 2
+	// frontendSnapMaxTotal 全部前端快照条目数上限；超出后按最旧优先淘汰。
+	frontendSnapMaxTotal = 32
+)
+
 func (m *CacheManager) frontendEntries() []os.FileInfo {
 	if m == nil {
 		return nil
@@ -577,8 +590,11 @@ func (m *CacheManager) frontendEntries() []os.FileInfo {
 	return out
 }
 
-func (m *CacheManager) loadSnapshotMeta(path string) *FrontendSnapshot {
-	raw, err := os.ReadFile(path)
+// readSnapshotJSON 只读取并解析快照清单 JSON（不读大体积的 .c 与 -tu 产物）。
+// 残缺/半写/版本不符的条目返回 nil，由调用方按未命中处理。廉价元数据比对优先走
+// 这一层，避免为上下文/源码都不匹配的快照白读整份生成 C 与全部 TU 产物。
+func (m *CacheManager) readSnapshotJSON(jsonPath string) *FrontendSnapshot {
+	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
 		return nil
 	}
@@ -589,20 +605,25 @@ func (m *CacheManager) loadSnapshotMeta(path string) *FrontendSnapshot {
 	if snap.Version != frontendSnapshotVersion {
 		return nil
 	}
-	base := strings.TrimSuffix(path, ".json")
+	return &snap
+}
+
+// verifySnapshotContent 在廉价元数据比对通过后，读取并校验配套的 .c 与多 TU 产物。
+// 校验通过时把生成 C 填入 snap.Output；任一产物残缺/哈希不符返回 false。
+func (m *CacheManager) verifySnapshotContent(base string, snap *FrontendSnapshot) bool {
 	cCode, err := os.ReadFile(base + ".c")
 	if err != nil || snap.CHash != HashContent(cCode) {
-		return nil
+		return false
 	}
 	snap.Output = string(cCode)
 	// 多 TU 的产物逐个校验，防止残缺缓存导致链接期 undefined symbol。
 	for name, src := range snap.TUFiles {
 		b, err := os.ReadFile(filepath.Join(base+"-tu", name))
 		if err != nil || string(b) != src {
-			return nil
+			return false
 		}
 	}
-	return &snap
+	return true
 }
 
 // FrontendCheck 在 Stage 1 之前检查前端快照是否可复用（第 1 级：纯文件哈希，零 parse）。
@@ -613,19 +634,21 @@ func (m *CacheManager) FrontendCheck(absPath string, data []byte, keyExtra, cont
 		return nil
 	}
 	srcHash := HashContent(data)
+	dataLex := LexicalCanonicalHash(string(data))
 	for _, info := range m.frontendEntries() {
 		base := filepath.Join(m.dir, frontendDirName, strings.TrimSuffix(info.Name(), ".json"))
-		snap := m.loadSnapshotMeta(base + ".json")
+		snap := m.readSnapshotJSON(base + ".json")
 		if snap == nil {
 			continue
 		}
+		// 廉价元数据先比对：上下文/路径不匹配时直接跳过，避免读取大体积 C 与 TU 产物。
 		if snap.KeyExtra != keyExtra || snap.LinkFingerprint != contextFP || snap.Path != absPath {
 			continue
 		}
 		if snap.SourceHash != srcHash {
 			// 源文本不同：仅当 token 流（剥离注释/空白）与快照登记的所有 TU 一致时才快路径命中；
 			// 旧快照无 LexHash 时退回第 2/3 级 AST 探针。
-			if snap.LexHash == "" || snap.LexHash != LexicalCanonicalHash(string(data)) {
+			if snap.LexHash == "" || snap.LexHash != dataLex {
 				continue
 			}
 			lexOK := true
@@ -639,6 +662,10 @@ func (m *CacheManager) FrontendCheck(absPath string, data []byte, keyExtra, cont
 			if !lexOK {
 				continue
 			}
+		}
+		// 廉价字段通过后再读 .c / -tu 做内容指纹校验。
+		if !m.verifySnapshotContent(base, snap) {
+			continue
 		}
 		cur := make(map[string]string, len(snap.ImportHashes))
 		ok := true
@@ -695,7 +722,119 @@ func (m *CacheManager) FrontendStore(absPath string, data []byte, snap *Frontend
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(dir, key+".json"), raw, 0o644)
+	if err := writeAtomic(filepath.Join(dir, key+".json"), raw, 0o644); err != nil {
+		return err
+	}
+	// 落盘后顺手淘汰不可达的旧快照，避免缓存随连续编辑无限增长。
+	m.CleanFrontendSnapshots()
+	return nil
+}
+
+// frontendSnapRef 是一条前端快照的轻量登记信息（只读 JSON，不读大体积 C 产物）。
+type frontendSnapRef struct {
+	base  string
+	mtime time.Time
+	group string
+}
+
+// frontendSnapGroupKey 以「影响复用上下文」的维度分组快照；源码哈希/导入哈希不同
+// 但属于同一项目上下文的条目归为一组，组内按时间淘汰。
+func frontendSnapGroupKey(snap *FrontendSnapshot) string {
+	return snap.KeyExtra + "\x00" + snap.LinkFingerprint + "\x00" + snap.Path
+}
+
+// CleanFrontendSnapshots 淘汰不可达的旧前端快照：
+//  1. 同一上下文分组只保留最近 frontendSnapPerGroup 份；
+//  2. 总条目超过 frontendSnapMaxTotal 时，在分组保留集合之外按最旧优先继续淘汰；
+//  3. 配套的 .c、-tu/ 产物目录与已无对应快照的 frontend-run/ 物化目录一并删除。
+//
+// 任何残缺/半写条目都按未命中处理，不淘汰其产物（保守保留，等下一轮再校验）。
+func (m *CacheManager) CleanFrontendSnapshots() {
+	if m == nil {
+		return
+	}
+	dir := filepath.Join(m.dir, frontendDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	refs := make([]frontendSnapRef, 0, len(entries))
+	byGroup := make(map[string][]frontendSnapRef)
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		jsonPath := filepath.Join(dir, de.Name())
+		snap := m.readSnapshotJSON(jsonPath)
+		if snap == nil {
+			continue
+		}
+		info, _ := de.Info()
+		ref := frontendSnapRef{
+			base:  filepath.Join(dir, strings.TrimSuffix(de.Name(), ".json")),
+			mtime: info.ModTime(),
+			group: frontendSnapGroupKey(snap),
+		}
+		refs = append(refs, ref)
+		byGroup[ref.group] = append(byGroup[ref.group], ref)
+	}
+
+	keep := make(map[string]bool, len(refs))
+	for _, list := range byGroup {
+		sort.Slice(list, func(i, j int) bool { return list[i].mtime.After(list[j].mtime) })
+		for i := 0; i < len(list) && i < frontendSnapPerGroup; i++ {
+			keep[list[i].base] = true
+		}
+	}
+
+	// 总数超限：分组保留集合内按时间从新到旧排序，超出上限的最旧条目淘汰。
+	if len(refs) > frontendSnapMaxTotal {
+		survivors := make([]frontendSnapRef, 0, len(refs))
+		for _, r := range refs {
+			if keep[r.base] {
+				survivors = append(survivors, r)
+			}
+		}
+		sort.Slice(survivors, func(i, j int) bool { return survivors[i].mtime.After(survivors[j].mtime) })
+		for i := frontendSnapMaxTotal; i < len(survivors); i++ {
+			keep[survivors[i].base] = false
+		}
+	}
+
+	keptKeys := make(map[string]bool)
+	for _, r := range refs {
+		if keep[r.base] {
+			keptKeys[filepath.Base(r.base)] = true
+			continue
+		}
+		m.removeFrontendSnapshot(r.base)
+	}
+	m.cleanupOrphanRunDirs(keptKeys)
+}
+
+// removeFrontendSnapshot 删除一条快照的 JSON、生成 C 与配套 TU 产物目录。
+func (m *CacheManager) removeFrontendSnapshot(base string) {
+	_ = os.Remove(base + ".json")
+	_ = os.Remove(base + ".c")
+	_ = os.RemoveAll(base + "-tu")
+}
+
+// cleanupOrphanRunDirs 删除已无对应快照的 frontend-run/<key> 物化目录。
+// key 与快照文件名同源（snapshotKey 的十六进制），缺失对应快照即视为孤儿。
+func (m *CacheManager) cleanupOrphanRunDirs(keptKeys map[string]bool) {
+	runDir := filepath.Join(m.dir, frontendRunDirName)
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		if !keptKeys[de.Name()] {
+			_ = os.RemoveAll(filepath.Join(runDir, de.Name()))
+		}
+	}
 }
 
 // MaterializeFrontendTUDir 把快照中的多 TU 产物物化到独立运行目录再交给链接器。
@@ -903,7 +1042,7 @@ func (m *CacheManager) FindEquivalentSnapshot(keyExtra, contextFP, entryPath str
 	}
 	for _, info := range m.frontendEntries() {
 		base := filepath.Join(m.dir, frontendDirName, strings.TrimSuffix(info.Name(), ".json"))
-		snap := m.loadSnapshotMeta(base + ".json")
+		snap := m.readSnapshotJSON(base + ".json")
 		if snap == nil {
 			continue
 		}
@@ -914,6 +1053,9 @@ func (m *CacheManager) FindEquivalentSnapshot(keyExtra, contextFP, entryPath str
 			continue
 		}
 		if _, ok := snap.TUASTs[entryPath]; !ok {
+			continue
+		}
+		if !m.verifySnapshotContent(base, snap) {
 			continue
 		}
 		return snap

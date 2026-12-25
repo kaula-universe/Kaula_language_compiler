@@ -1,8 +1,10 @@
 package cache
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -225,5 +227,195 @@ func TestCanonicalCHashNormalizesHeaderTimestampOnly(t *testing.T) {
 	lit2 := "const char *s = \" * Generated at: 2026-12-23 13:24:36\";"
 	if CanonicalCHash(lit) == CanonicalCHash(lit2) {
 		t.Fatal("string literal content must not be normalized")
+	}
+}
+
+func storeTestSnapshot(t *testing.T, cm *CacheManager, src, data, ctx, fp string, tuFiles map[string]string) {
+	t.Helper()
+	snap := SnapshotOfProgram(testProgram(7, 0, 1), "C-code-"+data)
+	snap.TUFiles = tuFiles
+	if err := cm.FrontendStore(src, []byte(data), snap, ctx, fp, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func listFrontendSnapshots(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, "frontend"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// 同一上下文分组连续改动多次后，只保留最近 frontendSnapPerGroup 份，旧快照的
+// .c 与 -tu 产物一并删除；最新一条仍可正常命中。
+func TestFrontendSnapshotEvictionKeepsLatestPerGroup(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "main.kl")
+	for i := 1; i <= 5; i++ {
+		data := fmt.Sprintf("v%d", i)
+		tu := map[string]string{"main.kl.tu.c": "tu-code-" + data}
+		storeTestSnapshot(t, cm, src, data, "ctx-A", "fp-A", tu)
+	}
+	kept := listFrontendSnapshots(t, dir)
+	if len(kept) != frontendSnapPerGroup {
+		t.Fatalf("expected %d snapshots kept, got %d: %v", frontendSnapPerGroup, len(kept), kept)
+	}
+	hit := cm.FrontendCheck(src, []byte("v5"), "ctx-A", "fp-A")
+	if hit == nil {
+		t.Fatal("newest snapshot should still hit")
+	}
+	if hit.Output != "C-code-v5" {
+		t.Fatalf("newest C code mismatch: %q", hit.Output)
+	}
+	// 已淘汰条目的 -tu 目录必须已删除；保留条目则各自保留一份。
+	frontendDir := filepath.Join(dir, "frontend")
+	entries, err := os.ReadDir(frontendDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tuDirs int
+	for _, e := range entries {
+		if e.IsDir() && strings.HasSuffix(e.Name(), "-tu") {
+			tuDirs++
+		}
+	}
+	if tuDirs != len(kept) {
+		t.Fatalf("expected %d TU dirs for kept snapshots, got %d", len(kept), tuDirs)
+	}
+}
+
+// 全局条目数超过上限时，在分组保留集合之外按最旧优先继续淘汰。
+func TestFrontendSnapshotEvictionGlobalCap(t *testing.T) {
+	defer func() { frontendSnapPerGroup = 2; frontendSnapMaxTotal = 32 }()
+	frontendSnapPerGroup = 2
+	frontendSnapMaxTotal = 2
+
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcA := filepath.Join(dir, "a.kl")
+	srcB := filepath.Join(dir, "b.kl")
+	for i := 1; i <= 3; i++ {
+		storeTestSnapshot(t, cm, srcA, fmt.Sprintf("a%d", i), "ctx", "fp", nil)
+		storeTestSnapshot(t, cm, srcB, fmt.Sprintf("b%d", i), "ctx", "fp", nil)
+	}
+	kept := listFrontendSnapshots(t, dir)
+	if len(kept) != frontendSnapMaxTotal {
+		t.Fatalf("expected %d by global cap, got %d: %v", frontendSnapMaxTotal, len(kept), kept)
+	}
+}
+
+// 已无对应快照的 frontend-run 物化目录视为孤儿并删除；当前保留快照对应的目录保留。
+func TestFrontendSnapshotOrphanRunDirsRemoved(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "main.kl")
+	storeTestSnapshot(t, cm, src, "v1", "ctx-A", "fp-A", nil)
+	kept := listFrontendSnapshots(t, dir)
+	if len(kept) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(kept))
+	}
+	keptKey := strings.TrimSuffix(kept[0], ".json")
+	runDir := filepath.Join(dir, "frontend-run")
+	orphan := filepath.Join(runDir, "orphan-key")
+	if err := os.MkdirAll(orphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keptRun := filepath.Join(runDir, keptKey)
+	if err := os.MkdirAll(keptRun, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cm.CleanFrontendSnapshots()
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("orphan run dir should be removed")
+	}
+	if _, err := os.Stat(keptRun); err != nil {
+		t.Fatal("kept run dir should remain")
+	}
+}
+
+// 连续多轮「编辑 → 存快照」压测：快照条目数应收敛到稳定上限，不随轮次单调增长，
+// 且每轮最新快照都可命中（数据收敛、无累积膨胀）。
+func TestFrontendSnapshotStressConverges(t *testing.T) {
+	defer func() { frontendSnapPerGroup = 2; frontendSnapMaxTotal = 32 }()
+	frontendSnapPerGroup = 2
+	frontendSnapMaxTotal = 8
+
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const projects = 4
+	srcs := make([]string, projects)
+	for p := 0; p < projects; p++ {
+		srcs[p] = filepath.Join(dir, fmt.Sprintf("proj%d.kl", p))
+	}
+
+	var prevCount int
+	for round := 0; round < 40; round++ {
+		for p := 0; p < projects; p++ {
+			data := fmt.Sprintf("round-%d-proj%d", round, p)
+			storeTestSnapshot(t, cm, srcs[p], data, "ctx", "fp", nil)
+		}
+		count := len(listFrontendSnapshots(t, dir))
+		if count > frontendSnapMaxTotal {
+			t.Fatalf("round %d: snapshot count %d exceeds cap %d", round, count, frontendSnapMaxTotal)
+		}
+		if round >= 20 && prevCount != 0 && count > prevCount {
+			t.Fatalf("round %d: snapshot count grew %d -> %d after convergence", round, prevCount, count)
+		}
+		prevCount = count
+	}
+	// 最后一轮每个项目的最新快照必须仍可命中。
+	for p := 0; p < projects; p++ {
+		data := fmt.Sprintf("round-39-proj%d", p)
+		hit := cm.FrontendCheck(srcs[p], []byte(data), "ctx", "fp")
+		if hit == nil {
+			t.Fatalf("project %d final snapshot should hit", p)
+		}
+		if hit.Output != "C-code-"+data {
+			t.Fatalf("project %d final C mismatch: %q", p, hit.Output)
+		}
+	}
+}
+func TestFrontendSnapshotCheapContextIsolation(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := NewCacheManager(dir, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "main.kl")
+	storeTestSnapshot(t, cm, src, "v1", "ctx-A", "fp-A", nil)
+	if cm.FrontendCheck(src, []byte("v1"), "ctx-B", "fp-A") != nil {
+		t.Fatal("keyExtra change must invalidate snapshot")
+	}
+	if cm.FrontendCheck(src, []byte("v1"), "ctx-A", "fp-B") != nil {
+		t.Fatal("link fingerprint change must invalidate snapshot")
+	}
+	// 直接放一条残缺 JSON，不应被当作命中。
+	if err := os.WriteFile(filepath.Join(dir, "frontend", "broken.json"), []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cm.FrontendCheck(src, []byte("v1"), "ctx-A", "fp-A") == nil {
+		t.Fatal("valid snapshot should still hit alongside broken entry")
 	}
 }
