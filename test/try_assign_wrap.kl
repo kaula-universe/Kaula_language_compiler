@@ -1,0 +1,23 @@
+import std.io
+import std.error
+
+// L3：`?wrap` 给 Err 加上下文，形成可打印的错误链。
+enum R { Ok(i64), Err(Error*) }
+
+fn fail() -> R {
+    return R.Err(std.error.error_create(8, 101, "inner failure", "try_assign_wrap.kl", 1))
+}
+
+fn run() -> R {
+    v := fail() ?wrap("outer context")
+    return R.Ok(v + 1)
+}
+
+fn main() {
+    R r = run()
+    match r {
+        Ok(v) => std.io.println("unexpected ok ", v),
+        Err(e) => std.error.error_print_chain(e),
+        _ => std.io.println("impossible")
+    }
+}

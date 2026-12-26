@@ -1,0 +1,36 @@
+import std.io
+
+// L4：源 Result 的 Err(i64) 经 from_i64 归一为目标 Result 的 Err(i32)。
+enum R1 { Ok(i64), Err(i64) }
+enum R2 { Ok(i64), Err(i32) }
+
+fn low(ok: bool) -> R1 {
+    if ok {
+        return R1.Ok(42)
+    }
+    return R1.Err(-7)
+}
+
+fn from_i64(e: i64) -> i32 {
+    return 99 + e - e
+}
+
+fn high(ok: bool) -> R2 {
+    v := low(ok)
+    return R2.Ok(v)
+}
+
+fn main() {
+    R2 ok = high(true)
+    match ok {
+        Ok(v) => std.io.println("ok ", v),
+        Err(e) => std.io.println("unexpected err ", e),
+        _ => std.io.println("impossible")
+    }
+    R2 bad = high(false)
+    match bad {
+        Ok(v) => std.io.println("unexpected ok ", v),
+        Err(e) => std.io.println("converted err ", e),
+        _ => std.io.println("impossible")
+    }
+}

@@ -1,0 +1,31 @@
+// read_key.kl —— std.io.read_key 非阻塞按键读取回归语料。
+//
+// 守护点：
+//   1. read_key 在无输入（管道/EOF/无按键终端）时必须立即返回 0，不能阻塞；
+//   2. 返回值必须落在 i32 的合法字节区间（0..255），不能是 EOF 的 -1；
+//   3. 连续调用必须稳定（stdio 的 EOF 粘滞问题不得复现）。
+//
+// 交互式按键本身无法在自动化语料里断言，这里验证「无输入路径」的契约；
+// 真实按键路径由 kaulac arcade 的 PTY 集成测试覆盖。
+
+import std.io
+
+fn main() {
+    i32 zero = std.io.read_key()
+    if (zero != 0) {
+        std.io.println("FAIL read_key 无输入时应返回 0, 实际 ", zero)
+        return
+    }
+    for i in range(3) {
+        i32 k = std.io.read_key()
+        if (k < 0 || k > 255) {
+            std.io.println("FAIL read_key 第 ", i, " 次返回值越界: ", k)
+            return
+        }
+        if (k != 0) {
+            std.io.println("FAIL read_key 第 ", i, " 次在无输入时返回 ", k)
+            return
+        }
+    }
+    std.io.println("PASS read_key non-blocking contract")
+}

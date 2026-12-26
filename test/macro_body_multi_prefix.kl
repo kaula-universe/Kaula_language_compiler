@@ -1,0 +1,13 @@
+// 宏回归：$body 块内多个 @宏 调用全部生效（修复前第二个 @ 丢失前缀，报 undefined_function）
+// 预期输出：[box] [A] first [B] second [/box]
+import std.io
+prefix Box { std.io.println("[box]"); $body; std.io.println("[/box]") }
+prefix A   { $aa; std.io.println("[A] ", $aa) }
+prefix B   { $bb; std.io.println("[B] ", $bb) }
+
+fn main() {
+    @Box {
+        @A(aa = "first")
+        @B(bb = "second")
+    }
+}

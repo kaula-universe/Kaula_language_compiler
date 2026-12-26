@@ -1,0 +1,10 @@
+// kaulac:expect-fail pointer_index_out_of_bounds
+// 有界指针负向语料：V5 分配器 kmm5_alloc（单参 size）同样参与编译期边界
+// 验证。kmm5_alloc(16) = 16 字节 = 4 个 i32，p[5] 越界。此前 sema 的
+// malloc-like 名单缺 kmm5 系，release 漏检。
+import std.memory
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm5_alloc(16))
+    p[5] = 1
+}

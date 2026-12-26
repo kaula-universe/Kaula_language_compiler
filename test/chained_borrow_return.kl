@@ -1,0 +1,70 @@
+# 回归：跨函数返回值借用传播（调用链）+ 真实分配 return 保守性。
+#
+# 缺陷现场：`u8* r = fn(...)` 中，若 fn 返回"指向已有内存的借用指针"（指针算术 /
+# 取址 / 成员访问 / 索引派生，或透传此类值），调用点结果 r 之前被误判为
+# BumpPool 分配 + survivor_free，释放掉指向 arena 内部的借用视图。
+#
+# 修复：SOR 迭代到不动点，识别所有"返回借用指针"的本地函数，并沿调用链传播——
+#   fnA return fnB(...) 且 fnB 返回借用 → fnA 也返回借用。
+#   调用点结果据此标记 Stack+None（不分配不释放）。
+#
+# 本用例：
+#   [正例] 三层调用链 top_ptr -> mid_ptr -> base_ptr，base_ptr 是指针算术派生，
+#           top_ptr 结果 r 必须标记借用，读取偏移 8 处字节值必须完好（42）。
+#   [负例] make_ptr 返回真实堆分配（非借用），必须仍走 promote + survivor_free，
+#          绝不能被误标记为借用（否则悬垂/泄漏）。
+
+import std.io
+import std.memory
+
+struct Bump {
+    base: u8*
+    offset: i64
+    capacity: i64
+}
+
+// 底层：指针算术派生，返回借用
+fn base_ptr(Bump* b, i64 n) u8* {
+    return as<u8*>(as<i64>(b.base) + n)
+}
+
+// 中层：调用链传播（return 底层借用函数的结果）
+fn mid_ptr(Bump* b, i64 n) u8* {
+    u8* tmp = base_ptr(b, n)
+    return tmp
+}
+
+// 顶层：再包一层（跨多层调用链）
+fn top_ptr(Bump* b, i64 n) u8* {
+    return mid_ptr(b, n)
+}
+
+// 负例：返回真实堆分配，不得被误判为借用
+fn make_ptr() u8* {
+    u8* p = as<u8*>(std.memory.kmm_v4_malloc(64))
+    p[0] = 7
+    return p
+}
+
+fn main() -> i32 {
+    u8* buf = as<u8*>(std.memory.kmm_v4_global_alloc(64))
+    buf[8] = 42
+    Bump b
+    b.base = buf
+    b.offset = 0
+    b.capacity = 64
+
+    u8* r = top_ptr(&b, 8)
+    u8* owned = make_ptr()
+
+    if buf[8] != 42 || r[0] != 42 {
+        std.io.println("FAIL chained borrow freed: buf[8]=", buf[8], " r[0]=", r[0])
+        return 1
+    }
+    if owned[0] != 7 {
+        std.io.println("FAIL owned return broken: owned[0]=", owned[0])
+        return 1
+    }
+    std.io.println("chained borrow OK: buf[8]=", buf[8], " r[0]=", r[0], " owned[0]=", owned[0])
+    return 0
+}

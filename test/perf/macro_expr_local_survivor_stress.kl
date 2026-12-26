@@ -1,0 +1,55 @@
+# 表达式级结构宏在循环里反复展开：验证局部变量回收位置正确、survivor 段收敛。
+#
+# 每轮表达式宏分配两类对象：
+#   - 返回值 p：逃逸给调用方局部 a，由调用方作用域回收；
+#   - 非逃逸 q：必须在语句表达式内部回收，否则随迭代次数线性泄漏。
+# 因此 survivor 使用量的水位不应随轮数增长。
+
+import std.io
+import std.memory
+
+#[prefix]
+fn Pair(n: i64) -> i32* {
+    i32* q = as<i32*>(std.memory.kmm_v4_calloc($n, 4))
+    i32* p = as<i32*>(std.memory.kmm_v4_calloc($n, 4))
+    q[0] = 3
+    p[0] = 5
+    p
+}
+
+fn check(bool cond, string label) {
+    if !cond {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn work(i64 n) i64 {
+    i64 i = 0
+    i64 acc = 0
+    while i < n {
+        i32* a = @Pair(n = 16)
+        acc += a[0]
+        i += 1
+    }
+    return acc
+}
+
+fn main() {
+    i64 n = 2000
+    i64 rounds = 30
+
+    i64 first = work(n)
+    check(first == n * 5, "macro expr result correct")
+    i64 after1 = std.memory.kmm_v4_total_usage()
+
+    i64 r = 1
+    while r < rounds {
+        work(n)
+        r += 1
+    }
+    i64 afterN = std.memory.kmm_v4_total_usage()
+
+    i64 growth = afterN - after1
+    std.io.println("[macro_expr_stress] after1=", after1, " afterN=", afterN, " growth=", growth)
+    check(growth < 65536, "macro expr survivor watermark does not grow with rounds")
+}

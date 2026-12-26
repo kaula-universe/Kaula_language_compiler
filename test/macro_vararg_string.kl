@@ -1,0 +1,13 @@
+// 宏回归：变参 $( $item ),* 传字符串实参（修复前被强转 int64_t，C 层报 operand of type String）
+// 预期输出：<prices> + 三行 <price> ... </price> + </prices>
+import std.io
+prefix prices {
+    $( $item ),*
+    std.io.println("<prices>")
+    $( std.io.println("<price>", $item, "</price>") ),*
+    std.io.println("</prices>")
+}
+
+fn main() {
+    @prices("苹果", "香蕉", "橙子")
+}

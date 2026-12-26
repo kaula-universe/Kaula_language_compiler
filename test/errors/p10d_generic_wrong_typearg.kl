@@ -1,0 +1,21 @@
+// kaulac:expect-fail arg_type_mismatch
+// 泛型嵌套类型替换负向语料：调用点显式类型实参错误时必须照旧拦截。
+// swap<string>(Pair<i32>) 的形参替换成 Pair<string>，与实参 Pair<i32> 不匹配。
+struct Pair<T> {
+    first: T,
+    second: T
+}
+
+fn swap<T>(p: Pair<T>) Pair<T> {
+    T tmp = p.first
+    p.first = p.second
+    p.second = tmp
+    return p
+}
+
+fn main() {
+    Pair<i32> p
+    p.first = 1
+    p.second = 2
+    p = swap<string>(p)
+}

@@ -1,0 +1,27 @@
+// pointer_roundtrip_clean.kl — 指针→整数→指针 纯传播（无算术）round-trip
+//
+// 无算术的 as<i64>(p) → as<i32*>(addr) 不应报 pointer_int_roundtrip，
+// 且 extent 应恢复：后续经 q 读写仍正确、越界仍受护栏保护。
+// 注意：带算术偏移（as<i64>(p)+N）的逃逸由负向用例
+// test/errors/p11_pointer_int_roundtrip.kl 锁定。
+import std.io
+import std.memory
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))
+    p[0] = 42
+    p[1] = 7
+
+    i64 addr = as<i64>(p)
+    i32* q = as<i32*>(addr)
+
+    if q[0] != 42 {
+        std.io.println("FAIL roundtrip q[0]")
+        return
+    }
+    if q[1] != 7 {
+        std.io.println("FAIL roundtrip q[1]")
+        return
+    }
+    std.io.println("ROUNDTRIP-CLEAN-OK")
+}
