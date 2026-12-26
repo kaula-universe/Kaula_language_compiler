@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "current_minor": "1.1",
+  "current_minor": "1.2",
   "description": "Kaula 版本号减法基准归档。每个 minor 拥有自己的 base_total：v<minor>.N 的 N = 仓库总提交数(git rev-list --count HEAD) − 该 minor 的 base_total；minor 切换时 N 重新从 1 计数，每个 minor 的第 1 个提交 N=1（不是 0）。本文件是版本基准的唯一权威来源，不依赖 git tag。",
   "versions": [
     {
@@ -13,6 +13,11 @@
       "minor": "1.1",
       "base_total": 440,
       "cut_date": "2026-10-05"
+    },
+    {
+      "minor": "1.2",
+      "base_total": 999,
+      "cut_date": "2026-12-26"
     }
   ]
 }

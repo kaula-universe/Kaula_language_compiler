@@ -2,13 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
-> 说明：v1.1 系列的首个发布版本号为 **v1.1.1**。仓库历史中不存在、也不会存在 `v1.1.0`
-> （版本基准归档于 `scripts/version_history.json`，每个 minor 各自持有 base_total，
-> 不打 tag）。后续 v1.1 修补按 v1.1.N 递增。自 v1.2 起，minor 切换时 PATCH 重新从 1
-> 计数（v1.2 首版为 v1.2.1）。CONC = Continuation-Oriented Native Co-runtime；
+> 说明：v1.1 系列的首个发布版本号为 **v1.1.1**，最后一个为 **v1.1.559**（总提交 999）。
+> 仓库历史中不存在、也不会存在任何 `v<minor>.0`（版本基准归档于
+> `scripts/version_history.json`，每个 minor 各自持有 base_total，不打 tag）。
+> v1.2 归档基准 `base_total = 999`，切版提交（总提交 1000）为 **v1.2.1**，
+> minor 切换时 PATCH 重新从 1 计数。CONC = Continuation-Oriented Native Co-runtime；
 > KMM 当前为 v4。
 
 ## [Unreleased]
+
+### Changed
+- **v1.2 切版（minor 归档 + 严格减法）**：`python scripts/version.py --cut-minor 1.2`
+  将 v1.1 最后一个提交的总提交数 999 归档为 v1.2 的 `base_total`，`current_minor`
+  切至 `1.2`；切版提交 `PATCH = 1000 − 999 = 1` → **v1.2.1**。v1.1 历史版本号
+  全部保持不变，文档 `docs/tools/versioning.md` 同步更新；沿用 v1.1 流程，
+  不自动打 tag、不发 Release。
 
 ### Added
 - **`std.args` 命令行参数访问与入口自动捕获**：

@@ -6,7 +6,7 @@ Kaula 使用双版本号系统：发布版本 + 快照版本。
 
 | 类型 | 格式 | 示例 |
 |------|------|------|
-| **发布版本** | `v<MAJOR>.<MINOR>.<PATCH>` | `v1.1.1` |
+| **发布版本** | `v<MAJOR>.<MINOR>.<PATCH>` | `v1.2.1` |
 | **快照版本** | `YY.M.DD-branch-hash` | `26.10.5-master-8717dec` |
 
 ## 发布版本：minor 归档 + 严格减法（方案 A）
@@ -32,7 +32,7 @@ PATCH = 仓库总提交数(git rev-list --count HEAD) − 当前 minor 的归档
 minor 升级是**人工决策**，不会自动发生。在“切版提交”创建**之前**运行：
 
 ```bash
-python scripts/version.py --cut-minor 1.1
+python scripts/version.py --cut-minor 1.2
 ```
 
 该命令：
@@ -43,19 +43,23 @@ python scripts/version.py --cut-minor 1.1
 **示例（v1.0 → v1.1）**：v1.0 归档提交总数 440（`base_total = 440`）；切版提交总提交
 441，`PATCH = 441 − 440 = 1` → **v1.1.1**。
 
-**未来 v1.2**：假设 v1.1 最后一个提交总提交数为 N，`--cut-minor 1.2` 记录
-`base_total = N`；切版提交总提交 N+1，`PATCH = (N+1) − N = 1` → **v1.2.1**。
+**示例（v1.1 → v1.2）**：v1.1 最后一个提交总提交数 999（对应 **v1.1.559**），
+`--cut-minor 1.2` 记录 `base_total = 999`；切版提交总提交 1000，
+`PATCH = 1000 − 999 = 1` → **v1.2.1**。
 
-### v1.0 历史
+### v1.0 / v1.1 归档历史
 
 v1.0 归档的提交总数为 `440`。v1.1 与其共用同一基准（切版发生在 v1.0 结束后），
-因此现有 v1.1.x 版本号不变。v1.0 历史与现有 tag（`v1.0.185/194/195`，位于
-develop/feat 分支、并非 master 祖先）**一律保持不变，不得改动或删除**。
+因此现有 v1.1.x 版本号不变；v1.1 最后一个提交总提交数为 `999`（**v1.1.559**），
+`--cut-minor 1.2` 将其归档为 v1.2 的 `base_total = 999`，后续 v1.2 从 `v1.2.1`
+重新计数，v1.1 历史版本号**全部保持不变**。v1.0 历史与现有 tag
+（`v1.0.185/194/195`，位于 develop/feat 分支、并非 master 祖先）**一律保持不变，
+不得改动或删除**。
 
 ### 不自动打 tag
 
 `.github/workflows/auto-tag.yml` 已由“push master 自动打 tag”改为**手动触发**
-（`workflow_dispatch`）。v1.1 只推进到可发布状态：**不打 tag、不发 Release**；
+（`workflow_dispatch`）。v1.2 只推进到可发布状态：**不打 tag、不发 Release**；
 需要发布时再人工触发或手工打 tag。
 
 ## CI 中的版本号来源：构建生成的版本文件
@@ -73,7 +77,7 @@ python scripts/version.py --snapshot --from-file  # 从版本文件读取 → 26
 
 减法基准需要真实的 `git rev-list --count HEAD`。CI 默认 `actions/checkout` 是
 **浅克隆（fetch-depth: 1）**，此时提交数恒为 1，`PATCH = 1 − 440 < 0` 被钳位为 0，
-算出的版本号会**静默退化成 `v1.1.0`**（v1.1 系列根本不存在 `.0`）。
+算出的版本号会**静默退化成 `v<minor>.0`**（任何 minor 系列都不存在 `.0`）。
 这正是历史上 Release 标题出现「Kaula」（版本号为空）的原因。
 
 ### 四重防护
@@ -199,7 +203,7 @@ python scripts/version.py --release --from-file    # v1.1.1
 python scripts/version.py --snapshot --from-file   # 26.10.5-master-8717dec
 
 # 归档旧 minor 基准并切换 minor（切版提交之前运行）
-python scripts/version.py --cut-minor 1.1
+python scripts/version.py --cut-minor 1.2
 
 # 刷新 compiler/version.json（构建时通常自动执行）
 python scripts/version.py --update
