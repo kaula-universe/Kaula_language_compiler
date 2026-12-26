@@ -37,6 +37,13 @@ func TestImplicitStdModuleDeps(t *testing.T) {
 			src:    "struct P {\n    x: i64\n}\n\nfn main() {\n    auto s = type_name(P)\n    println(s)\n}\n",
 			module: "std.string",
 		},
+		{
+			// 托管入口 main 无条件捕获 argc/argv 并调用 kaula_args_init；
+			// 即便源码不读命令行参数，也必须挂上 args.c，否则链接期 undefined reference。
+			name:   "entry argv capture -> std.args",
+			src:    "fn main() {}\n",
+			module: "std.args",
+		},
 	}
 
 	for _, tc := range cases {

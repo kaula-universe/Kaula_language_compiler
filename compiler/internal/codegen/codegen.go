@@ -2905,6 +2905,9 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 		{"string_substring(", "std.string"},
 		{"println(", "std.io"},
 		{"println_multi(", "std.io"},
+		// 托管入口 main 无条件捕获 argc/argv 并调用 kaula_args_init；
+		// 未显式 import std.args 时也必须挂上 args.c，否则链接期 undefined reference。
+		{"kaula_args_init(", "std.args"},
 	}
 	emitted := functionCode.String() + mainCode.String()
 	for _, dep := range implicitDeps {
