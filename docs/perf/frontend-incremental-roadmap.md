@@ -17,6 +17,9 @@
 - 快照 TU 产物 / 入口 C 去重写盘：JSON 只存内容哈希，源只落 `-tu/` 与独立 `.c`。
 - **B1（已落地）**：`localImportRegistry` 一次 parse 本地 import 闭包，各 `collectLocal*`
   收集器复用同一份 AST，消除重复词法/语法解析；保留环检测、错误记录与先到先得语义。
+- **增量探测去重（已落地）**：多 TU 下以源文件内容哈希跳过未变 TU 的 probe / 快照写入重复
+  parse，probe 阶段仅复用 `ProbeCaptured` 的 TU 复用条目，并缓存进程内 import 环境模块集合；
+  详见 `docs/incremental-cache.md` §5.9。
 
 ## 待办（按预期收益排序）
 

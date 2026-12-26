@@ -245,12 +245,22 @@ func precompileLocalImportsWithHeader(program *ast.Program, inputDir string, std
 	// 入口 TU 靠 localImportCode 前置，定义 TU 靠 TUHeaderStubs 前置。
 	// 探针不收集时，正式构建拿到的 headers 仍是空，库 TU 编译通过、链接期 undefined。
 	state.collectHeaders = collectHeaders
-	// AST 增量探测得出的可复用 TU：仅正式构建（有全量接口段）启用，
-	// probe 阶段 headerBlock 为空，不复用以保证泛型归属判定走完整流程。
-	if headerBlock != "" && len(pendingTUReuse) > 0 &&
-		(pendingTUBaseline == nil || pendingTUBaseline.TUHeaderBlock == "" ||
+	// AST 增量探测得出的可复用 TU：正式构建须复核全量接口段未变；
+	// probe 阶段（headerBlock 为空）仅复用已采集 ProbeGenericDefs 的条目。
+	if len(pendingTUReuse) > 0 &&
+		(headerBlock == "" ||
+			pendingTUBaseline == nil || pendingTUBaseline.TUHeaderBlock == "" ||
 			pendingTUBaseline.TUHeaderBlock == cache.HashContent([]byte(headerBlock))) {
-		state.tuReuse = pendingTUReuse
+		if headerBlock == "" {
+			state.tuReuse = make(map[string]cache.TUReuseEntry, len(pendingTUReuse))
+			for p, e := range pendingTUReuse {
+				if e.ProbeCaptured {
+					state.tuReuse[p] = e
+				}
+			}
+		} else {
+			state.tuReuse = pendingTUReuse
+		}
 	}
 
 	var localFiles []string
@@ -426,6 +436,16 @@ func buildGenericOwnerIndex(program *ast.Program, inputDir string, stdlibConfig 
 	pr := newLocalCompileState(cfg, stdlibConfig, errorCollector)
 	pr.tuSplit = true
 	pr.tuProbe = true
+	// AST 增量探测已确认可复用的 TU：probe 阶段只复用采集过 ProbeGenericDefs
+	// 的条目，避免旧快照缺少实例清单导致泛型归属丢失。
+	if len(pendingTUReuse) > 0 {
+		pr.tuReuse = make(map[string]cache.TUReuseEntry, len(pendingTUReuse))
+		for p, e := range pendingTUReuse {
+			if e.ProbeCaptured {
+				pr.tuReuse[p] = e
+			}
+		}
+	}
 	// 被导入文件的 std 头文件在这里收集（第 1 遍），传给第 2 次 precompile
 	pr.collectHeaders = true
 	for _, p := range localFiles {
@@ -697,6 +717,8 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 			dst.Prelude = lastTUProduced.Prelude
 			dst.Header = lastTUProduced.Header
 			dst.GenericDefs = lastTUProduced.GenericDefs
+			dst.ProbeGenericDefs = append([]string{}, lastTUProduced.GenericDefs...)
+			dst.ProbeCaptured = true
 			dst.UsedModules = lastTUProduced.UsedModules
 		}
 		if dst.AllCode == "" && lastAllCode != "" {
@@ -863,6 +885,10 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 			 * 每个文件自己在返回时落盘，天然一一对应。
 			 */
 			s.tuProbeByPath[absPath] = append(s.tuProbeByPath[absPath], art.GenericDefs...)
+			pe := s.reuseLog[absPath]
+			pe.ProbeGenericDefs = append([]string{}, art.GenericDefs...)
+			pe.ProbeCaptured = true
+			s.reuseLog[absPath] = pe
 			for fn := range s.definedGenerics {
 				if prev, ok := s.probeGenericsByPath[fn]; !ok || absPath < prev {
 					s.probeGenericsByPath[fn] = absPath
@@ -915,6 +941,11 @@ func (s *localCompileState) applyTUReuse(absPath string, r cache.TUReuseEntry) {
 	}
 	for _, n := range r.DefinedGenerics {
 		s.definedGenerics[n] = true
+		if s.tuProbe {
+			if prev, ok := s.probeGenericsByPath[n]; !ok || absPath < prev {
+				s.probeGenericsByPath[n] = absPath
+			}
+		}
 	}
 	for _, n := range r.ProbeGenerics {
 		s.tuGenerics[n] = true
@@ -1196,6 +1227,7 @@ var compilerValueFlags = map[string]bool{
 }
 
 func main() {
+	parser.EnableImportEnvCache()
 	// kaulac arcade：长编译小游戏（list/install/play/...）。
 	// 必须在所有子命令与 flag 预扫描之前拦截。
 	if len(os.Args) > 1 && os.Args[1] == "arcade" {
@@ -7084,29 +7116,54 @@ func storeFrontendSnapshot(cm *cache.CacheManager, absPath string, data []byte,
 	snap.TUDecls = make(map[string][]cache.DeclDigest, len(allKLFiles))
 	snap.TUDeps = make(map[string][]cache.Dependency, len(allKLFiles))
 	snap.TUExports = make(map[string]string)
+	// 复用 astIncrementalProbe 已算出的未变 TU 事实；仅当源内容哈希与基线
+	// 快照逐字节一致时复用，避免重复 parse / LexicalCanonicalHash / 声明提取。
+	klPaths := make([]string, 0, len(allKLFiles))
 	for p := range allKLFiles {
-		prog := program
-		if p != absPath {
-			var ok bool
-			prog, ok = parseKLForIncremental(p, true)
-			if !ok {
-				return // 有解析问题则不落快照，保守正确
-			}
-		}
+		klPaths = append(klPaths, p)
+	}
+	sort.Strings(klPaths)
+	for _, p := range klPaths {
 		srcBytes := data
 		if p != absPath {
 			srcBytes, _ = os.ReadFile(p)
 		}
-		snap.TULexHashes[p] = cache.LexicalCanonicalHash(string(srcBytes))
-		snap.TUASTs[p] = cache.CanonicalASTHash(prog)
-		snap.TUDecls[p] = cache.ExtractDeclDigests(prog)
-		snap.TUDeps[p] = cache.ExtractDependencies(prog)
+		reused := false
+		if pendingTUFacts != nil && pendingTUBaseline != nil &&
+			pendingTUBaseline.ImportHashes[p] == allKLFiles[p] {
+			if astHash, ok := pendingTUFacts.ASTs[p]; ok {
+				snap.TUASTs[p] = astHash
+				snap.TUDecls[p] = pendingTUFacts.Decls[p]
+				snap.TUDeps[p] = pendingTUFacts.Deps[p]
+				if lexHash, ok := pendingTUBaseline.TULexHashes[p]; ok {
+					snap.TULexHashes[p] = lexHash
+				} else {
+					snap.TULexHashes[p] = cache.LexicalCanonicalHash(string(srcBytes))
+				}
+				reused = true
+			}
+		}
+		if !reused {
+			prog := program
+			if p != absPath {
+				var ok bool
+				prog, ok = parseKLForIncremental(p, true)
+				if !ok {
+					return // 有解析问题则不落快照，保守正确
+				}
+			}
+			snap.TULexHashes[p] = cache.LexicalCanonicalHash(string(srcBytes))
+			snap.TUASTs[p] = cache.CanonicalASTHash(prog)
+			snap.TUDecls[p] = cache.ExtractDeclDigests(prog)
+			snap.TUDeps[p] = cache.ExtractDependencies(prog)
+		}
 		for _, d := range snap.TUDecls[p] {
 			if _, exists := snap.TUExports[d.Name]; !exists {
 				snap.TUExports[d.Name] = p
 			}
 		}
 	}
+	pendingTUFacts = nil
 	if multiTUEnabled && tuOwnerIndex != nil {
 		snap.TUHeaderBlock = cache.HashContent([]byte(tuOwnerIndex.HeaderBlock))
 	}
@@ -7154,6 +7211,7 @@ func storeFrontendSnapshot(cm *cache.CacheManager, absPath string, data []byte,
 // 命中 TU 直接跳过语义分析与代码生成。
 var pendingTUReuse map[string]cache.TUReuseEntry
 var pendingTUBaseline *cache.FrontendSnapshot
+var pendingTUFacts *tuIncrementalFacts
 
 // parseKLForIncremental 仅做词法+语法分析，使用私有错误收集器，
 // 不污染主编译流程的诊断输出。
@@ -7177,6 +7235,89 @@ func parseKLForIncremental(path string, skipMainCheck bool) (*ast.Program, bool)
 	return prog, true
 }
 
+// tuIncrementalFacts 是增量探测得到的各 TU 的 AST/声明/依赖事实集合。
+type tuIncrementalFacts struct {
+	ASTs        map[string]string
+	Decls       map[string][]cache.DeclDigest
+	Deps        map[string][]cache.Dependency
+	Exports     map[string]string
+	AllASTEqual bool
+	Parsed      int // 实际调用 parseTU 的次数（不含入口）
+	Reused      int // 由源内容哈希直接复用、未重新解析的 TU 数
+}
+
+// probeTUIncrementalFacts 用快照登记的源文件内容哈希跳过未变更 TU 的解析与摘要提取：
+// 源码逐字节相同 ⇒ canonical AST、声明摘要、依赖图必然一致，直接复用快照事实。
+// srcHash 返回文件当前内容哈希；parseTU 在内容哈希缺失或不匹配时才被调用。
+// entryAST 来自已解析的入口程序，避免入口重复 parse；entryFacts 仅在入口 AST 变化时调用。
+func probeTUIncrementalFacts(cand *cache.FrontendSnapshot, absPath string, entryAST string,
+	srcHash func(string) (string, bool), parseTU func(string) (*ast.Program, bool),
+	entryFacts func() ([]cache.DeclDigest, []cache.Dependency)) *tuIncrementalFacts {
+
+	klPaths := make([]string, 0, len(cand.TUASTs))
+	for p := range cand.TUASTs {
+		klPaths = append(klPaths, p)
+	}
+	facts := &tuIncrementalFacts{
+		ASTs:        make(map[string]string, len(klPaths)),
+		Decls:       make(map[string][]cache.DeclDigest, len(klPaths)),
+		Deps:        make(map[string][]cache.Dependency, len(klPaths)),
+		Exports:     make(map[string]string),
+		AllASTEqual: entryAST == cand.ASTHash,
+	}
+	parseAndExtract := func(p string) bool {
+		prog, ok := parseTU(p)
+		if !ok {
+			return false
+		}
+		facts.ASTs[p] = cache.CanonicalASTHash(prog)
+		facts.Decls[p] = cache.ExtractDeclDigests(prog)
+		facts.Deps[p] = cache.ExtractDependencies(prog)
+		facts.Parsed++
+		return true
+	}
+	for _, p := range klPaths {
+		if p == absPath {
+			// 入口已解析：AST 等价时声明/依赖也等价，否则从入口程序重新提取。
+			facts.ASTs[p] = entryAST
+			if entryAST == cand.TUASTs[p] {
+				facts.Decls[p] = cand.TUDecls[p]
+				facts.Deps[p] = cand.TUDeps[p]
+			} else {
+				facts.Decls[p], facts.Deps[p] = entryFacts()
+			}
+		} else if want, ok := cand.ImportHashes[p]; ok {
+			if got, okHash := srcHash(p); okHash && got == want {
+				facts.ASTs[p] = cand.TUASTs[p]
+				facts.Decls[p] = cand.TUDecls[p]
+				facts.Deps[p] = cand.TUDeps[p]
+				facts.Reused++
+			} else if !parseAndExtract(p) {
+				return nil
+			}
+		} else if !parseAndExtract(p) {
+			return nil
+		}
+		for _, d := range facts.Decls[p] {
+			if _, exists := facts.Exports[d.Name]; !exists {
+				facts.Exports[d.Name] = p
+			}
+		}
+		if snapHash, exists := cand.TUASTs[p]; !exists || snapHash != facts.ASTs[p] {
+			facts.AllASTEqual = false
+		}
+	}
+	return facts
+}
+
+func fileContentHash(p string) (string, bool) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	return cache.HashContent(b), true
+}
+
 // astIncrementalProbe 在 Stage 1 之前用 AST 比对推进增量缓存：
 //   - 源码文本变了但 canonical AST 未变（注释/空白/位置）→ 整程序前端快照命中；
 //   - AST 有局部变动 → 用声明摘要 diff 与依赖传播算出「可复用 TU 集合」，
@@ -7198,35 +7339,20 @@ func astIncrementalProbe(cm *cache.CacheManager, absPath string, keyExtra, conte
 		return nil, nil, nil
 	}
 	entryAST := cache.CanonicalASTHash(entryProg)
-	// 以快照登记的实际参与编译文件集合为准，逐一核对 canonical AST。
-	klPaths := make([]string, 0, len(cand.TUASTs))
-	for p := range cand.TUASTs {
-		klPaths = append(klPaths, p)
+	facts := probeTUIncrementalFacts(cand, absPath, entryAST, fileContentHash,
+		func(p string) (*ast.Program, bool) { return parseKLForIncremental(p, true) },
+		func() ([]cache.DeclDigest, []cache.Dependency) {
+			return cache.ExtractDeclDigests(entryProg), cache.ExtractDependencies(entryProg)
+		})
+	if facts == nil {
+		return nil, nil, nil
 	}
-	curASTs := make(map[string]string, len(klPaths))
-	curDecls := make(map[string][]cache.DeclDigest, len(klPaths))
-	curDeps := make(map[string][]cache.Dependency, len(klPaths))
-	curExports := make(map[string]string, len(klPaths))
-	allASTEqual := entryAST == cand.ASTHash
-	for _, p := range klPaths {
-		prog, ok := parseKLForIncremental(p, true)
-		if !ok {
-			return nil, nil, nil
-		}
-		h := cache.CanonicalASTHash(prog)
-		curASTs[p] = h
-		curDecls[p] = cache.ExtractDeclDigests(prog)
-		curDeps[p] = cache.ExtractDependencies(prog)
-		for _, d := range curDecls[p] {
-			if _, exists := curExports[d.Name]; !exists {
-				curExports[d.Name] = p
-			}
-		}
-		if snapHash, exists := cand.TUASTs[p]; !exists || snapHash != h {
-			allASTEqual = false
-		}
+	pendingTUFacts = facts
+	if os.Getenv("KAULAC_DEBUG_FRONTEND_CACHE") == "1" {
+		fmt.Fprintf(os.Stderr, "[FrontendCache] TU facts parsed=%d reused=%d astEqual=%v\n",
+			facts.Parsed, facts.Reused, facts.AllASTEqual)
 	}
-	if allASTEqual && entryProg != nil {
+	if facts.AllASTEqual && entryProg != nil {
 		return cand, entryProg, &cache.TUPlan{Reason: "ast-equivalent"}
 	}
 
@@ -7234,13 +7360,13 @@ func astIncrementalProbe(cm *cache.CacheManager, absPath string, keyExtra, conte
 	// 全量接口段是否变化在 tuOwnerIndex 算出后再复核（见 applyPendingTUReuse）。
 	pendingTUBaseline = cand
 	candForPlan := *cand
-	candForPlan.TUExports = curExports
-	plan = cache.PlanTUInvalidation(&candForPlan, cand.TUHeaderBlock, curASTs, curDecls, curDeps)
+	candForPlan.TUExports = facts.Exports
+	plan = cache.PlanTUInvalidation(&candForPlan, cand.TUHeaderBlock, facts.ASTs, facts.Decls, facts.Deps)
 	if len(plan.Reusable) > 0 {
 		pendingTUReuse = make(map[string]cache.TUReuseEntry)
 		for _, tu := range plan.Reusable {
 			if e, ok := cand.TUREuse[tu]; ok {
-				e.ASTHash = curASTs[tu]
+				e.ASTHash = facts.ASTs[tu]
 				pendingTUReuse[tu] = e
 			}
 		}

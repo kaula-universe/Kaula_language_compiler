@@ -1040,6 +1040,7 @@ type TUReuseEntry struct {
 	DefinedGenerics  []string `json:"defined_generics,omitempty"`
 	ProbeGenerics    []string `json:"probe_generics,omitempty"`
 	ProbeGenericDefs []string `json:"probe_generic_defs,omitempty"`
+	ProbeCaptured    bool     `json:"probe_captured,omitempty"` // 已采集 probe 所需的实例清单，可供 probe 阶段复用
 	TUGenerics       []string `json:"tu_generics,omitempty"`
 }
 

@@ -240,3 +240,29 @@ token 流摘要），源文本哈希不同时先做 O(tokens) 快路径判等，
 剩余的重复 parse、prelude 下沉、TU 前端并行、单文件前端增量、函数级链接开销等结构性改动，
 连同位置、方案、风险与合入门槛，记录在 `docs/perf/frontend-incremental-roadmap.md`。这些
 改动影响解析归属与并发模型，须在带 native 回归语料与分阶段打点的 CI 上验证产物等价后再合入。
+
+### 5.9 多 TU 增量探测与快照写入的重复 parse 消除
+
+多 TU 工改一个文件时，原有 `astIncrementalProbe` 仍对全部 `.kl` 重新做
+`parse → CanonicalASTHash → ExtractDeclDigests/ExtractDependencies`，
+`storeFrontendSnapshot` 又完整重做一遍，`buildGenericOwnerIndex` 的 probe 阶段同样全量重跑，
+`validateImports` 则每个 TU 重复读取并解析 `stdlib.json`。
+
+本轮改动把「源文件内容哈希相等 ⇒ AST、声明摘要、依赖图必然一致」作为保守复用依据：
+
+- `probeTUIncrementalFacts`：按 `ImportHashes[p]` 比对当前文件内容哈希，命中的 TU 直接复用
+  基线快照的 `TUASTs/TUDecls/TUDeps`；仅内容缺失或变化的 TU 才解析。入口程序已由调用方
+  解析，其事实按 canonical AST 是否等价决定复用或重新提取。
+- `storeFrontendSnapshot`：复用 `pendingTUFacts` 中未变 TU 的事实（同时核对当前哈希与基线
+  `ImportHashes` 一致），并复用基线 `TULexHashes`，消除快照写盘前的第二轮全量 parse；
+  所有写入集合按路径排序，保证 `TUExports` 归属顺序稳定。
+- probe 阶段 TU 复用：`buildGenericOwnerIndex` 与 probe 遍的 `precompileLocalImportsWithHeader`
+  在 `headerBlock == ""` 时只复用带 `ProbeCaptured` 标记的条目（快照 `tu_reuse` 新增
+  `probe_captured` 字段），确保旧快照缺少 `ProbeGenericDefs` 时不会丢失泛型归属；
+  `applyTUReuse` 在 probe 阶段同步恢复 `probeGenericsByPath`。正式构建仍须复核全量接口段不变。
+- `parser.EnableImportEnvCache()`：仅 kaulac 主流程开启进程内 import 环境模块集合缓存
+  （键为 cwd + stdlib/pkglib 路径），库与格式化器调用方默认关闭，行为不变。
+
+实测 10k 行 41 文件（3 vCPU，改一个函数体）：约 1.2s → 0.82~0.88s（1.4~1.56×），
+冷编约 3.2s → 2.86s；四种编辑场景下产物与基线逐字节一致（SHA256 全等），
+`cmd/kaulac`、`internal/cache`、`internal/parser` 单测全通过。

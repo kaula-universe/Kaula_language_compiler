@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // verboseEnabled 控制加载日志输出（ninja 风格默认安静）
@@ -96,6 +98,20 @@ type Parser struct {
 	importStdlibPath string
 	importPkglibPath string
 }
+
+// importEnvCacheEnabled 由编译主流程开启：单次编译进程内 stdlib.json 与工作目录
+// 不变，缓存 validateImports 的环境模块集合，避免每个 TU 重复读取并解析 stdlib.json。
+// 库/格式化器等直接调用方默认关闭，保证测试与工具行为完全不变。
+var importEnvCacheEnabled atomic.Bool
+
+// EnableImportEnvCache 开启 import 环境模块集合的进程内缓存。
+func EnableImportEnvCache() { importEnvCacheEnabled.Store(true) }
+
+type importEnvEntry struct {
+	validModules map[string]bool
+}
+
+var importEnvCache sync.Map // key(cwd+importStdlibPath+importPkglibPath) -> *importEnvEntry
 
 // NewParser 创建一个新的语法分析器
 func NewParser(lexer *lexer.Lexer) *Parser {
@@ -6050,7 +6066,8 @@ func (p *Parser) Validate(program *ast.Program) {
 // 与源码语法是否正确无关。格式化器等只需要语法信息的调用方
 // 应通过 SetSkipImportCheck(true) 跳过，否则会把「找不到模块」
 // 误判成语法错误并拒绝格式化本来合法的源码。
-func (p *Parser) validateImports(program *ast.Program) {
+// buildImportValidModules 构造一次 import 校验所需的环境模块集合。
+func (p *Parser) buildImportValidModules() map[string]bool {
 	validModules := map[string]bool{
 		// 基础模块
 		"std":      true,
@@ -6146,8 +6163,8 @@ func (p *Parser) validateImports(program *ast.Program) {
 			stdlibAbs, _ := filepath.Abs(path)
 			stdlibDir := filepath.Dir(stdlibAbs)
 			glueSearchRoots = []string{
-				filepath.Join(stdlibDir, "..", "std"),                  // 源码布局：compiler/../std
-				filepath.Join(stdlibDir, "std"),                        // 安装布局：bin/std
+				filepath.Join(stdlibDir, "..", "std"),                   // 源码布局：compiler/../std
+				filepath.Join(stdlibDir, "std"),                         // 安装布局：bin/std
 				filepath.Join(stdlibDir, "..", "share", "kaula", "std"), // 安装布局：share/kaula/std
 			}
 			// 开发布局：stdlib.json 被复制到 build/bin/，需从 stdlibDir 上溯查找仓库根的 std/
@@ -6162,6 +6179,26 @@ func (p *Parser) validateImports(program *ast.Program) {
 				fmt.Printf("Parser: Loaded %d stdlib modules and %d third-party libraries from %s\n", len(stdlibConfig.Modules), len(stdlibConfig.ThirdParty), path)
 			}
 			break // 加载成功后退出
+		}
+	}
+	return validModules
+}
+
+// validateImports 校验 import 语句的目标是否可解析。
+func (p *Parser) validateImports(program *ast.Program) {
+	var validModules map[string]bool
+	var cacheKey string
+	if importEnvCacheEnabled.Load() {
+		cwd, _ := os.Getwd()
+		cacheKey = cwd + "\x00" + p.importStdlibPath + "\x00" + p.importPkglibPath
+		if v, ok := importEnvCache.Load(cacheKey); ok {
+			validModules = v.(*importEnvEntry).validModules
+		}
+	}
+	if validModules == nil {
+		validModules = p.buildImportValidModules()
+		if cacheKey != "" {
+			importEnvCache.Store(cacheKey, &importEnvEntry{validModules: validModules})
 		}
 	}
 
