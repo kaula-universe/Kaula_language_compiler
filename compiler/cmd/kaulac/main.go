@@ -6250,42 +6250,51 @@ func tryFuncObjectSplit(split *cache.FuncSplit, clangArgs []string,
 			break
 		}
 	}
-	fragObjs := make([]string, 0, len(split.Frags))
-	reused, compiled := 0, 0
+	tasks := make([]fragBuildTask, 0, len(split.Frags))
 	existingObjs := readExistingObjectNames(incDir)
+	toCompile := 0
 	for _, frag := range split.Frags {
 		fKey := cache.HashContent([]byte(frag.Code + "\x00" + ctxKey))
 		objPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.o", frag.Name, fKey[:16]))
 		fragPath := filepath.Join(incDir, fmt.Sprintf("frag-%s-%s.c", frag.Name, fKey[:16]))
-		if !existingObjs[filepath.Base(objPath)] {
-			fragSrc := "#include \"" + ctxHeaderPath + "\"\n\n" + frag.Code
-			if err := os.WriteFile(fragPath, []byte(fragSrc), 0o644); err != nil {
-				return err
-			}
-			// 无 pun cast 的函数（NeedsNoStrictAliasing=false）不再追加
-			// -fno-strict-aliasing，让 gcc/clang 默认 strict aliasing 生效，
-			// 纯数值函数可追平手写 C。有 pun 或用户显式控制的 frag 保持原样。
-			fragArgs := compileArgs
-			if !userControlsAliasing && !frag.NeedsNoStrictAliasing {
-				fragArgs = removeFlag(compileArgs, "-fno-strict-aliasing")
-			}
-			fragCmd := compilerCommand(compilerCmd, append(compilerPrefix,
-				append(append([]string{}, fragArgs...), "-c", fragPath, "-o", objPath)...)...)
-			fragCmd.Dir = workDir
-			if out, err := compileToObjectAtomic(fragCmd, objPath); err != nil {
-				return fmt.Errorf("函数 %s 对象编译失败: %w\n%s", frag.Name, err, out)
-			}
-			compiled++
-			if verboseMode {
-				fmt.Printf("[Incremental] 函数编译: %s\n", frag.Name)
-			}
-		} else {
-			reused++
-			if verboseMode {
-				fmt.Printf("[Incremental] 函数复用: %s\n", frag.Name)
-			}
+		if existingObjs[filepath.Base(objPath)] {
+			tasks = append(tasks, fragBuildTask{
+				Name:    frag.Name,
+				ObjPath: objPath,
+				Reused:  true,
+			})
+			continue
 		}
-		fragObjs = append(fragObjs, objPath)
+		toCompile++
+		// 无 pun cast 的函数（NeedsNoStrictAliasing=false）不再追加
+		// -fno-strict-aliasing，让 gcc/clang 默认 strict aliasing 生效，
+		// 纯数值函数可追平手写 C。有 pun 或用户显式控制的 frag 保持原样。
+		fragArgs := compileArgs
+		if !userControlsAliasing && !frag.NeedsNoStrictAliasing {
+			fragArgs = removeFlag(compileArgs, "-fno-strict-aliasing")
+		}
+		fragCmdArgs := append([]string{}, fragArgs...)
+		fragCmdArgs = append(fragCmdArgs, "-c", fragPath, "-o", objPath)
+		tasks = append(tasks, fragBuildTask{
+			Name:     frag.Name,
+			ObjPath:  objPath,
+			FragPath: fragPath,
+			FragSrc:  "#include \"" + ctxHeaderPath + "\"\n\n" + frag.Code,
+			Args:     fragCmdArgs,
+			Dir:      workDir,
+			Compiler: compilerCmd,
+			Prefix:   compilerPrefix,
+		})
+	}
+	fragObjs, fragLogs, compiled, reused, fragErr := compileFragObjects(tasks, tuWorkers(toCompile), verboseMode, nil)
+	if fragErr != nil {
+		return fragErr
+	}
+	if verboseMode {
+		// 日志按 frag 顺序一次性输出，与 worker 完成顺序无关。
+		for _, line := range fragLogs {
+			fmt.Print(line)
+		}
 	}
 
 	// 链接：对象清单替换单 TU 的 "-x c -" 输入，其余参数与单 TU 完全同源

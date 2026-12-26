@@ -66,8 +66,40 @@ probe、precompile、assemble、materialize 写盘、LTO 链接仍串行。
 
 **可落地项**：
 - **已落地**：frag 存在性检查改为一次性 `ReadDir` 建 `.o` 基名集合，替代逐个 `os.Stat`。
-- 待 native 基准验证后：维护 frag 键 → 对象的清单文件，避免每个增量对全部片段重复重算哈希；
-  frag 编译复用现有 TU worker 池并发（与 B3 的并发基础设施一并落地）。
+- **已落地（A3a）**：frag 编译复用现有 TU worker 池并发（`funcobj_parallel.go` 的
+  `compileFragObjects`），见下节「A3a：函数级对象并发编译」。
+- 待 native 基准验证后：维护 frag 键 → 对象的清单文件，避免每个增量对全部片段重复重算哈希。
+
+### A3a（P1，已落地）：函数级对象并发编译
+
+**现象**：`tryFuncObjectSplit` 在冷编或大范围函数体变更时，逐个 frag 串行写 `.c` 并
+`clang -O2 -flto -c`。10000 行单文件（668 个函数 frag）冷编中，Stage 1+2 合计仅约 20ms，
+耗时几乎全在 Stage 3 的串行 frag clang（3 vCPU 环境下约 40s）。
+
+**实现**：`compiler/cmd/kaulac/funcobj_parallel.go` 提供 `compileFragObjects`，
+将 frag 构建抽象为纯数据 `fragBuildTask`，复用 `tuWorkers`（`KAULAC_TU_JOBS` /
+`runtime.NumCPU()` / 上限 16）并发执行。
+
+**边界情况与确定性保证**：
+- 输出 `objs` 与 verbose 日志严格按输入 frag 顺序返回，与 worker 完成顺序无关；链接命令行
+  逐字节确定。
+- 写盘仍复用 `compileToObjectAtomic`（临时文件 + 原子 rename），每个 frag 独占自己的 `.c` / `.o`。
+- 按 `ObjPath` 串行预先选代表任务去重，避免重复路径被并发写入。
+- 编译参数切片每次显式新分配，规避 `append(prefix, args...)` 共享底层数组的数据竞争。
+- 全部待编译任务都会尝试；失败时按输入顺序返回第一个失败者的诊断（`函数名 + 编译器输出`），
+  错误稳定可复现。
+- `jobs <= 1` 或 `KAULAC_TU_JOBS=1` 时退化为等价串行路径；无 frag 需编译时不起 goroutine。
+- 不改动 frag 拆分资格、缓存键、编译旗标或链接参数，语义零变化。
+
+**验证**：
+- `go test -race ./...` 全绿；新增 6 个单测覆盖顺序确定性、真实并发度、复用/串行退化、
+  重复路径去重、失败顺序稳定性、真实 clang 原子落盘。
+- 1000 行 5 文件 / 10000 行 1 文件 / 10000 行 41 文件 ×（冷编、无改动、改空白、改底层函数体），
+  与基线二进制逐字节一致（SHA256 全等）。
+- `KAULAC_TU_JOBS=1/16` 产物逐字节一致、verbose 日志逐行顺序一致。
+- 3 vCPU 环境下 10000 行单文件冷编 42991ms → 31217ms（1.38×）；`KAULAC_TU_JOBS=2` 可达
+  约 26.7s（1.61×）。高核数机器建议按实际 CPU 与内存调整 `KAULAC_TU_JOBS`，避免 clang
+  过度订阅导致资源争用。
 
 ## 打点基线
 
