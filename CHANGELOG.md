@@ -11,6 +11,58 @@
 
 ## [Unreleased]
 
+### Fixed
+- **多 TU 构建丢 lambda 定义（`use of undeclared identifier _kaula_lambda_N_env`）**：
+  定义 TU 的两条组装路径（`tuMode == "definition"` 短路径与无模板 `!hasMain`
+  回退路径）此前不输出 `lambdaBlock`（env typedef + static 闭包函数），被导入
+  文件内的 lambda（如 `kw_on(btn, "click", fn(...) {...})`）在自身 TU 内只有
+  调用表达式没有定义。实测事故：kaulaweb `counter.kl` / `backend_wasm.kl`
+  的定义 TU 编译失败。两条路径均补拼 `lambdaBlock` 并计入 funcOffset。
+- **pkglib 第三方库 `-I` 落在 `-x none` 之后，多 TU 编译段丢失**：
+  `compileCCodePlan` 把 pkglib 的 include 路径追加在链接段参数区（`-x none`
+  之后）；多 TU 构建按 `-x none` 切分编译/链接参数（`splitLinkInputs`），
+  `-I` 不会传给各 TU 的 `clang -c`，第三方头
+  （`webview/core/include/webview.h`）include 失败。单 TU 路径因 clang 的
+  `-I` 与位置无关而正常，问题仅在多 TU 暴露。修复：include 路径统一在
+  `-x none` 之前注入（`pkgIncludeArgs`），链接段仅保留 `-L` / `-l`。
+  实测事故：kaulaweb `backend_smoke.kl` 多 TU 编译 fatal error
+  `'webview/core/include/webview.h' file not found`。
+- **类型别名字符串吞并下一条语句**：`parseTypeStringImpl` 解析泛型闭合
+  （`>`）后按白名单判断终止符，语句起始关键字（如 `const` / `fn`）不在
+  白名单内会落入外层循环把下一条语句开头吞进类型串——真实事故：
+  `type R = closure<string>` 后跟 `const K = 1024` 时，`UnderlyingType`
+  混入 `const K` 且 K 的声明消失。改为泛型闭合后仅允许 `*` 指针后缀延续，
+  其余 token 一律结束解析。
+- **跨阶段错误计数误伤本轮 Parse**：`Parser.Parse` 以 `HasErrors()` 判定
+  解析成败，但错误收集器进入 `Parse` 前可能已带有上一阶段（前一个 TU 的
+  sema 等）写入的错误，导致本轮 Parse 误判为「解析失败」跳过 Validate——
+  AST 里 import 语句的 `IsLocal`/`LocalPath` 全部为空，多文件编译随机
+  undefined reference。改为按「本轮新增错误数」（解析前快照基线）判定。
+- **闭包类型解析/调用链修复（kaulaweb 迁移暴露）**：
+  - closure 结构体 typedef 独立成 `closureTypeCode` 段并先于 TU prelude
+    输出（跨 TU 前置段里的别名 typedef 可能直接引用
+    `_kaula_closure_<hash>` 类型名）；
+  - `type Handler = closure<...>` 别名解析（sema `resolveTypeAlias` /
+    codegen `resolveTypeAlias`）：赋值兼容检查、可调用检查、闭包变量与
+    `obj.field` 闭包字段调用均先解析别名再判定，println 对闭包返回值
+    的类型推断不再退化为整型强转；
+  - closure 类型全局变量零值初始化 `{0}`（`= 0` / `= NULL` 被 clang 拒绝）。
+- **class 句柄/数组元素的借用判定（悬垂回收）**：局部 class 句柄由「返回
+  同类的普通函数」（池访问器如 `elem_at` / `style_at` / `box_at`）初始化时，
+  对象归全局池所有，深释放会回收池对象——现标记为借用指针；`[N]Class`
+  数组元素读取同理（元素归数组所有）。构造器调用不在借用之列。
+- **PCH 指纹文件系统根护栏在 Windows 失效（遍历整盘挂死）**：护栏此前仅
+  比较 `filepath.Abs(root) == "/"`，而 Windows 上 `filepath.Abs("/")` 会
+  归一化为当前盘符根（如 `C:\`），护栏永不命中；一旦根目录进入指纹
+  roots，`WalkDir` 会递归整盘导致编译在 PCH 指纹阶段挂死（`go test`
+  的 `TestPchHeadersFingerprintSkipsFilesystemRoot` 5s 超时暴露）。修复：
+  经 `filepath.VolumeName` 识别卷根（`X:\` / `X:/`）与 Unix `/` 一并跳过。
+- **codegen 闭包单元测试与 `closureTypeCode` 段拆分脱节**：closure typedef
+  独立成 `closureTypeCode` 后，`closure_test.go` 的 `runClosureC` 仍只拼
+  `genericTypeCode`，生成的 C 源缺 `_kaula_closure_<hash>` typedef（全部
+  报 use of undeclared identifier）。测试拼装补上 `closureTypeCode`，
+  与真实管线（TU prelude / entry / 回退路径）保持一致。
+
 ### Changed
 - **v1.2 切版（minor 归档 + 严格减法）**：`python scripts/version.py --cut-minor 1.2`
   将 v1.1 最后一个提交的总提交数 999 归档为 v1.2 的 `base_total`，`current_minor`

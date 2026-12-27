@@ -3494,12 +3494,17 @@ func (p *Parser) parseTypeStringImpl(greedyReturn bool) string {
 				typeStr.WriteString(">")
 				p.nextToken()
 			}
-			// 泛型闭合后若跟随名称/逗号/右括号等终止符，说明类型已解析完
-			switch p.curTok.Type {
-			case lexer.TOKEN_IDENT, lexer.TOKEN_COMMA, lexer.TOKEN_RPAREN,
-				lexer.TOKEN_SEMICOLON, lexer.TOKEN_EOF, lexer.TOKEN_LBRACE:
-				return typeStr.String()
+			// 泛型闭合后类型串基本完整，只允许指针后缀（Box<T>*）延续；
+			// 其它 token 一律结束解析。此前用白名单判断终止符，遇到不在
+			// 名单里的语句起始关键字（如 const/fn/type）会落入外层循环把
+			// 下一条语句的开头吞进类型串——真实事故：
+			//   type R = closure<string>
+			//   const K = 1024
+			// 解析结果 UnderlyingType 混入 "const K"，K 的声明也消失。
+			if p.curTok.Type == lexer.TOKEN_MULTIPLY {
+				continue
 			}
+			return typeStr.String()
 		default:
 			return typeStr.String()
 		}
@@ -5974,9 +5979,14 @@ func (p *Parser) ReportErrors() {
 // Parse 解析程序
 func (p *Parser) Parse() *ast.Program {
 	p.log("开始解析程序")
+	// 以解析前快照为基线：错误收集器可能在进入 Parse 前已带有上一阶段
+	// （前一个 TU 的 sema 等）写入的错误。若直接看 HasErrors()，这些历史错误
+	// 会让本轮 Parse 误以为"解析失败"而跳过 Validate（import 目标路径解析
+	// 也在 Validate 内），导致 AST 里 import 语句的 IsLocal/LocalPath 全部为空。
+	errsBefore := p.errorCount()
 	program := p.parseProgram()
 	p.log("parseProgram returned, %d statements", len(program.Statements))
-	if p.HasErrors() {
+	if p.errorCount() > errsBefore {
 		p.log("解析完成，发现错误")
 		// 不立即报告错误，等待所有阶段完成后统一报告
 	} else {
@@ -5985,6 +5995,22 @@ func (p *Parser) Parse() *ast.Program {
 		// 验证阶段的错误也不立即报告
 	}
 	return program
+}
+
+// errorCount 返回当前收集器内的错误总数（不含警告），用于按轮次判定
+// 「本轮是否新增错误」。解析器与词法分析器可能共用同一收集器，重复计数
+// 不影响增量判定（前后同一口径）。
+func (p *Parser) errorCount() int {
+	n := 0
+	if p.errorCollector != nil {
+		n += p.errorCollector.ErrorCount()
+	}
+	if p.lexer != nil {
+		if lc := p.lexer.GetErrorCollector(); lc != nil && lc != p.errorCollector {
+			n += lc.ErrorCount()
+		}
+	}
+	return n
 }
 
 // Validate 验证 AST 的数据完整性

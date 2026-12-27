@@ -288,12 +288,21 @@ func pchHeadersFingerprint(roots []string) string {
 		if root == "" {
 			continue
 		}
-		// 纵深护栏：绝不递归文件系统根 "/"。调用方若把 parent 上溯出来的祖先
+		// 纵深护栏：绝不递归文件系统根。调用方若把 parent 上溯出来的祖先
 		// 目录误传入指纹，链最末端就是 "/"；WalkDir 它会遍历整盘（含 /proc、
 		// /sys 与海量宿主文件），表现为编译在 PCH 指纹阶段挂死。这里直接跳过，
 		// 根目录本来也不含任何 Kaula 库头，跳过不影响判活正确性。
-		if abs, aerr := filepath.Abs(root); aerr == nil && abs == "/" {
-			continue
+		// Windows 语义：filepath.Abs("/") 会归一化为当前盘符根（如 C:\），
+		// 因此除 "/" 外还必须把 "X:\ / X:/ " 这类卷根一并识别为文件系统根。
+		if abs, aerr := filepath.Abs(root); aerr == nil {
+			absSlash := filepath.ToSlash(abs)
+			if vol := filepath.VolumeName(abs); vol != "" {
+				if strings.EqualFold(absSlash, filepath.ToSlash(vol)+"/") {
+					continue
+				}
+			} else if absSlash == "/" {
+				continue
+			}
 		}
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".h") {

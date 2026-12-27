@@ -2522,6 +2522,31 @@ func (eg *ExpressionGenerator) inferTypeUncached(expr ast.Expression) string {
 		// 专用 "u" 类型码在 println/print 处显式转 int64_t 再按 %d 打印。
 		return "u"
 	case *ast.CallExpression:
+		// 闭包变量/闭包字段调用（g() / obj.h()）：被调表达式的 Kaula 类型是
+		// closure<...>（含经类型别名解析后的形态），按闭包返回类型推断。
+		// 没有这一支时，`type R = closure<string>` 的变量调用会落空并回退成
+		// "d"，println(G_R()) 生成 (int64_t)(String) 强转，clang 编译失败。
+		if ct := eg.closureExpressionType(e.Function); ct != "" {
+			if parts, ok := closureParts(ct); ok {
+				rt := strings.TrimSpace(parts[len(parts)-1])
+				switch rt {
+				case "string", "str", "String":
+					return "s"
+				case "float", "float64", "float32", "f32", "f64", "double", "single":
+					return "f"
+				case "bool":
+					return "d"
+				}
+				lower := strings.ToLower(rt)
+				if isFloatTypeToken(lower) {
+					return "f"
+				}
+				if normalizePtrType(lower) == "char*" || lower == "cstring" || lower == "cstr" {
+					return "cstr"
+				}
+				return "d"
+			}
+		}
 		// 模块限定调用 std.<mod>.f(...)：e.Function 是 MemberAccess 链，
 		// 此前只处理 Identifier，整类限定调用（含注册的 String 返回函数）
 		// 推断落空 → println 用整型格式直传 String 值打非确定垃圾

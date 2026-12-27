@@ -57,6 +57,7 @@ type SemanticAnalyzer struct {
 	adoptTypes               map[string]bool              // 套用类型名集合（adopt 声明的类型）
 	transparentAdopt         map[string]bool              // 标记 #[transparent] 的套用类型（可比较/可运算）
 	adoptUnderlying          map[string]string            // 套用类型名 → 底层类型表达式（如 "c::size_t"、"i64"）
+	typeAliasUnderlying      map[string]string            // 普通类型别名名 → 底层类型表达式（用于类型比较/可调用判定）
 	mustUseLocals            map[string]*mustUseLocal     // L1/L2: 非 := 绑定的 Result 值，函数末尾检查是否被消费
 
 	// 本地 import 文件里的前缀定义（跨文件可见）。
@@ -321,6 +322,7 @@ func NewSemanticAnalyzerWithConfig(configPath string, errorCollector *errors.Err
 		adoptTypes:           make(map[string]bool),
 		transparentAdopt:     make(map[string]bool),
 		adoptUnderlying:      make(map[string]string),
+		typeAliasUnderlying:  make(map[string]string),
 		declBlocks:           make(map[string][]int),
 		pointerExtentsLocal:  make(map[string]int),
 		pointerExtentsGlobal: make(map[string]int),
@@ -2154,6 +2156,11 @@ func (sa *SemanticAnalyzer) analyzeVariableDeclaration(stmt *ast.VariableDeclara
 // analyzeTypeAliasStatement 分析类型别名声明
 func (sa *SemanticAnalyzer) analyzeTypeAliasStatement(stmt *ast.TypeAliasStatement) {
 	sa.symbolTable.AddSymbol(stmt.Name, "type", false, "global", stmt.Pos.Line, stmt.Pos.Column)
+	// 登记普通类型别名的底层类型：类型兼容检查与「可调用」检查需要解析别名
+	// （如 type Handler = closure<string, void> 之后 Handler 变量可调用）。
+	if !stmt.IsAdopt && strings.TrimSpace(stmt.UnderlyingType) != "" {
+		sa.typeAliasUnderlying[stmt.Name] = strings.TrimSpace(stmt.UnderlyingType)
+	}
 	if stmt.IsAdopt {
 		sa.adoptTypes[stmt.Name] = true
 		sa.adoptUnderlying[stmt.Name] = stmt.AdoptUnderlying
@@ -4008,7 +4015,7 @@ func (sa *SemanticAnalyzer) analyzeBinaryExpression(expr *ast.BinaryExpression) 
 		isDynObjSlot := sa.isDynamicObjectSlot(expr.Left)
 		// 前端严格化：赋值左右类型兼容（= 直接赋值；复合赋值 += 等仍要求同数值家族）
 		if isAssignmentOperator(expr.Operator) && leftType != "" && rightType != "" && !isDynObjSlot {
-			if !typesAssignable(leftType, rightType) {
+			if !typesAssignable(sa.resolveTypeAlias(leftType), sa.resolveTypeAlias(rightType)) {
 				sa.errorCollector.AddSemanticError(
 					fmt.Sprintf("不能把 '%s' 类型的值赋给 '%s' 类型的变量", rightType, leftType),
 					expr.Pos.Line, expr.Pos.Column,
@@ -4405,11 +4412,12 @@ func (sa *SemanticAnalyzer) analyzeCallExpression(expr *ast.CallExpression) {
 				isCtor := sym.Type == "class" || sym.Type == "struct" ||
 					sym.Type == "enum" || sym.Type == "interface" ||
 					strings.HasPrefix(sym.Type, "enum_variant:")
+				symType := sa.resolveTypeAlias(sym.Type)
 				if !isCtor &&
-					sym.Type != "function" &&
-					!strings.HasPrefix(sym.Type, "function") &&
-					!strings.HasPrefix(sym.Type, "closure") &&
-					!strings.HasPrefix(sym.Type, "fn ") {
+					symType != "function" &&
+					!strings.HasPrefix(symType, "function") &&
+					!strings.HasPrefix(symType, "closure") &&
+					!strings.HasPrefix(symType, "fn ") {
 					sa.errorCollector.AddSemanticError(
 						fmt.Sprintf("'%s' 的类型是 '%s'，不是函数，不能调用", ident.Name, sym.Type),
 						ident.Pos.Line, ident.Pos.Column,
@@ -5795,7 +5803,28 @@ func isTypeParameterName(name string) bool {
 // typesCompatible 是 sema 上下文的类型兼容判定：在 typesAssignable 的
 // 字面规则之外，还承认"具体类值 → 接口"的隐式装箱——类声明了
 // `class X implements I`（或等效写法）时，X 的值可传给 I 形参/返回。
+// resolveTypeAlias 把类型别名递归解析到其底层类型表达式。
+// 未登记的名字原样返回；带环或过深链（>16 层）时停止，避免死循环。
+func (sa *SemanticAnalyzer) resolveTypeAlias(t string) string {
+	cur := strings.TrimSpace(t)
+	if sa == nil || sa.typeAliasUnderlying == nil || cur == "" {
+		return cur
+	}
+	for i := 0; i < 16; i++ {
+		next, ok := sa.typeAliasUnderlying[cur]
+		if !ok || next == "" || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
 func (sa *SemanticAnalyzer) typesCompatible(expected, actual string) bool {
+	// 类型别名先解析到底层类型：type Handler = closure<string, void>
+	// 时 Handler 实参/形参必须按闭包类型比较，而不是按别名字符面比较。
+	expected = sa.resolveTypeAlias(expected)
+	actual = sa.resolveTypeAlias(actual)
 	if typesAssignable(expected, actual) {
 		return true
 	}
@@ -5879,6 +5908,10 @@ func typesAssignable(expected, actual string) bool {
 		}
 		// 函数/回调类型形如 void()、void(void())void() 等：含括号且不含赋值
 		if strings.Contains(e, "(") && strings.Contains(e, ")") {
+			return true
+		}
+		// 闭包类型 closure<...> 允许用 null 置空（调用前需判空）
+		if strings.HasPrefix(e, "closure<") {
 			return true
 		}
 		return false

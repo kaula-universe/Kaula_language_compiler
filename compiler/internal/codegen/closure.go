@@ -84,8 +84,8 @@ func (tg *TypeGenerator) closureType(t string) (string, bool) {
 	ret := tg.MapKaulaTypeToC(strings.TrimSpace(p[len(p)-1]))
 	if tg.codegen != nil {
 		marker := "#ifndef " + name + "_DEFINED"
-		if !strings.Contains(tg.codegen.genericTypeCode.String(), marker) {
-			tg.codegen.genericTypeCode.WriteString(fmt.Sprintf("%s\n#define %s_DEFINED\ntypedef struct { %s (*call)(%s); void *env; } %s;\n#endif\n", marker, name, ret, strings.Join(args, ", "), name))
+		if !strings.Contains(tg.codegen.closureTypeCode.String(), marker) {
+			tg.codegen.closureTypeCode.WriteString(fmt.Sprintf("%s\n#define %s_DEFINED\ntypedef struct { %s (*call)(%s); void *env; } %s;\n#endif\n", marker, name, ret, strings.Join(args, ", "), name))
 		}
 	}
 	return name, true
@@ -211,7 +211,13 @@ func (eg *ExpressionGenerator) closureExpressionType(e ast.Expression) string {
 			return ""
 		}
 		if s := eg.codegen.GetSymbol(x.Name); s != nil {
-			return s.Type
+			return eg.codegen.resolveTypeAlias(s.Type)
+		}
+	case *ast.MemberAccessExpression:
+		// obj.field 作为闭包字段调用：字段类型经别名解析后若是 closure<...>
+		// 则走闭包调用，否则方法调用路径会退化成 Object_field(...)。
+		if t := eg.memberFieldKaulaType(x); t != "" {
+			return eg.codegen.resolveTypeAlias(t)
 		}
 	case *ast.ParenExpression:
 		return eg.closureExpressionType(x.Inner)

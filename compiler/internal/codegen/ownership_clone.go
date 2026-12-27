@@ -277,6 +277,46 @@ func (sg *StatementGenerator) recordStringBorrowFromAST(name string, expr ast.Ex
 	}
 }
 
+// declVarType 取局部变量声明的 Kaula 类型（去空白）。
+func (sg *StatementGenerator) declVarType(name string) string {
+	if name == "" || sg.codegen == nil {
+		return ""
+	}
+	return strings.TrimSpace(sg.codegen.GetSymbolType(name))
+}
+
+// declIsClassTyped 目标变量声明的类型是否为 class（C 侧为指针的类句柄）。
+// class 类型在 Kaula 中无 "*" 后缀，convertType 才补"*"，因此不能用
+// isPointerDeclType 判定。
+func (sg *StatementGenerator) declIsClassTyped(name string) bool {
+	t := strings.TrimRight(sg.declVarType(name), "*")
+	if t == "" {
+		return false
+	}
+	if sg.codegen.typeGenerator != nil && sg.codegen.typeGenerator.classTypes[t] {
+		return true
+	}
+	return sg.codegen.IsClassType(t)
+}
+
+// fnDeclReturnType 查询本地或跨文件导入函数的声明返回类型（Kaula 类型串）。
+func (sg *StatementGenerator) fnDeclReturnType(fname string) string {
+	if fname == "" {
+		return ""
+	}
+	if sg.codegen.program != nil {
+		if fn := sg.codegen.program.FindFunction(fname); fn != nil {
+			return strings.TrimSpace(fn.ReturnType)
+		}
+	}
+	if sg.codegen.localImportReturns != nil {
+		if rt, ok := sg.codegen.localImportReturns[fname]; ok {
+			return strings.TrimSpace(rt)
+		}
+	}
+	return ""
+}
+
 // recordPointerBorrowFromAST 若指针声明的初始值是借用来源——形参（含 self）、
 // 已登记的借用指针，或它们的 as<T>() / 括号包装——把目标变量标记为借用。
 //
@@ -324,7 +364,28 @@ func (sg *StatementGenerator) recordPointerBorrowFromAST(name string, expr ast.E
 	case *ast.CallExpression:
 		// 调用返回借用指针的函数（跨函数借用返回传播，default 模式）：
 		// 结果指向已有内存，标记借用，作用域出口不 free、return 不 promote。
-		if sg.codegen.IsBorrowReturnFunc(calledFuncName(e.Function)) {
+		fname := calledFuncName(e.Function)
+		if sg.codegen.IsBorrowReturnFunc(fname) {
+			sg.codegen.MarkBorrowedPointer(name)
+			return
+		}
+		// class 句柄借用：class 类型变量（C 侧指针）由「返回同类的普通函数」
+		// 初始化时，对象可能归模块池/全局容器所有（如 elem_at/style_at/box_at
+		// 返回池内对象），局部变量只是句柄别名，深释放会回收全局池对象。
+		// 构造器调用（ClassName(...) → ClassName_new）新分配对象，归本作用域，
+		// 不在借用之列（fname != 目标类名 已排除构造器）。
+		if sg.declIsClassTyped(name) {
+			declT := sg.declVarType(name)
+			if fname != declT &&
+				strings.TrimRight(sg.fnDeclReturnType(fname), "*") == declT {
+				sg.codegen.MarkBorrowedPointer(name)
+			}
+		}
+		return
+	case *ast.IndexExpression:
+		// 数组元素读取（G_POOL[h] / arr[i]）：元素对象归数组所有，局部变量
+		// 只是指向数组元素的句柄别名，作用域出口不得深释放 / survivor_free。
+		if sg.declIsClassTyped(name) || sg.isPointerTyped(name) {
 			sg.codegen.MarkBorrowedPointer(name)
 		}
 		return

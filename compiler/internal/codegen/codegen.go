@@ -140,6 +140,10 @@ type CodeGenerator struct {
 	genericTypeCache     map[string]string // 泛型类型实例缓存：Box<int> → K_Box_int
 	genericTypeCode      strings.Builder   // 泛型类型实例化代码（typedef 定义）
 	genericTypeInstDepth int               // 泛型类型实例化深度（防止无限递归）
+	// closureTypeCode 闭包结构体 typedef（按闭包类型内容哈希命名 + #ifndef guard）。
+	// 单独成段：跨 TU 前置段（prelude 的类型别名 typedef）可能先于 genericTypeCode
+	// 引用 _kaula_closure_<hash> 类型名，必须让闭包 typedef 出现在 prelude 之前。
+	closureTypeCode strings.Builder
 
 	currentFunctionName       string
 	currentFunctionReturnType string
@@ -725,6 +729,7 @@ type deferredGeneric struct {
 type TUArtifacts struct {
 	Source      string
 	Prelude     string
+	ClosureDefs string
 	Header      string
 	GenericDefs []string
 	UsedModules []string
@@ -735,6 +740,7 @@ func (cg *CodeGenerator) TUArtifacts() TUArtifacts {
 	return TUArtifacts{
 		Source:      cg.output,
 		Prelude:     cg.tuPreludeOrigin,
+		ClosureDefs: cg.closureTypeCode.String(),
 		Header:      cg.buildTUHeader(),
 		GenericDefs: append([]string(nil), cg.tuGenericsLocalDefined...),
 		UsedModules: append([]string(nil), cg.usedModules...),
@@ -2748,6 +2754,16 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 			if isStruct && varDecl.Value == nil {
 				initValue = "{0}"
 			}
+			// 闭包类型（含经类型别名的闭包）全局变量：零值/空值用 {0} 初始化，
+			// 不能生成 "= 0" 或 "= NULL"（clang 拒绝 incompatible int/void*）。
+			isClosureGlobal := strings.HasPrefix(cg.resolveTypeAlias(varDecl.Type), "closure<")
+			if isClosureGlobal {
+				if varDecl.Value == nil {
+					initValue = "{0}"
+				} else if id, ok := varDecl.Value.(*ast.Identifier); ok && (id.Name == "null" || id.Name == "NULL") {
+					initValue = "{0}"
+				}
+			}
 			var classGlobalAbsent bool
 			if prefix != "" {
 				code := fmt.Sprintf("%s%s = %s;\n", prefix, decl, initValue)
@@ -3226,6 +3242,12 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			}
 		}
 		if cg.config.TUPrelude != "" {
+			// 跨 TU 前置段里的类型别名可能直接映射到闭包结构体类型名
+			// （typedef _kaula_closure_<hash> Handler;），闭包 typedef 必须先出现。
+			if cg.closureTypeCode.Len() > 0 {
+				tuBlock.WriteString(cg.closureTypeCode.String())
+				tuBlock.WriteString("\n")
+			}
 			tuBlock.WriteString("/* --- kaula TU prelude: cross-TU type definitions --- */\n")
 			tuBlock.WriteString(cg.config.TUPrelude)
 			tuBlock.WriteString("/* --- end kaula TU prelude --- */\n")
@@ -3514,6 +3536,15 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			rb.WriteString(cg.deepPromoteCBBlock)
 			rb.WriteByte('\n')
 		}
+		// lambda 定义（env typedef + static 函数）必须先于使用点：此前漏拼
+		// lambdaBlock，多 TU 下被导入文件的 lambda（如 kw_on(btn, "click",
+		// fn(...) {...})）在自身 TU 内只有调用表达式没有定义，clang 报
+		// use of undeclared identifier _kaula_lambda_N_env
+		// （实测事故：kaulaweb counter/backend_wasm 的定义 TU）。
+		if cg.lambdaBlock != "" {
+			rb.WriteString(cg.lambdaBlock)
+			rb.WriteByte('\n')
+		}
 		rb.WriteString(cg.classImplCode.String())
 		rb.WriteByte('\n')
 		rb.WriteString(functionCode.String())
@@ -3545,6 +3576,9 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 			resultBuilder.Grow(allIncludes.Len() + forwardDecls.Len() + globalVars.Len() + typeCode.Len() + functionCode.Len() + mainCode.Len() + 256)
 			resultBuilder.WriteString(allIncludes.String())
 			resultBuilder.WriteString("\n\n")
+			if cg.tuMode == "" {
+				resultBuilder.WriteString(cg.closureTypeCode.String())
+			}
 			resultBuilder.WriteString(cg.genericTypeCode.String())
 			// 修复: typedef/struct/enum/type alias (typeCode) 必须在函数前置声明
 			// (forwardDecls) 之前输出，否则当导出函数签名中含有简单枚举/type alias/
@@ -3572,10 +3606,20 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				resultBuilder.WriteByte('\n')
 			}
 
+			// lambda 定义必须先于使用点（无模板回退路径此前漏拼 lambdaBlock，
+			// 症状同定义 TU 短路径：_kaula_lambda_N_env 未声明）。
+			if cg.lambdaBlock != "" {
+				resultBuilder.WriteString(cg.lambdaBlock)
+				resultBuilder.WriteByte('\n')
+			}
+
 			// class 构造器/方法体：依赖 forwardDecls（顶层函数原型）与全局变量，
 			// 故置于两者之后、普通函数体之前
 			funcOffset = globalOffset + strings.Count(globalVars.String(), "\n") + 1 +
 				strings.Count(cg.classImplCode.String(), "\n") + 1
+			if cg.lambdaBlock != "" {
+				funcOffset += 1 + strings.Count(cg.lambdaBlock, "\n")
+			}
 			resultBuilder.WriteString(cg.classImplCode.String())
 			resultBuilder.WriteByte('\n')
 			resultBuilder.WriteString(functionCode.String())
@@ -3644,7 +3688,11 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				typeCodeWithClassGlobals += "\n" + classGlobalVars.String()
 			}
 			// 合并顺序: generic 实例化类型 → 本地 typedef → 函数前置声明
-			typeAndForward := cg.genericTypeCode.String() +
+			typeAndForward := ""
+			if cg.tuMode == "" {
+				typeAndForward += cg.closureTypeCode.String()
+			}
+			typeAndForward += cg.genericTypeCode.String() +
 				typeCodeWithClassGlobals + "\n\n" +
 				forwardDecls.String()
 			result = strings.ReplaceAll(result, "{{type_code}}", typeAndForward)
@@ -3710,6 +3758,9 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 		resultBuilder.Grow(allIncludes.Len() + cg.genericTypeCode.Len() + forwardDecls.Len() + globalVars.Len() + typeCode.Len() + functionCode.Len() + 16)
 		resultBuilder.WriteString(allIncludes.String())
 		resultBuilder.WriteString("\n")
+		if cg.tuMode == "" {
+			resultBuilder.WriteString(cg.closureTypeCode.String())
+		}
 		resultBuilder.WriteString(cg.genericTypeCode.String())
 		// 修复: typedef/struct/enum/type alias (typeCode) 必须在函数前置声明
 		// (forwardDecls) 之前输出，避免导出函数签名含简单枚举/type alias/
@@ -4615,6 +4666,29 @@ func (cg *CodeGenerator) instantiateGenericFunction(fnStmt *ast.FunctionStatemen
 // getProgram 获取程序 AST（简化实现，实际需要从编译器获取）
 func (cg *CodeGenerator) getProgram() *ast.Program {
 	return cg.program
+}
+
+// resolveTypeAlias 把类型别名解析到其底层类型表达式（供闭包调用/字段类型判定）。
+// 未登记的名字原样返回；带环或过深链时停止。
+func (cg *CodeGenerator) resolveTypeAlias(t string) string {
+	cur := strings.TrimSpace(t)
+	if cur == "" || cg.program == nil {
+		return cur
+	}
+	for i := 0; i < 16; i++ {
+		next := ""
+		for _, s := range cg.program.Statements {
+			if ta, ok := s.(*ast.TypeAliasStatement); ok && ta != nil && ta.Name == cur && !ta.IsAdopt {
+				next = strings.TrimSpace(ta.UnderlyingType)
+				break
+			}
+		}
+		if next == "" || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
 }
 
 // MangleGenericTypeName 生成泛型类型实例化后的 C 类型名（不含 K_ 前缀）。

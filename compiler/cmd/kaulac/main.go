@@ -679,6 +679,18 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 	localParser.SetSkipMainCheck(true)
 	errCountBefore := len(s.errorCollector.Errors())
 	localProgram := localParser.Parse()
+	if os.Getenv("KAULA_DEBUG_LOCAL_IMP") == "1" {
+		fmt.Printf("[DBG-PARSE] %s hasErr=%v ecErrs=%d lexErrs=%d\n",
+			absPath, localParser.HasErrors(), len(s.errorCollector.Errors())-errCountBefore,
+			len(localParser.LexerErrorCollector().Errors()))
+		if localParser.HasErrors() {
+			for _, e := range localParser.LexerErrorCollector().Errors() {
+				if e != nil {
+					fmt.Printf("[DBG-LEXERR] %s %d:%d %s\n", absPath, e.Line, e.Column, e.Message)
+				}
+			}
+		}
+	}
 
 	if len(s.errorCollector.Errors()) > errCountBefore {
 		fmt.Printf("[Multi-file] Parse errors in %s\n", localPath)
@@ -793,7 +805,25 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 	localAnalyzer.SetLocalModuleFuncs(collectLocalAllFuncs(localReg))
 	localAnalyzer.SetLocalPubVars(collectLocalPubVars(localReg))
 	localAnalyzer.SetLocalPubTypes(localPubTypes)
+	if os.Getenv("KAULA_DEBUG_LOCAL_IMP") == "1" && (strings.HasSuffix(absPath, "app.kl") || strings.HasSuffix(absPath, "p67lib.kl")) {
+		for idx, st := range localProgram.Statements {
+			fmt.Printf("[DBG-STMT] %s[%d] %T\n", absPath, idx, st)
+		}
+	}
 	prefixStmts, prefixFuncs := collectLocalPrefixDefs(localReg)
+	if os.Getenv("KAULA_DEBUG_LOCAL_IMP") == "1" {
+		dbgFuncs := collectLocalAllFuncs(localReg)
+		dbgImports := 0
+		for _, st := range localProgram.Statements {
+			if im, ok := st.(*ast.ImportStatement); ok {
+				dbgImports++
+				fmt.Printf("[DBG-IMP] %s: local=%v raw=%q path=%q paths=%v\n",
+					absPath, im.IsLocal, im.Path, im.LocalPath, im.LocalPaths)
+			}
+		}
+		fmt.Printf("[DBG] compileFile %s depDir=%s srcLen=%d srcHead=%q stmts=%d nImports=%d order=%v nFuncs=%d has_get_kid=%v\n",
+			absPath, depDir, len(localSource), localSource[:40], len(localProgram.Statements), dbgImports, localReg.order, len(dbgFuncs), dbgFuncs["kw_elem_get_kid"])
+	}
 	flushLocalImportParseErrors(s.errorCollector)
 	if len(prefixStmts) > 0 || len(prefixFuncs) > 0 {
 		localAnalyzer.SetLocalExternalPrefixes(prefixStmts, prefixFuncs)
@@ -894,8 +924,8 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 					s.probeGenericsByPath[fn] = absPath
 				}
 			}
-			if art.Prelude != "" {
-				s.tuPreludeParts = append(s.tuPreludeParts, art.Prelude)
+			if art.Prelude != "" || art.ClosureDefs != "" {
+				s.tuPreludeParts = append(s.tuPreludeParts, art.ClosureDefs+art.Prelude)
 			}
 			if art.Header != "" {
 				guard := codegen.TUHeaderGuard(absPath)
@@ -906,7 +936,7 @@ func (s *localCompileState) compileFile(localPath string, inputDir string) {
 		s.tus = append(s.tus, &localImportTU{
 			Path:        absPath,
 			Source:      art.Source,
-			Prelude:     art.Prelude,
+			Prelude:     art.ClosureDefs + art.Prelude,
 			Header:      art.Header,
 			GenericDefs: art.GenericDefs,
 			UsedModules: art.UsedModules,
@@ -4272,12 +4302,18 @@ func newLocalImportRegistry(program *ast.Program, inputDir string) *localImportR
 				localParser.EnableLogging(false)
 				localProgram := localParser.Parse()
 				if localParser.HasErrors() {
+					if os.Getenv("KAULA_DEBUG_LOCAL_IMP") == "1" {
+						fmt.Printf("[DBG-REG] parse-fail %s\n", absPath)
+					}
 					noteLocalImportParseErrors(localParser)
 					continue
 				}
 				reg.order = append(reg.order, absPath)
 				reg.progs[absPath] = localProgram
 				visit(localProgram, filepath.Dir(absPath))
+				if os.Getenv("KAULA_DEBUG_LOCAL_IMP") == "1" {
+					fmt.Printf("[DBG-REG] parsed %s stmts=%d\n", absPath, len(localProgram.Statements))
+				}
 			}
 		}
 	}
@@ -5801,10 +5837,44 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		}
 	}
 
+	// pkglib 第三方库的 include 路径必须落在 `-x none` 标记之前：
+	// 多 TU 构建按 `-x none` 把参数切分为编译段/链接段（multi_tu.go
+	// splitLinkInputs），排在其后的 -I 只进链接命令行，不会传给各 TU 的
+	// clang -c，第三方头（如 webview/core/include/webview.h）include 失败。
+	// 实测事故：backend_smoke 多 TU 编译报 fatal error: 'webview/.../webview.h'
+	// file not found，而单 TU 同参数正常（clang 的 -I 本身与位置无关）。
+	pkgIncludeArgs := []string{}
+	if stdlibConfig != nil && (cfg == nil || !cfg.Freestanding) {
+		for _, lib := range stdlibConfig.ThirdParty {
+			used := false
+			for _, mod := range usedModules {
+				if mod == lib.Name {
+					used = true
+					break
+				}
+			}
+			if !used || lib.IncludePath == "" {
+				continue
+			}
+			incPath := lib.IncludePath
+			// 跨平台兼容：json 中记录的绝对路径在当前机器不存在时，
+			// 回退到工作目录下的 pkglib 目录（与下方链接段逻辑一致）
+			if _, err := os.Stat(incPath); err != nil {
+				fallbackInc := filepath.Join(workDir, "pkglib")
+				if _, fbErr := os.Stat(fallbackInc); fbErr == nil {
+					incPath = fallbackInc
+				}
+			}
+			pkgIncludeArgs = append(pkgIncludeArgs, "-I", incPath)
+		}
+	}
+
 	// 合并所有 std .o 为单个 std.lib（减少链接器处理的文件数）
 	// 裸机模式下跳过 std.lib（使用 -nostdlib，不需要标准库）
 	// Windows 下直接链接 .o 文件，避免 llvm-lib 产生的 COFF 库损坏
 	if cfg == nil || !cfg.Freestanding {
+		// 第三方 include 先于 -x none：保证多 TU 切分后仍在编译段
+		clangArgs = append(clangArgs, pkgIncludeArgs...)
 		if useInstalledLibraries {
 			clangArgs = append(clangArgs,
 				"-x", "none",
@@ -5939,19 +6009,8 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 					}
 				}
 			}
-			// 添加 include 路径
-			if lib.IncludePath != "" {
-				incPath := lib.IncludePath
-				// 跨平台兼容：json 中记录的绝对路径在当前机器不存在时，
-				// 回退到工作目录下的 pkglib 目录
-				if _, err := os.Stat(incPath); err != nil {
-					fallbackInc := filepath.Join(workDir, "pkglib")
-					if _, fbErr := os.Stat(fallbackInc); fbErr == nil {
-						incPath = fallbackInc
-					}
-				}
-				clangArgs = append(clangArgs, "-I", incPath)
-			}
+			// include 路径已在上方（-x none 之前）统一添加，保证多 TU
+			// 切分后仍处于编译段；这里只负责 -L / -l 等链接段参数。
 			// 添加库搜索路径
 			if resolvedLibDir != "" {
 				libPath := resolvedLibDir
