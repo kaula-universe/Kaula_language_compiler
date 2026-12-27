@@ -1,0 +1,97 @@
+// kmm5_region_auto_free.kl — V5 region 自动配对回收（region_auto_free.go）
+//
+// 覆盖四种路径，全部走「作用域出口 / return / break 自动 kmm5_region_free」：
+//   1) 函数作用域出口：region_new 无显式 free → 出口自动回收；
+//   2) 循环体作用域出口：每轮迭代声明的 region 逐轮回收（不累积）；
+//   3) break 路径：break 跳出前回收循环内声明的 region；
+//   4) 显式 free 优先：手写 region_free 的 region 绝不二次自动回收。
+// 借用语义：region 句柄传给只做 bump 的函数（fill）视为借用，不阻止自动回收。
+// 数据收敛：若自动回收失效，本测试会在内存受限环境因 region 泄漏放大而
+// 明显变慢/OOM；正确性由校验和逐轮一致保证。
+
+import std.io
+import std.memory
+
+struct Cell {
+    tag: i64
+    val: i64
+}
+
+fn fill(region: void*, n: i64, salt: i64) i64 {
+    i64 sum = 0
+    i64 i = 0
+    while i < n {
+        Cell* c = as<Cell*>(std.memory.kmm5_alloc_in(16, region))
+        c.tag = i
+        c.val = (i + salt) % 97
+        sum = sum + c.val
+        i = i + 1
+    }
+    return sum
+}
+
+fn main() {
+    i64 ok = 1
+
+    // 1) 函数作用域出口自动回收（嵌套块作用域）
+    i64 expect1 = 0
+    {
+        void* r1 = std.memory.kmm5_region_new()
+        expect1 = fill(r1, 8, 1)
+    }
+    i64 expect1b = 0
+    {
+        void* r1 = std.memory.kmm5_region_new()
+        expect1b = fill(r1, 8, 1)
+    }
+    if expect1 != expect1b {
+        ok = 0
+    }
+
+    // 2) 循环体逐轮自动回收 + 校验和稳定
+    i64 expect2 = 0
+    i64 i = 0
+    while i < 500 {
+        void* r = std.memory.kmm5_region_new()
+        i64 s = fill(r, 32, 2)
+        if i == 0 {
+            expect2 = s
+        }
+        if s != expect2 {
+            ok = 0
+        }
+        i = i + 1
+    }
+
+    // 3) break 路径：跳出前回收循环内 region
+    i64 j = 0
+    while j < 50 {
+        void* rb = std.memory.kmm5_region_new()
+        i64 sb = fill(rb, 16, 3)
+        if sb <= 0 {
+            ok = 0
+        }
+        if j == 10 {
+            break
+        }
+        j = j + 1
+    }
+
+    // 4) 显式 free 保持现状（手动配对语义不变）
+    i64 k = 0
+    while k < 50 {
+        void* rm = std.memory.kmm5_region_new()
+        i64 sm = fill(rm, 16, 4)
+        if sm <= 0 {
+            ok = 0
+        }
+        std.memory.kmm5_region_free(rm)
+        k = k + 1
+    }
+
+    if ok == 1 {
+        std.io.println("REGION-AUTO-FREE-OK")
+    } else {
+        std.io.println("FAIL REGION-AUTO-FREE")
+    }
+}

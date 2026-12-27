@@ -1,0 +1,130 @@
+# no_kmm_manual_management.kl —— #[no_kmm] 强化语义的运行期回归
+#
+# 语义：#[no_kmm] 标注的函数体内，编译器不发射任何 KMM 生命周期代码
+# （函数级/块级作用域、survivor checkpoint/rewind、per-object survivor_free、
+# deepfree、String 载荷回收、promote、region 自动配对回收），内存全部
+# 交给用户显式管理。生成侧"零 KMM 记号"由 Go 单测
+# compiler/internal/codegen/no_kmm_scope_test.go 守住；本用例守运行期
+# 行为：加了 no_kmm 之后结果必须仍然正确，不能因为少了自动回收就把
+# 还在用的对象提前还掉，也不能因为少提升就返回悬垂指针。
+#
+# 覆盖：分支块/std_malloc 指针、循环体字符串、class 实例、提前 return、
+# 指针返回（手动管理）、String 返回、#[no_kmm] 主函数。
+
+import std.io
+import std.memory
+import std.string
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+class Point {
+    x: i64
+    y: i64
+
+    constructor(i64 x0, i64 y0) {
+        self.x = x0
+        self.y = y0
+    }
+
+    fn norm2() i64 {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+struct Node {
+    value: i64
+    next: Node*
+}
+
+# 分支块：系统 malloc 的缓冲 + 短字符串拼接都在 no_kmm 下正常工作
+#[no_kmm]
+fn branches(bool flag, i64 n) i64 {
+    i64 total = 0
+    if flag && n > 2 {
+        void* buf = std.memory.std_malloc(64)
+        String s = "hello" + "world"
+        total = s.length() + 1
+        std.memory.std_free(buf)
+    } else {
+        if n > 1 {
+            total = 2
+        } else {
+            total = 3
+        }
+    }
+    return total
+}
+
+# 循环体 + class 实例：没有自动回收，也没有提前释放仍在用的对象
+#[no_kmm]
+fn loops(i64 n) i64 {
+    i64 acc = 0
+    i64 i = 0
+    while i < n {
+        String s = "aaaaaaaaaaaaaaaaaaaaaaaa" + "bbbbbbbbbbbbbbbbbbbbbbbb"
+        acc = acc + s.length()
+        i = i + 1
+    }
+    for j in range(0, n) {
+        acc = acc + j
+    }
+    {
+        Point p = Point(3, 4)
+        acc = acc + p.norm2()
+    }
+    return acc
+}
+
+# 提前 return：跳转路径同样不插入回收
+#[no_kmm]
+fn early(i64 n) i64 {
+    i64 i = 0
+    while i < n {
+        if i == 3 {
+            return i
+        }
+        String t = "early" + "exit"
+        i = i + t.length() - 4
+    }
+    return 0
+}
+
+# 指针返回：手动管理生命周期，不得因"分配大小未知"被判为逃逸错误
+#[no_kmm]
+fn make_node(i64 v) Node* {
+    Node* nd = as<Node*>(std.memory.std_malloc(16))
+    nd.value = v
+    return nd
+}
+
+# String 返回：不做 string_clone_global 提升，调用方拿到的是同一份载荷
+#[no_kmm]
+fn join(String a, String b) String {
+    String s = a + b
+    return s
+}
+
+# 主函数也能标 no_kmm
+#[no_kmm]
+fn main() {
+    check(branches(true, 5) == 11, "no_kmm if/else + std_malloc")
+    check(branches(false, 1) == 3, "no_kmm nested else")
+    check(loops(3) == 3 * 48 + 3 + 25, "no_kmm while/for/class instance")
+    check(early(9) == 0, "no_kmm early return")
+
+    Node* nd = make_node(42)
+    check(nd.value == 42, "no_kmm pointer return usable")
+    std.memory.std_free(as<void*>(nd))
+
+    String j = join("kaula", "!")
+    check(j.length() == 6, "no_kmm String return length")
+    check(std.string.string_equals(j, std.string.create("kaula!")), "no_kmm String return content")
+
+    std.io.println("no_kmm manual management OK")
+}

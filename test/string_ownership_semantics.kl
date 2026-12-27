@@ -1,0 +1,67 @@
+# string_ownership_semantics.kl —— string_create 复制语义与 std.string.borrow 借用视图回归语料
+#
+# 回归背景（Bug2）：`String text = std.string.create(data)` 中 string_create 的
+# Move/Copy 语义需要显式化：
+#   - string_create 是**复制**语义（Copy）：载荷拷入 SSO（≤15 字节）或新 KMM
+#     缓冲区，返回的 String 独占自己的载荷。因此代码生成器在创建后对源缓冲区
+#     data 发射回收（KMM 来源 → kmm_v4_survivor_free；extern 来源 → 按约定跳过）
+#     不会产生悬垂指针（UAF）——这是正确行为，由本语料锁定。
+#   - std.string.borrow 是**借用**语义（零拷贝视图，本轮新增）：长串直接别名
+#     源缓冲区，不分配、不复制。契约：视图生命周期不得超过源缓冲区；编译器对
+#     借用视图变量跳过结构性回收（string_survivor_free），载荷由源缓冲区的
+#     所有者按原计划释放。适用于「读完即弃」的只读场景，避免一次全量拷贝。
+#   - 借用视图跨函数返回由编译器自动克隆（string_copy），调用方的回收不会
+#     释放仍归源所有者所有的缓冲区。
+
+import std.io
+import std.string
+import std.fs
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+# 借用视图跨函数返回：编译器自动克隆，返回值独占载荷
+fn view_of(data: char*) String {
+    return std.string.borrow(data)
+}
+
+fn main() {
+    # 准备一个超过 SSO 容量的文件（长串才走指针别名路径）
+    # 临时文件用相对路径（工作目录 = 仓库根），不硬编码 POSIX 的 "/tmp/..."：
+    # Windows 上 "/tmp/..." 不存在 → 写文件失败 → 本语料在 Windows CI 上是红的。
+    String path = std.string.create("kaula_bug2_data.txt")
+    String payload = std.string.create("bug2_semantics_payload_longer_than_sso_capacity_1234")
+    bool written = std.fs.fs_write_file(path, payload, std.string.length(payload))
+    check(written, "fs_write_file")
+
+    u64 size = 0
+    char* data = std.fs.fs_read_file(path, &size)
+    check(data != null, "fs_read_file non-null")
+
+    # —— 复制语义基线：create 后释放源缓冲区安全（无悬垂）——
+    String text = std.string.create(data)
+    check(std.string.string_equals(text, payload), "create copies payload")
+    check(as<i64>(std.string.length(text)) == as<i64>(size), "create length equals file size")
+
+    # —— 借用视图：零拷贝，内容与源一致 ——
+    String view = std.string.borrow(data)
+    check(std.string.string_equals(view, payload), "borrow view content")
+    check(as<i64>(std.string.length(view)) == as<i64>(size), "borrow view length")
+
+    # —— 视图跨函数返回：自动克隆 ——
+    String returned = view_of(data)
+    check(std.string.string_equals(returned, payload), "borrowed view returned as owned clone")
+
+    # —— create 与 borrow 内容一致（同一源） ——
+    check(std.string.string_equals(text, view), "create and borrow agree")
+
+    # 清理临时文件（相对路径写在工作目录，用完即删）
+    std.fs.fs_remove(path)
+
+    std.io.println("done")
+}

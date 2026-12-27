@@ -1,0 +1,29 @@
+// stdlib_args_edge_cases.kl — std.args 命令行参数访问边界用例
+//
+// 覆盖：argc/argv 索引边界（负数、越界）、空参数、SSO 临界（>15 字节）、
+// 严格十进制解析（正负零、上下界、空白、尾随字符、溢出、下溢）、
+// long 字符串（>15 字节走 KMM 堆）与全参数遍历。
+import std.io
+import std.args
+
+fn main() {
+    i64 count = std.args.kaula_args_count()
+    std.io.println("COUNT", count)
+
+    i64 i = 0
+    while i < count {
+        std.io.println("ARG", i, std.args.kaula_args_get(as<i32>(i)))
+        i = i + 1
+    }
+
+    std.io.println("NEG_STR", "[", std.args.kaula_args_get(-1), "]")
+    std.io.println("OOB_STR", "[", std.args.kaula_args_get(100000), "]")
+    std.io.println("NEG_I64", std.args.kaula_args_get_i64(-1, -777))
+    std.io.println("OOB_I64", std.args.kaula_args_get_i64(100000, -888))
+
+    i64 idx = 1
+    while idx < count {
+        std.io.println("PARSE", idx, std.args.kaula_args_get_i64(as<i32>(idx), -999))
+        idx = idx + 1
+    }
+}

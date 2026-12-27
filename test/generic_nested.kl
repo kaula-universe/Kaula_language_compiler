@@ -1,0 +1,91 @@
+# generic_nested.kl —— 泛型嵌套类型替换回归语料
+# 验证：泛型函数的形参/返回类型里含「泛型类型构造器 + 类型参数」（Pair<T>、
+# Vec<T>、Entry<K,V>、T*）时，调用点显式类型实参能递归替换，sema 不再误报
+# arg_type_mismatch / assign_type_mismatch。这是容器（Vec<T>/LinkedList<T>/
+# HashMap<K,V>）自举的前置能力。
+import std.io
+import std.memory
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+struct Pair<T> {
+    first: T,
+    second: T
+}
+
+struct Entry<K, V> {
+    key: K,
+    val: V
+}
+
+struct Vec<T> {
+    data: T*,
+    len: i64,
+    cap: i64
+}
+
+# 泛型 struct 作形参 + 返回值
+fn swap<T>(p: Pair<T>) Pair<T> {
+    T tmp = p.first
+    p.first = p.second
+    p.second = tmp
+    return p
+}
+
+# 多类型参数（K、V 均需替换）
+fn make_entry<K, V>(k: K, v: V) Entry<K, V> {
+    Entry<K, V> e
+    e.key = k
+    e.val = v
+    return e
+}
+
+# 泛型指针形参（T* → i32*）
+fn write_slot<T>(p: T*, x: T) {
+    p[0] = x
+}
+
+# 泛型 struct 容器：push 传入 Vec<T> 并返回 Vec<T>
+fn vec_push<T>(v: Vec<T>, x: T) Vec<T> {
+    if v.len < v.cap {
+        v.data[v.len] = x
+        v.len = v.len + 1
+    }
+    return v
+}
+
+fn main() {
+    # 1. 泛型 struct 形参 + 返回值替换
+    Pair<i32> p
+    p.first = 1
+    p.second = 2
+    p = swap<i32>(p)
+    check(p.first == 2 && p.second == 1, "generic_nested: Pair<T> swap")
+
+    # 2. 多类型参数
+    Entry<string, i32> e = make_entry<string, i32>("k", 42)
+    check(e.val == 42, "generic_nested: Entry<K,V> make")
+
+    # 3. 泛型指针形参
+    i32* arr = as<i32*>(std.memory.kmm5_alloc(16))
+    write_slot<i32>(arr, 9)
+    check(arr[0] == 9, "generic_nested: T* write_slot")
+
+    # 4. 泛型容器 push（Vec<T> 形参 + 返回）
+    Vec<i32> v
+    v.cap = 8
+    v.len = 0
+    v.data = as<i32*>(std.memory.kmm5_alloc(32))
+    v = vec_push<i32>(v, 10)
+    v = vec_push<i32>(v, 20)
+    v = vec_push<i32>(v, 30)
+    check(v.len == 3 && v.data[0] + v.data[1] + v.data[2] == 60, "generic_nested: Vec<T> push")
+
+    std.io.println("--- generic_nested done ---")
+}

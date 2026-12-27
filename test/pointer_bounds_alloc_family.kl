@@ -1,0 +1,52 @@
+# pointer_bounds_alloc_family.kl —— 越界护栏收尾：calloc / kmm5 系分配参与
+# 边界验证（接续 pointer_bounds_safety.kl）。
+#
+# 本语料锁定 malloc-like 名单统一后的正向口径：calloc 双参乘积、kmm5 系
+# 单参 size 都能正确换算容量，边界内访问零检查、运行期索引走 debug 护栏。
+# 负向（越界 expect-fail）见 test/errors/p10b_calloc_oob.kl 与
+# p10c_kmm5_alloc_oob.kl。
+
+import std.io
+import std.memory
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    # 1. calloc(count, size)：16*4=64 字节 = 16 个 i32，边界内访问
+    i32* a = as<i32*>(std.memory.kmm_v4_calloc(16, 4))
+    a[0] = 7
+    a[15] = 9
+    check(a[0] == 7 && a[15] == 9, "bounds: calloc count*size in-bounds")
+
+    # 2. calloc 运行期索引（debug 护栏覆盖）
+    i64 idx = 3
+    a[idx] = 8
+    check(as<i64>(a[idx]) == 8, "bounds: calloc runtime index")
+
+    # 3. kmm5_alloc：16 字节 = 4 个 i32
+    i32* b = as<i32*>(std.memory.kmm5_alloc(16))
+    b[0] = 2
+    b[3] = 3
+    check(b[0] + b[3] == 5, "bounds: kmm5_alloc in-bounds")
+
+    # 4. kmm5_alloc_zero：8 字节 = 2 个 i32
+    i32* c = as<i32*>(std.memory.kmm5_alloc_zero(8))
+    c[0] = 4
+    c[1] = 5
+    check(c[0] + c[1] == 9, "bounds: kmm5_alloc_zero in-bounds")
+
+    # 5. calloc 运行期 count（字节数静态不可证）→ 保守放行不误报
+    i64 n = 16
+    i32* d = as<i32*>(std.memory.kmm_v4_calloc(n, 4))
+    d[0] = 1
+    d[15] = 15
+    check(d[0] == 1 && d[15] == 15, "bounds: calloc runtime count passthrough")
+
+    std.io.println("done")
+}

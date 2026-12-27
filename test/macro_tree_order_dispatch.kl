@@ -1,0 +1,21 @@
+// 宏回归：规则顺序打乱后变量仍按类型分派（修复前全命中第一条 string）
+// 预期输出：[i64] 42 / [string] hi / [bool] 1 / [f64] 3.14 / [i64] 77 / [string] lit
+import std.io
+
+#[prefix] fn kind(tree(string), v) { std.io.println("[string]", $v) }
+#[prefix] fn kind(tree(bool), v)  { std.io.println("[bool]", $v) }
+#[prefix] fn kind(tree(f64), v)   { std.io.println("[f64]", $v) }
+#[prefix] fn kind(tree(i64), v)   { std.io.println("[i64]", $v) }
+
+fn main() {
+    i64 n = 42
+    string s = "hi"
+    bool flag = true
+    f64 pi = 3.14
+    @kind(v = n)
+    @kind(v = s)
+    @kind(v = flag)
+    @kind(v = pi)
+    @kind(v = 77)
+    @kind(v = "lit")
+}

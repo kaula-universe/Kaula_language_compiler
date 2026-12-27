@@ -1,0 +1,11 @@
+// kaulac:expect-fail pointer_index_out_of_bounds
+// 有界指针负向语料：calloc 双参（count, size）分配必须在编译期换算为
+// count*size 字节数并拦截常量越界。kmm_v4_calloc(16, 4) = 64 字节 =
+// 16 个 i32，p[20] 越界。此前 unwrapMallocLike 未识别 calloc，此分支为
+// 死代码，仅 debug 护栏兜底（release 漏检）。
+import std.memory
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm_v4_calloc(16, 4))
+    p[20] = 1
+}

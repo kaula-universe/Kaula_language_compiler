@@ -1,0 +1,45 @@
+// kmm5_sor_break_scope.kl — KBUG_SOR_DOWHILE_BREAK 回归测试
+//
+// 场景：SOR/含 survivor 类型的循环体被 do-while(0) KMM 区间包裹时，
+// 区间内的 break/continue 会命中 do-while(0) 而不是外层循环：
+//   - 跳过 kmm_v4_scope_pop → 作用域栈泄漏（叠加 3GB 级内存增长）；
+//   - 跳过区间内剩余语句（循环自增）→ 循环条件永不推进 → 死循环。
+// 修复前本程序在 --sor 模式下必然挂死；修复后必须在时限内正常退出
+// 且计数正确。默认（offset 裸块）模式行为不变。
+import std.io
+import std.memory
+
+fn main() {
+    // break：必须在 j==3 处真正跳出循环（修复前死循环）
+    i64 broke_at = -1
+    i64 j = 0
+    while j < 100 {
+        void* r1 = std.memory.kmm5_region_new()
+        if j == 3 {
+            broke_at = j
+            break
+        }
+        j = j + 1
+    }
+    if broke_at != 3 {
+        std.io.println("FAIL break")
+    }
+
+    // continue：奇数计数必须推进（修复前死循环）
+    i64 hits = 0
+    i64 k = 0
+    while k < 20 {
+        void* r2 = std.memory.kmm5_region_new()
+        if k % 2 == 0 {
+            k = k + 1
+            continue
+        }
+        hits = hits + 1
+        k = k + 1
+    }
+    if hits != 10 {
+        std.io.println("FAIL continue")
+    }
+
+    std.io.println("SOR-BREAK-SCOPE-OK")
+}

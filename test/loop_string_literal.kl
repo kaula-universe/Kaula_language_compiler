@@ -1,0 +1,69 @@
+# loop_string_literal.kl —— Bug1 循环内字面量字符串零分配优化回归语料
+#
+# 回归背景：贪吃蛇这类 60 FPS 高频刷新的程序，渲染循环里每轮迭代执行
+# `String row = std.string.create("……")`：每轮一次 KMM 分配 + 全量 memcpy
+# + 出口一次 string_survivor_free。纯字面量的内容编译期已知，逐轮
+# 「分配-拷贝-放弃」纯属浪费。
+#
+# 优化（loop_string_lit.go）：循环体内声明的 String 局部变量、初始值为纯
+# 字面量（字面量/拼接链，编译期折叠）且总长 > SSO 容量（15 字节）时，生成
+# `static const char __kaula_static_str_N[]` + `string_wrap` 别名——
+# 零堆分配、零拷贝、逐轮零工作。
+#
+# 安全性：静态别名复用借用视图防护（MarkBorrowedString）——结构性回收跳过、
+# 即便逃逸 free 也是安全 no-op、跨函数返回自动克隆、写入聚合字段走
+# clone-on-write。唯一风险是变异（string_set_char_at 会污染共享常量），
+# 生成前扫描整个函数体：重赋值 / set_char_at / 取地址任一命中即保守回退
+# string_create。
+
+import std.io
+import std.string
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn expect(String got, String want, string label) {
+    check(std.string.string_equals(got, want), label)
+}
+
+fn main() {
+    # 1. 循环内纯字面量（>SSO）：静态别名，内容逐轮一致
+    for i in range(3) {
+        String border = std.string.create("+--------------------------------------+")
+        expect(border, std.string.create("+--------------------------------------+"), "loop literal content")
+    }
+
+    # 2. 字面量拼接链（>SSO）：编译期折叠为单个静态常量
+    for i in range(2) {
+        String sep = std.string.create("[======" + "------" + "======]")
+        expect(sep, std.string.create("[======------======]"), "loop literal concat fold")
+    }
+
+    # 3. 短字面量（≤SSO）：既有 SSO 路径，内容一致
+    for i in range(2) {
+        String dot = std.string.create(".")
+        expect(dot, std.string.create("."), "short literal stays SSO")
+    }
+
+    # 4. 变异场景：保守回退 string_create（不污染静态常量），逐轮值正确
+    for i in range(2) {
+        String mutableLit = std.string.create("abcdefghijklmnopqrstuvwxyz")
+        std.string.string_set_char_at(mutableLit, 0, as<char>(90))
+        expect(mutableLit, std.string.create("Zbcdefghijklmnopqrstuvwxyz"), "mutation keeps create path")
+        expect(mutableLit, std.string.create("Zbcdefghijklmnopqrstuvwxyz"), "mutation stable across iterations")
+    }
+
+    # 5. 循环内重赋值到外层变量：赋值语句不别名，内容正确
+    String kept = ""
+    for i in range(2) {
+        kept = std.string.create("outer_scope_visible_long_literal")
+    }
+    expect(kept, std.string.create("outer_scope_visible_long_literal"), "reassign target unaffected")
+
+    std.io.println("done")
+}

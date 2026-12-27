@@ -1,0 +1,12 @@
+// kaulac:expect-fail pointer_int_roundtrip
+// 有界指针负向语料：指针经整数强转（as<i64>(p)）打平、做算术偏移后再转回
+// （as<i32*>(addr)），extent 容量信息在算术污染后不可恢复，必须在编译期拦截。
+import std.memory
+
+fn main() {
+    i32* p = as<i32*>(std.memory.kmm_v4_alloc(16))
+    p[0] = 7
+    i64 addr = as<i64>(p) + 10000
+    i32* q = as<i32*>(addr)
+    q[0] = 99
+}

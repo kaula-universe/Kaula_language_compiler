@@ -1,0 +1,36 @@
+// 回归（KBUG_TREE_BODY_SECOND_STMT）：tree 体多语句解析——
+// 修复前 body 循环每条语句后多做一次 nextToken()，吞掉下一条语句的
+// 首个 token：`std.io.println` 被解析成 `io.println`（sem 报 undefined 'io'），
+// `n * 2` 被解析成残缺表达式（C 阶段产出 `*2;` 崩 clang）。
+// 修复后 tree 体与普通块使用同一循环约定，逐条语句完整解析。
+// 预期输出：a / b / 0 / 5 / done
+import std.io
+
+#[prefix] fn twice() {
+    tree twice {
+        std.io.println("a")
+        std.io.println("b")
+    }
+}
+
+#[prefix] fn countdown() {
+    tree countdown {
+        i64 n = 3
+        while n > 0 { n = n - 1 }
+        std.io.println(n)
+    }
+}
+
+#[prefix] fn scoped(m: i64) {
+    tree scoped {
+        m * 2
+        std.io.println(m)
+    }
+}
+
+fn main() {
+    @twice()
+    @countdown()
+    @scoped(m = 5)
+    std.io.println("done")
+}

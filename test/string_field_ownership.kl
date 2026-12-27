@@ -1,0 +1,99 @@
+# string_field_ownership.kl —— String 载荷所有权边界回归语料
+#
+# 回归背景（Bug3）：聚合结构（class/struct）的 String 字段此前与外部 String
+# 变量**浅拷贝共享载荷**。当聚合实例在作用域出口触发 __kaula_deepfree_T
+# （P-B 深释放）时，字段载荷被释放一次；随后 main 的结构性
+# string_survivor_free(save) 又对同一堆指针释放一次 —— survivor slab 路径
+# 重复入垃圾箱（同一槽位可能被二次发放 → 静默内存损坏）。
+#
+# 修复口径（ownership_clone.go）：String 载荷跨界一律 clone（string_copy，
+# SSO 感知：len<=15 零堆分配）。四条边界路径：
+#   1. 写入  obj.field = s          → clone-on-write（先克隆、再释放旧自有载荷）
+#   2. 读出  String v = obj.field   → clone-on-read
+#   3. 赋值  v = obj.field          → clone-on-read
+#   4. 返回  return obj.field / return 形参 → clone-on-return
+# 不变量：每个 String 堆载荷在任意时刻恰好一个所有者，单次释放。
+
+import std.io
+import std.string
+
+class SnakeGame {
+    savePath: String
+    statsPath: String
+    title: String
+    score: i64
+
+    constructor(String save, String stats, String t) {
+        self.savePath = save
+        self.statsPath = stats
+        self.title = t
+        self.score = 0
+    }
+}
+
+fn check(bool cond, string label) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn expect(String got, String want, string label) {
+    check(std.string.string_equals(got, want), label)
+}
+
+# 路径 4（形参返回）：载荷归调用方实参所有，返回值必须独占克隆
+fn passthrough(s: String) String {
+    return s
+}
+
+# 路径 4（字段返回）
+fn pick(g: SnakeGame) String {
+    return g.savePath
+}
+
+fn main() {
+    # —— 路径 1：构造器参数写入字段（clone-on-write）——
+    String save = std.string.create("savefile_for_the_whole_game_progress_and_checkpoints.dat")
+    String stats = std.string.create("statistics_file_long_name_for_the_game_storage.dat")
+    String gameTitle = std.string.create("a_very_snake_game_title_exceeding_sso")
+    SnakeGame g = SnakeGame(save, stats, gameTitle)
+    expect(g.savePath, save, "ctor field write keeps content (long)")
+    expect(g.statsPath, stats, "ctor field write keeps content 2")
+    expect(g.title, gameTitle, "ctor field write keeps content 3")
+
+    # SSO 短字符串同样走克隆路径（string_copy 零堆分配）
+    String tiny = std.string.create("hi")
+    SnakeGame g2 = SnakeGame(tiny, tiny, tiny)
+    expect(g2.savePath, tiny, "ctor field write SSO")
+
+    # —— 路径 1：直接字段写入 + 循环反复覆盖（旧载荷逐轮释放，数据收敛）——
+    SnakeGame g3 = SnakeGame(save, stats, gameTitle)
+    for i in range(8) {
+        String round = std.string.concat(std.string.create("round_"),
+                                         std.string.create_from_int(as<i64>(i)))
+        g3.title = round
+        expect(g3.title, round, "loop field write round")
+    }
+    expect(g3.title, std.string.create("round_7"), "loop field write final value")
+
+    # —— 路径 2/3：字段读入局部变量（clone-on-read）——
+    String local = g3.savePath
+    expect(local, g3.savePath, "field read decl")
+    local = g3.title
+    expect(local, g3.title, "field read assign")
+    # 读出后字段载荷不受局部变量生命周期影响（各自独占）
+    expect(g3.title, std.string.create("round_7"), "field payload intact after read")
+
+    # —— 路径 4：返回字段 / 返回形参（clone-on-return）——
+    String a = pick(g)
+    expect(a, g.savePath, "return field read")
+    String b = passthrough(save)
+    expect(b, save, "return param passthrough")
+    String c = passthrough(std.string.create("temp_arg_payload_long_enough"))
+    expect(c, std.string.create("temp_arg_payload_long_enough"), "return temp arg")
+
+    # 源变量在克隆后仍独立可用、独立释放（无 use-after-free）
+    expect(save, std.string.create("savefile_for_the_whole_game_progress_and_checkpoints.dat"), "source alive after move")
+}

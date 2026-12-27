@@ -1,0 +1,28 @@
+// 函数级增量缓存（Rust 式源码级缓存）功能语料：
+// 多函数 + 全局变量的普通程序，验证对象模式编译/链接的正确性。
+// 缓存行为本身由 kaulac 的 [Incremental] 日志与对象哈希保证；
+// 本语料回归的是「拆分编译后的运行结果与单 TU 语义一致」。
+import std.io
+
+i64 g_total = 0
+
+fn add_part(n: i64) i64 {
+    g_total = g_total + n
+    return g_total
+}
+
+fn square(x: i64) i64 {
+    return x * x
+}
+
+fn label(tag: i64) i64 {
+    return tag + 100
+}
+
+fn main() {
+    i64 a = square(7)
+    i64 b = label(5)
+    std.io.println(add_part(a))
+    std.io.println(add_part(b))
+    std.io.println(g_total)
+}

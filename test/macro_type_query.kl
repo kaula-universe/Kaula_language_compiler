@@ -1,0 +1,38 @@
+// 回归：$x.type 类型查询 + comptime 编译期分支剔除。
+// 展开期把实参静态类型名物化为字符串字面量（只查不参数化）；
+// if comptime(...) 在生成期求值，只生成命中分支，未命中分支不进入 C。
+// 预期输出：
+//   type= i64
+//   type= string
+//   type= f64
+//   type= bool
+//   INT 21
+//   OTHER hi
+import std.io
+
+#[prefix] fn Show(v) {
+    std.io.println("type=", comptime($v.type))
+}
+
+#[prefix] fn Pick(v) {
+    if comptime($v.type == "i64") {
+        std.io.println("INT 21")
+    } else {
+        std.io.println("OTHER hi")
+    }
+}
+
+fn main() {
+    i64 n = 1
+    string s = "hi"
+    f64 f = 1.5
+    bool b = true
+
+    @Show(v = n)
+    @Show(v = s)
+    @Show(v = f)
+    @Show(v = b)
+
+    @Pick(v = 1)
+    @Pick(v = "hi")
+}

@@ -1,0 +1,47 @@
+// 回归：值约束分派支持 const 编译期开关（值域反哺宏分派补全）
+//
+// 此前 comptime 求值器只认字面量与内置 true/false/null，`const DEBUG = true`
+// 传入值约束时标识符求值失败 → 所有带约束规则不命中 → 静默 fallback 到
+// 第一条规则：DEBUG=true 却走 ：false 分支，编译期开关失效且无任何报错。
+//
+// 修复：codegen 维护与 constTable 并行的强类型常量表 constValues（经
+// comptime 求值 const 声明，按声明顺序、支持 const 引用链），值约束分派
+// 前注入求值器；comptime.Evaluator 新增 constants 表并在 evalIdent 命中。
+// 求值超出 comptime 能力的 const（如函数调用）不注册，回退原 fallback，
+// 不引入新的编译失败面。
+//
+// 覆盖四种形态：
+// 1. const 布尔开关：DEBUG=true 命中 ：true，RELEASE=false 命中 ：false；
+// 2. const 字符串开关：ENV="linux" 等价于字面量 "linux"；
+// 3. const 引用链：ALIAS 引用 BOOL_ON，仍正确命中；
+// 4. 字面量直传（原有路径）不回归。
+import std.io
+
+const DEBUG = true
+const RELEASE = false
+const ENV = "linux"
+const BOOL_ON = true
+const ALIAS = BOOL_ON
+
+#[prefix] fn log_switch(tree(mode = :false), mode) { std.io.println("branch-false") }
+#[prefix] fn log_switch(tree(mode = :true), mode)  { std.io.println("branch-true") }
+
+#[prefix] fn target(tree(os = :"linux"), os)   { std.io.println("os-linux") }
+#[prefix] fn target(tree(os = :"windows"), os) { std.io.println("os-windows") }
+
+fn main() {
+    // 形态 1：const 布尔开关。修复前 DEBUG=true 会静默走 branch-false
+    @log_switch(mode = DEBUG)
+    @log_switch(mode = RELEASE)
+
+    // 形态 2：const 字符串开关，等价于字面量分派
+    @target(os = ENV)
+    @target(os = "windows")
+
+    // 形态 3：const 引用链（ALIAS = BOOL_ON = true）
+    @log_switch(mode = ALIAS)
+
+    // 形态 4：字面量直传（原有路径，防回归）
+    @log_switch(mode = true)
+    @log_switch(mode = false)
+}
