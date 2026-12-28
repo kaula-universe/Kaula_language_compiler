@@ -49,13 +49,20 @@
  * 示例:
  *   int* arr = kmm_v4_alloc(100 * sizeof(int));
  */
-/* 慢路径实体（refill / 全局池 / 溢出与诊断处理），供内联快路径回退 */
+/* 慢路径实体（refill / 全局池 / 溢出与诊断处理），供内联快路径回退。
+ * 仅 hosted 构建链接 std/memory/memory.c；freestanding（静态池）构建不链接该文件，
+ * 其 kmm_v4_alloc 由 src/kaula_freestanding_runtime.c 转发到 kmm_v4_alloc_auto。
+ * 因此下面的内联快路径必须同样限定 hosted，否则 freestanding 生成 TU 会引用
+ * 不存在的 kmm_v4_alloc_slow 符号（L5 语料链接期 undefined symbol）。 */
+#if !defined(KAULA_FREESTANDING) && !defined(KMM_V4_STATIC_POOL)
 extern void* kmm_v4_alloc_slow(size_t size);
+#endif
 
 /* 导出版 TU（memory.c）定义 KMM_V4_ALLOC_IMPL，避免 static inline 与外部符号冲突。
  * 生成 TU 与 stdlib TU 通过内联快路径省去一次跨 TU 调用 + 完整慢路径栈帧：
- * 16B/64B 定长 churn 等热路径只需 TLS 读 + 指针加法，与 bump 语义完全一致。 */
-#ifndef KMM_V4_ALLOC_IMPL
+ * 16B/64B 定长 churn 等热路径只需 TLS 读 + 指针加法，与 bump 语义完全一致。
+ * freestanding / 静态池不走内联，保留 extern，由 kaula_freestanding_runtime.c 提供符号。 */
+#if !defined(KAULA_FREESTANDING) && !defined(KMM_V4_STATIC_POOL) && !defined(KMM_V4_ALLOC_IMPL)
 static inline void* kmm_v4_alloc(size_t size) {
 #if !KMM_V4_DEBUG_MODE && !defined(KMM_V4_DEBUG) && KMM_V4_HAS_TLS
     const size_t mask = KMM_V4_ALIGNMENT - 1;
