@@ -38,10 +38,12 @@ Thread thread_create(ThreadFunction func, void* arg) {
 #ifdef _WIN32
     return (Thread)CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)func, arg, 0, NULL);
 #else
-    pthread_t* thread = (pthread_t*)kmm_v4_malloc(sizeof(pthread_t));
+    /* pthread_t 句柄必须跨调用方作用域存活：KMM 作用域内分配在每次循环迭代
+     * 出口被 O(1) 回卷，连续 thread_create 会返回同址句柄，导致 thread_join
+     * 重复 join 同一线程。改用幸存段分配，保持"无需手动释放"的既有 API 契约。 */
+    pthread_t* thread = (pthread_t*)kmm_v4_global_alloc(sizeof(pthread_t));
     if (thread) {
         if (pthread_create(thread, NULL, func, arg) != 0) {
-            // KMM 管理内存，无需手动释放
             return NULL;
         }
     }
@@ -76,7 +78,7 @@ Thread thread_self() {
 #ifdef _WIN32
     return (Thread)GetCurrentThread();
 #else
-    pthread_t* thread = (pthread_t*)kmm_v4_malloc(sizeof(pthread_t));
+    pthread_t* thread = (pthread_t*)kmm_v4_global_alloc(sizeof(pthread_t));
     if (thread) {
         *thread = pthread_self();
     }

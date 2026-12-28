@@ -64,6 +64,12 @@
   与真实管线（TU prelude / entry / 回退路径）保持一致。
 
 ### Changed
+- **`kmm_v4_alloc` 内联 bump 快路径**：`std/memory/memory.h` 为生成 TU 与 stdlib TU 提供
+  `static inline` 快路径（TLS 读 + 指针加法，慢路径走 `kmm_v4_alloc_slow`），消除每次分配跨 TU
+  调用与完整慢路径栈帧；16B/64B churn 与纯分配吞吐提速 1.2–1.7x，混合负载达 2.41–2.49x glibc；
+- **修复 `std.concurrent.thread_create`/`thread_self` 句柄作用域逃逸**：`pthread_t*` 改由
+  `kmm_v4_global_alloc`（幸存段）分配，避免循环迭代作用域回卷导致连续 `thread_create` 返回同址句柄、
+  `thread_join` 重复 join 同一线程（4 线程 16B/64B churn 复现校验和随机错误）；
 - **KMM V4 性能基准全面更新（KMM vs glibc malloc/free）**：`README.md`、`docs/README.md`、
   `docs/code-generation.md` 三处基准表统一替换为语言层端到端实测（`kmm_v4_alloc`，编译器自动
   作用域回收，无手动释放），场景对齐原表 4 项：16B 小对象分配+回收、64B 对象分配+回收、

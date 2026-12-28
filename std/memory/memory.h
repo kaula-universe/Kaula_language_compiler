@@ -49,7 +49,31 @@
  * 示例:
  *   int* arr = kmm_v4_alloc(100 * sizeof(int));
  */
+/* 慢路径实体（refill / 全局池 / 溢出与诊断处理），供内联快路径回退 */
+extern void* kmm_v4_alloc_slow(size_t size);
+
+/* 导出版 TU（memory.c）定义 KMM_V4_ALLOC_IMPL，避免 static inline 与外部符号冲突。
+ * 生成 TU 与 stdlib TU 通过内联快路径省去一次跨 TU 调用 + 完整慢路径栈帧：
+ * 16B/64B 定长 churn 等热路径只需 TLS 读 + 指针加法，与 bump 语义完全一致。 */
+#ifndef KMM_V4_ALLOC_IMPL
+static inline void* kmm_v4_alloc(size_t size) {
+#if !KMM_V4_DEBUG_MODE && !defined(KMM_V4_DEBUG) && KMM_V4_HAS_TLS
+    const size_t mask = KMM_V4_ALIGNMENT - 1;
+    if (KMM_V4_LIKELY(size > 0 && size <= SIZE_MAX - mask)) {
+        size_t aligned = (size + mask) & ~mask;
+        size_t off = g_kmm_v4_thread_heap.offset;
+        if (KMM_V4_LIKELY(aligned <= g_kmm_v4_thread_heap.capacity - off)) {
+            uint8_t* ptr = g_kmm_v4_thread_heap.base + off;
+            g_kmm_v4_thread_heap.offset = off + aligned;
+            return ptr;
+        }
+    }
+#endif
+    return kmm_v4_alloc_slow(size);
+}
+#else
 void* kmm_v4_alloc(size_t size);
+#endif
 
 /**
  * kmm_v4_calloc - 从 KMM V4 池中分配并清零内存

@@ -5,6 +5,7 @@
  * 所有函数都映射到 kmm_scoped_allocator_v4.h 中的实现
  */
 
+#define KMM_V4_ALLOC_IMPL
 #include "memory.h"
 
 /* 禁用头文件中的 static inline 版本，使用 .c 中的非 inline 版本 */
@@ -27,6 +28,10 @@
 /* ============================================================================
  * KMM V4 核心分配函数
  * ============================================================================ */
+
+void* kmm_v4_alloc_slow(size_t size) {
+    return kmm_v4_alloc_auto(size);
+}
 
 void* kmm_v4_alloc(size_t size) {
     return kmm_v4_alloc_auto(size);
