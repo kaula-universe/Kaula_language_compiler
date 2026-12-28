@@ -402,7 +402,7 @@ kaulac --init
 
 | 分类               | 模块                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------- |
-| **内存**           | memory（KMM V4 per-thread heap 作用域分配器，比 malloc 快 2-20x）、bitset                                                 |
+| **内存**           | memory（KMM V4 per-thread heap + 编译器自动作用域回收分配器）、bitset                                                 |
 | **容器**           | container（Vector/LinkedList/HashMap/Stack）、container.ext、deque、heap、trie、graph                                |
 | **字符串**          | string、regex、unicode、template                                                                                 |
 | **算法**           | algorithm（排序/查找/遍历）、algebra（bigint/rational/poly/matrix/几何）                                              |
@@ -448,13 +448,24 @@ fn main() {
 
 基于 per-thread heap + bump allocation + scope-based reclamation 的高性能内存分配器。
 
-### 性能对比
+### 性能基准
 
-| 场景                | KMM V4  | malloc/free | 加速比       |
-| ----------------- | ------- | ----------- | --------- |
-| 16B 小对象分配+回收      | 51.8 ms | 634.3 ms    | **12.2x** |
-| 64B 对象分配+回收       | 65.9 ms | 661.5 ms    | **10.0x** |
-| 纯分配吞吐量（64B, 1M 次） | 3.5 ms  | 72.7 ms     | **20.5x** |
+以下为 Kaula 语言层的端到端实测（`kmm_v4_alloc`，无需手动释放，编译器在词法作用域出口自动插入
+`KMM_V4_SCOPE_START`/`KMM_V4_SCOPE_END` 批量回收），对手为 C `malloc/free` 与 Jalium `Std.Memory.allocate`。
+采用握手协议剔除启动开销，两个 workload 档位 v0 / v1，11 轮中位数、握手总耗时（ms），
+同档位三语言校验和逐位一致：
+
+| 场景（v0 / v1） | KMM V4 (`kmm_v4_alloc`) | C `malloc/free` | Jalium `Std.Memory` | 相对 malloc |
+| --------------- | ----------------------- | --------------- | ------------------- | ----------- |
+| 16B 小对象分配+回收（T11） | 33.51 / 44.94 | 18.92 / 24.86 | 170.80 / 236.19 | 0.56x / 0.55x |
+| 混合尺寸 8B–512B 分配+回收（T12） | **61.85 / 72.28** | 118.87 / 151.79 | 334.68 / 440.59 | **1.92x / 2.10x** |
+| 双块同时存活与释放（T13） | **24.60 / 52.86** | 46.93 / 92.34 | 288.37 / 573.27 | **1.91x / 1.75x** |
+| 每批 32 块作用域批量回收（T14） | 46.70 / 88.83 | 27.07 / 53.07 | 158.62 / 312.46 | 0.58x / 0.60x |
+
+- 相对 Jalium：**3.4x–11.7x**，全部 8 条记录领先；T12/T13 同时快于 C `malloc/free` 约 1.8–2.1x。
+- T11/T14 慢于 C 约 1.7x：前者每轮迭代、后者每批 32 块各自对应一个回收作用域，包含作用域维护开销；C 侧为裸 `malloc/free` 与静态 bump 复位。
+- 口径说明：Jalium `Memory.allocate` 与 `arenaTake` 清零新块，KMM V4 与 `malloc` 不清零；被测读写覆盖全部访问字，校验和不受影响，清零成本计入 Jalium。
+- 复现基准见 `Kaula_benchmark` 仓库（`src/alloc/`、`results/alloc_handshake.json`），门禁 `tools/verify.py --results-only`。
 
 ### 设计特点
 
