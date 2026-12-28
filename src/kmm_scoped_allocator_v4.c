@@ -875,17 +875,30 @@ bool kmm_v4_survivor_paged_free(void* ptr) {
         }
         __atomic_fetch_add(&g_paged_pool_bytes, sz, __ATOMIC_RELAXED);
 #if defined(__linux__) && defined(MADV_FREE)
-        // 方案 B：惰性懒释放。池内块是 glibc mmap 大块（hdr 起点页对齐），
-        // 告知内核其物理页可回收：内存充裕时保留（继续免缺页/免 mmap 往返），
-        // 内存压力下由内核回收（不持续占死物理内存）。alloc 复用会重新写入
-        // 全部内容（池化块语义 = 未初始化新分配），回收后缺页自动重填零页，安全。
-        // 注：madvise 要求 addr 页对齐，故从块起点（hdr，=mmap 返回地址）按页取整。
+        // 方案 B：惰性懒释放。告知内核其物理页可回收：内存充裕时保留
+        // （继续免缺页/免 mmap 往返），内存压力下由内核回收（不持续占死物理内存）。
+        // alloc 复用会重新写入全部内容（池化块语义 = 未初始化新分配），
+        // 回收后缺页自动重填零页，安全。
+        //
+        // 不能假设 hdr 页对齐：glibc 的 mmap 大块返回地址是页对齐 + 2*SIZE_SZ
+        // （x86-64 上 mod 4096 = 16），动态 mmap 阈值抬高后 arena 块更是任意
+        // 16B 对齐地址；旧写法把 hdr 直接传给 madvise，100% 静默 EINVAL，
+        // MADV_FREE 从未生效。
+        //
+        // 也不能把 hdr 向上取整后的第一页纳入标记区间：hdr(48B) 与池节点
+        // （payload 前 16B）必须常驻。MADV_FREE 页在内存压力下可被内核回收并
+        // 零填充，若覆盖元数据，复用时 magic/size/next 会被抹成 0，破坏池栈
+        // 与对象识别。故起点取"元数据末尾所在页的下一页"，终点按块尾向下页对齐，
+        // 保证标记区间完全落在本块内部且不含任何元数据。
         {
-            uintptr_t blk = (uintptr_t)hdr;
-            size_t total = sizeof(kmm_v4_paged_hdr_t) + (size_t)sz;
             size_t pagesz = kmm_v4_page_size();
-            total = (total + pagesz - 1) & ~(pagesz - 1);
-            madvise((void*)blk, total, MADV_FREE);  // 失败非致命：退回页保留
+            uintptr_t meta_end = (uintptr_t)ptr + sizeof(kmm_paged_pool_node_t);
+            uintptr_t start = ((meta_end - 1) & ~(uintptr_t)(pagesz - 1)) + pagesz;
+            uintptr_t end = ((uintptr_t)hdr + sizeof(kmm_v4_paged_hdr_t) + (size_t)sz)
+                            & ~(uintptr_t)(pagesz - 1);
+            if (end > start) {
+                madvise((void*)start, end - start, MADV_FREE);  // 失败非致命：退回页保留
+            }
         }
 #endif
     } else {

@@ -12,6 +12,14 @@
 ## [Unreleased]
 
 ### Fixed
+- **页式大对象池 `madvise(MADV_FREE)` 100% 静默 EINVAL**：`kmm_v4_survivor_paged_free`
+  直接把 `hdr`（`malloc` 返回的地址）交给 `madvise`，但 glibc 的 mmap 大块返回地址是
+  页对齐 + `2*SIZE_SZ`（x86-64 上 mod 4096 = 16），动态 mmap 阈值抬高后改从 arena 出时
+  更是任意 16B 对齐地址，故 `MADV_FREE` 从未生效，内存压力下无法惰性归还物理页。
+  修复：起点取「元数据（hdr + 池节点）末尾所在页的下一页」、终点按块尾向下页对齐，
+  既满足页对齐又不把 hdr/magic/size/next 放进可回收页（否则内核零填充会毁掉池栈）。
+  实测 12/12 次 `madvise` 从 `EINVAL(22)` 变为成功，模拟回收后 RSS 34MB → 1.7MB，
+  复用与 `paged_contains`/`paged_free` 全部正常。
 - **多 TU 构建丢 lambda 定义（`use of undeclared identifier _kaula_lambda_N_env`）**：
   定义 TU 的两条组装路径（`tuMode == "definition"` 短路径与无模板 `!hasMain`
   回退路径）此前不输出 `lambdaBlock`（env typedef + static 闭包函数），被导入
