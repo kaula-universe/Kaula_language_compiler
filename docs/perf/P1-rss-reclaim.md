@@ -197,3 +197,59 @@ liveness 插入 `kmm_v4_survivor_free(p)`，地址复用是正常行为。改成
 
 教训：验证分配器行为时，必须先用 `-verbose` 看生成的 C 确认释放点位置，
 否则容易把编译器的结构化回收误判成分配器缺陷。
+
+---
+
+## 9. 勘误：`MADV_FREE` 此前从未生效（页对齐缺陷）
+
+第 2 节把 paged 池 RSS 不回落归因于「`MADV_FREE` 是惰性标记，内核不施压就不回收」。
+这个结论只对了一半：真实原因是 **`madvise` 每次都返回 `EINVAL(22)`，标记从未登记成功**，
+所以连「施压时可回收」的能力都不具备。
+
+### 9.1 根因
+
+`kmm_v4_survivor_paged_free` 直接把 `hdr`（= `malloc(sizeof(hdr) + size)` 的返回值）
+作为 `madvise` 起点：
+
+- glibc 的 mmap 大块返回地址并非页对齐，而是 `页对齐 + 2*SIZE_SZ`（x86-64 上 `mod 4096 = 16`）；
+- 第 2.1 节的动态 `M_MMAP_THRESHOLD` 抬高后，同样 4MB 的块改从 brk arena 分配，
+  地址更是任意 16B 对齐；
+
+两种情况都违反 `madvise` 的页对齐要求，内核静默拒绝（旧代码未检查返回值）。
+实测 12/12 次 `madvise(MADV_FREE)` 均 `EINVAL`。
+
+### 9.2 为什么不能直接「hdr 向上取整到下一页」
+
+若 `hdr` 恰好页对齐，向上取整后的第一页包含 `hdr`（48B：双 magic / alive / pooled /
+size / 活跃链表指针）和池节点（payload 前 16B：next / size）。`MADV_FREE` 页在内存压力下
+由内核回收并以零页重填，复用时这些元数据会被抹成 0，破坏 `kmm_v4_survivor_paged_contains`
+的双 magic 校验和 Treiber 池栈。
+
+### 9.3 边界安全区间
+
+保留大块走 `malloc`（裸 mmap 在短命大块 churn 上实测 70 倍回退，且需重做内嵌 hdr 识别），
+仅修正标记区间（Linux `MADV_FREE`）：
+
+```c
+size_t   pagesz  = kmm_v4_page_size();
+uintptr_t meta_end = (uintptr_t)ptr + sizeof(kmm_paged_pool_node_t); // hdr 48B + 节点 16B
+uintptr_t start = ((meta_end - 1) & ~(uintptr_t)(pagesz - 1)) + pagesz; // 元数据末尾下一页
+uintptr_t end   = ((uintptr_t)hdr + sizeof(kmm_v4_paged_hdr_t) + sz)
+                  & ~(uintptr_t)(pagesz - 1);                          // 块尾向下页对齐
+if (end > start) madvise((void*)start, end - start, MADV_FREE);
+```
+
+边界处理：`meta_end` 恰好页对齐时 `start == meta_end`（不额外跳过整页）；
+块太小导致 `end <= start` 时不调用 `madvise`；`madvise` 失败非致命，退回页保留语义。
+区间完全落在本块内部且不含元数据，既不依赖 glibc 的 mmap/arena 策略，也不会误标邻近块。
+
+### 9.4 验证
+
+| 项目 | 结果 |
+|---|---|
+| `madvise(MADV_FREE)` 拦截统计（7 尺寸 × 3 轮 + 多线程） | 30/30 成功，`EINVAL` 0 次（修复前 12/12 失败） |
+| 模拟内核回收（`MADV_DONTNEED`） | RSS 57944 → 33536 kB；随后复用、`paged_contains` / `paged_free` 全过 |
+| 边界用例 | `size=0`、`>2GB`、1..1MB 分配、`SIZE_MAX` 溢出、debug 模式 |
+| 多线程压测 | 8 线程 × 200 作用域 × 64 分配 + 6 线程 × 24 页式分配，零失败 |
+| ASan | 全套压测干净 |
+| 语料 / 单测 / 门禁 | `run_tests.py` 212/212、`go test ./...` 全通过、基准 100 条 PASS |

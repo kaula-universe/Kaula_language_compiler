@@ -628,6 +628,14 @@ kmm_v4_survivor_free(q);
 （`kmm_v4_scope_checkpoint` / `rewind`），多线程互不影响。这条路径上
 多个线程同时分配不需要任何同步。
 
+`kmm_v4_alloc` 在 `std/memory/memory.h` 提供 `static inline` 快路径（生成 TU 与 stdlib TU
+共用）：无调试模式下做 `size` 溢出检查、按 `KMM_V4_ALIGNMENT` 对齐，然后读 TLS 的
+`g_kmm_v4_thread_heap.offset` 并前进；容量不足或 `size == 0` / 对齐溢出时退回
+`kmm_v4_alloc_slow`（= 原 `kmm_v4_alloc_auto`）。导出 `KMM_V4_ALLOC_IMPL` 的 TU
+（`std/memory/memory.c`）保留外部符号定义，避免与内联版冲突。调试模式
+（`KMM_V4_DEBUG` / `KMM_V4_DEBUG_MODE`）自动跳过内联快路径，统一走慢路径以便断点与校验。
+实测生成代码热循环省去跨 TU 调用与完整慢路径栈帧，16B/64B churn、纯分配提速 1.2–1.7x。
+
 **路径 B（survivor 段）**：slab 分配器 + 49 档 size class + 占用位图，
 支持 per-object free。快路径是 TLS 缓存最近命中的桶（分配尺寸局部性强，
 同一函数内分配的相似大小对象连续命中），命中后跳过桶号计算与懒分配检查，
