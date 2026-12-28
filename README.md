@@ -450,30 +450,21 @@ fn main() {
 
 ### 性能基准
 
-以下为 Kaula 语言层的端到端实测（`kmm_v4_alloc`，无需手动释放，编译器在词法作用域出口自动插入
-`KMM_V4_SCOPE_START`/`KMM_V4_SCOPE_END` 批量回收），对手为 C `malloc/free` 与 Jalium `Std.Memory.allocate`。
-采用握手协议剔除启动开销，两个 workload 档位 v0 / v1，11 轮中位数、握手总耗时（ms），
-同档位三语言校验和逐位一致：
+| 场景（v0 / v1，握手总耗时 ms） | KMM V4 (`kmm_v4_alloc`) | glibc `malloc/free` | KMM 相对 malloc |
+| ------------------------------ | ----------------------- | ------------------- | --------------- |
+| 16B 小对象分配+回收 | 46.08 / 63.81 | 13.79 / 23.87 | 0.30x / 0.37x |
+| 64B 对象分配+回收 | 38.10 / 50.50 | 11.78 / 16.50 | 0.31x / 0.33x |
+| 纯分配吞吐量（64B，1M 次/轮，不逐个释放） | 68.76 / 83.81 | 19.86 / 23.82 | 0.29x / 0.28x |
+| 混合负载（16~1024B 交替） | **25.90 / 41.01** | 47.12 / 78.73 | **1.82x / 1.92x** |
 
-| 场景（v0 / v1） | KMM V4 (`kmm_v4_alloc`) | C `malloc/free` | Jalium `Std.Memory` | 相对 malloc |
-| --------------- | ----------------------- | --------------- | ------------------- | ----------- |
-| 16B 小对象分配+回收（T11） | 33.51 / 44.94 | 18.92 / 24.86 | 170.80 / 236.19 | 0.56x / 0.55x |
-| 混合尺寸 8B–512B 分配+回收（T12） | **61.85 / 72.28** | 118.87 / 151.79 | 334.68 / 440.59 | **1.92x / 2.10x** |
-| 双块同时存活与释放（T13） | **24.60 / 52.86** | 46.93 / 92.34 | 288.37 / 573.27 | **1.91x / 1.75x** |
-| 每批 32 块作用域批量回收（T14） | 46.70 / 88.83 | 27.07 / 53.07 | 158.62 / 312.46 | 0.58x / 0.60x |
-
-- 相对 Jalium：**3.4x–11.7x**，全部 8 条记录领先；T12/T13 同时快于 C `malloc/free` 约 1.8–2.1x。
-- T11/T14 慢于 C 约 1.7x：前者每轮迭代、后者每批 32 块各自对应一个回收作用域，包含作用域维护开销；C 侧为裸 `malloc/free` 与静态 bump 复位。
-- 口径说明：Jalium `Memory.allocate` 与 `arenaTake` 清零新块，KMM V4 与 `malloc` 不清零；被测读写覆盖全部访问字，校验和不受影响，清零成本计入 Jalium。
-- 复现基准见 `Kaula_benchmark` 仓库（`src/alloc/`、`results/alloc_handshake.json`），门禁 `tools/verify.py --results-only`。
-
-### 设计特点
-
-- **Per-Thread Heap**：每个线程从全局池批量获取内存块，无锁
-- **Bump Allocation**：分配即指针推进，O(1) 复杂度
-- **Scope-based Reclamation**：作用域退出批量回收，无需逐个 free
-
----
+- 口径：Kaula 语言层端到端基准，全部使用 `kmm_v4_alloc` 且**无手动释放**，编译器在词法作用域出口自动插入
+  `KMM_V4_SCOPE_START`/`KMM_V4_SCOPE_END` 批量回收；malloc 侧由 C `-O3` 显式 `free`（纯分配项不逐个释放）。
+  握手协议剔除启动开销，双 workload 档位 v0/v1，15 轮中位数，C 与 Kaula 校验和逐位一致。
+- 结果解读：在 glibc tcache 极具优势的 16B/64B 定长高频 alloc/free 上，语言层自动作用域管理 + 大池首触页开销
+  使其慢于 glibc；在 16~1024B 混合尺寸负载下 KMM V4 的 bump 分配 + O(1) 作用域回卷领先约 1.8–1.9x。
+- 与早期 C 层 inline 微基准（如 20.5x）差异来自测试层级（语言层 vs C 直调）、host libc 与机器差异，不再混用。
+- 复现基准见 `Kaula_benchmark` 仓库 `src/alloc/` 的 `T15`～`T18` 与 `results/kmm_handshake.json`
+  （`tools/build.sh kmm` + `tools/run.py --suite kmm --langs c,kaula --rounds 15`），门禁 `tools/verify.py --results-only`。
 
 ## 项目结构
 

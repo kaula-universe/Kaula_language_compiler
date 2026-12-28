@@ -64,11 +64,13 @@
   与真实管线（TU prelude / entry / 回退路径）保持一致。
 
 ### Changed
-- **README KMM V4 性能基准更新**：将过时的 C 层 microbenchmark 数字替换为语言层
-  端到端实测（`kmm_v4_alloc`，编译器自动作用域回收，无手动释放），覆盖 16B 小对象、
-  混合尺寸 8B–512B、双块存活与每批 32 块批量回收 4 个场景 × 双档位；11 轮中位数、
-  握手协议剔除启动开销，三语言校验和逐位一致。相对 Jalium 3.4x–11.7x 全胜，
-  T12/T13 快于 C `malloc/free` 约 1.8–2.1x；同步移除"比 malloc 快 2-20x"的旧口径描述。
+- **KMM V4 性能基准全面更新（KMM vs glibc malloc/free）**：`README.md`、`docs/README.md`、
+  `docs/code-generation.md` 三处基准表统一替换为语言层端到端实测（`kmm_v4_alloc`，编译器自动
+  作用域回收，无手动释放），场景对齐原表 4 项：16B 小对象分配+回收、64B 对象分配+回收、
+  纯分配吞吐量（64B, 1M 次/轮）、混合负载（16~1024B 交替）；双档位、15 轮中位数、
+  握手协议剔除启动开销，C 与 Kaula 校验和逐位一致。实测 16B/64B 定长热点慢于 glibc tcache
+  （0.28–0.37x），混合负载领先 1.82–1.92x；同步移除"比 malloc 快 2-20x"的旧口径描述，
+  并与 `Kaula_benchmark` 的 `kmm` 套件（`T15`～`T18`）一一对应。
 - **v1.2 切版（minor 归档 + 严格减法）**：`python scripts/version.py --cut-minor 1.2`
   将 v1.1 最后一个提交的总提交数 999 归档为 v1.2 的 `base_total`，`current_minor`
   切至 `1.2`；切版提交 `PATCH = 1000 − 999 = 1` → **v1.2.1**。v1.1 历史版本号
