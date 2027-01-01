@@ -6,7 +6,7 @@ Kaula 使用双版本号系统：发布版本 + 快照版本。
 
 | 类型 | 格式 | 示例 |
 |------|------|------|
-| **发布版本** | `v<MAJOR>.<MINOR>.<PATCH>` | `v1.2.9` |
+| **发布版本** | `v<MAJOR>.<MINOR>.<PATCH>` | `v1.2.x`（当前 v1.2 系列） |
 | **快照版本** | `YY.M.DD-branch-hash` | `27.1.1-master-51b32dc` |
 
 ## 发布版本：minor 归档 + 严格减法（方案 A）
@@ -69,7 +69,7 @@ tag 名与 Release 标题展示的版本号，**一律取自构建脚本生成�
 
 ```bash
 python scripts/version.py --update             # 生成 compiler/version.json
-python scripts/version.py --release --from-file   # 从版本文件读取 → v1.2.9
+python scripts/version.py --release --from-file   # 从版本文件读取 → v1.2.x
 python scripts/version.py --snapshot --from-file  # 从版本文件读取 → 27.1.1-master-51b32dc
 ```
 
@@ -184,22 +184,22 @@ docs / tools`，**没有任何一处带上 version.json**，于是所有安装�
 ```bash
 # 查看完整版本信息
 python scripts/version.py
-# 输出: kaulac v1.2.9 (27.1.1-master-51b32dc)
+# 输出: kaulac v1.2.x (27.1.1-master-51b32dc)
 
 # 仅输出发布版本 / 快照版本
-python scripts/version.py --release     # v1.2.9
+python scripts/version.py --release     # v1.2.x
 python scripts/version.py --snapshot    # 27.1.1-master-51b32dc
 
 # 输出 JSON
 python scripts/version.py --json
 # {
-#   "release": "v1.2.9",
+#   "release": "v1.2.x",
 #   "snapshot": "27.1.1-master-51b32dc",
 #   "codename": "kaula"
 # }
 
 # 从构建生成的版本文件读取（CI 打 tag / 发 Release 用这个）
-python scripts/version.py --release --from-file    # v1.2.9
+python scripts/version.py --release --from-file    # v1.2.x
 python scripts/version.py --snapshot --from-file   # 27.1.1-master-51b32dc
 
 # 归档旧 minor 基准并切换 minor（切版提交之前运行）
@@ -227,7 +227,7 @@ toolkit_build.py        # 构建脚本（构建时调用 version.py）
 
 ```json
 {
-  "version": "v1.2.9",
+  "version": "v1.2.x",
   "snapshot": "27.1.1-master-51b32dc",
   "codename": "kaula"
 }
@@ -239,7 +239,7 @@ toolkit_build.py        # 构建脚本（构建时调用 version.py）
 ### kaulac --version 输出
 
 ```
-kaulac v1.2.9 (27.1.1-master-51b32dc)
+kaulac v1.2.x (27.1.1-master-51b32dc)
 ```
 
 ## 注意事项

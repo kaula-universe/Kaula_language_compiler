@@ -127,7 +127,7 @@ export KAULA_HOME=/opt/kaula
 ### 3.3 部署校验
 
 ```bash
-kaulac --version              # 必须报真实版本号（如 v1.2.9），不能是 dev-local
+kaulac --version              # 必须报真实版本号（当前为 v1.2 系列，如 v1.2.x），不能是 dev-local
 kaulac --cache-stats          # 确认编译器可用
 ls $KAULA_HOME/lib            # 确认三个静态库就位
 # 试编译一个 Hello World 确认安装模式生效（日志出现 "Using installed static libraries"）
