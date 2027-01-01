@@ -3367,6 +3367,17 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 				base = strings.TrimSpace(strings.TrimSuffix(base, "*"))
 				tg := cg.typeGenerator
 				if tg != nil {
+					// adopt/别名（typeAliasTypes）：本文件别名的 typedef 同样在
+					// typeCode 中先于 forwardDecls 输出，值类型参数可安全进原型。
+					// 此前一并保守跳过 → 含 adopt 别名值参数的 pub 函数（如
+					// `fn f(x: Size)`，Size = adopt size_t）不进 TU header，
+					// 调用方 TU 报 "call to undeclared function"。
+					// 跨文件别名（出现在 localPubTypes）仍保守跳过。
+					if tg.typeAliasTypes[base] {
+						if _, crossFile := cg.localPubTypes[base]; !crossFile {
+							return false
+						}
+					}
 					if tg.structTypes[base] || tg.classTypes[base] ||
 						tg.enumTypes[base] || tg.typeAliasTypes[base] {
 						// 指针类型只需目标类型已 typedef 即可生成原型；本文件 struct/
