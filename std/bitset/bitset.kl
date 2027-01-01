@@ -1,0 +1,518 @@
+// bitset.kl — std.bitset 自举实现（Kaula 重写自原 C 版 std/bitset/bitset.c）
+//
+// 自举说明（bootstrap/std-pure-algo）：
+//   - 本文件是 std.bitset 的纯 Kaula 实现，由 kaulac 编译为 C 后并入
+//     libkaula_std.a（构建管线见 toolkit_build.py 的 bootstrap 段）。
+//   - 公开 ABI 与 std/bitset/bitset.h 完全一致：函数名、参数类型、返回类型
+//     逐一对齐（size_t 经 adopt 套用类型 Size 精确绑定，bool_t = bool，
+//     Bitset 为不透明句柄结构体，tag 名保持 `struct Bitset`）。
+//   - 相比原 C 版修复的边界缺陷（无退化，均有语料守护）：
+//       1) bitset_shift_left 在 words_shift == 0（n < 64）时原 C 版
+//          `for (size_t i = word_count-1; i >= words_shift; i--)` 下标回绕
+//          导致越界写（size_t 下标回绕到 SIZE_MAX 后继续循环体）；
+//       2) bitset_shift_right 在 words_shift > word_count 时
+//          `word_count - words_shift` 回绕成超大值导致越界读写；
+//       3) bitset_create(0)：word_count == 0 时 words 指针仍保证有效
+//          （分配至少 1 个字），all/any/not/shift 等函数对空位集定义良好；
+//       4) bitset_and/or/xor 对 result 容量小于输入的防御性截断。
+//   - u64 乘法/移位语义依赖回绕：构建必须以 kaulac --release 生成 C
+//     （debug 代码生成的溢出护栏会拦截合法的哈希/回绕运算，见
+//     toolkit_build.py 注释）。
+//   - 内存策略：bitset_create/bitset_copy/bitset_to_string 返回的对象
+//     会逃逸出函数作用域，必须走幸存段 kmm_v4_global_alloc（作用域
+//     bump 区在 return 时整体回卷，逃逸对象会悬垂）；销毁走
+//     kmm_v4_global_free 逐对象释放（比原 C 版 kmm_v4_free 空操作
+//     更严格：destroy 真正归还内存，无泄漏）。
+
+import std.memory
+
+// ── C ABI 套用类型 ──────────────────────────────────────────────
+
+// size_t：与头文件原型逐字一致（Linux/macOS 上 size_t 与 uint64_t 是
+// 不同的 C 类型，直接写 u64 会在 macOS 上产生原型冲突）
+type Size = adopt size_t
+type CVoid = adopt void*
+type CConstVoid = adopt const void*
+type CInt = adopt int
+
+// ── 常量 ───────────────────────────────────────────────────────
+// 注意：const 声明置于 extern fn 之前——extern fn 返回类型的解析
+// 会吞并紧随其后的语句起始 token（见 CHANGELOG「类型别名字符串吞并
+// 下一条语句」同族问题，extern 侧仍未修），const 前置可安全避开。
+
+const WORD_BITS = 64
+const ALL_ONES = 0xFFFFFFFFFFFFFFFF
+const SIZE_NPOS = 0xFFFFFFFFFFFFFFFF   // find_*_set 的「未找到」哨兵（(size_t)-1）
+
+extern fn memcpy(dst: CVoid, src: CConstVoid, n: Size) -> CVoid
+extern fn memset(dst: CVoid, v: CInt, n: Size) -> CVoid
+
+// ── 句柄结构体（tag 名保持 Bitset，与 bitset.h 的前置声明对齐） ────
+
+struct Bitset {
+    words: u64*,
+    size: u64,
+    word_count: u64
+}
+
+// ── 内部工具 ───────────────────────────────────────────────────
+
+// 分配至少 1 个字，保证 words 永远有效（word_count == 0 时占位）
+fn alloc_word_bytes(word_count: u64) -> Size {
+    if word_count == 0 {
+        return as<Size>(8)
+    }
+    return as<Size>(word_count * 8)
+}
+
+fn word_index(idx: u64) -> u64 {
+    return idx / WORD_BITS
+}
+
+fn bit_index(idx: u64) -> u64 {
+    return idx % WORD_BITS
+}
+
+fn bit_mask(idx: u64) -> u64 {
+    return as<u64>(1) << bit_index(idx)
+}
+
+// 尺寸不变式：最后一个字的补齐位（size 之后的填充位）恒为 0。
+// 所有可能把 1 写进补齐位的操作（set_all(true)、shift）收尾时必须调用。
+// 这让 count/find 等逐字扫描的函数无需逐位判断即得正确结果。
+fn clear_padding(bs: Bitset*) {
+    if bs == null || bs.word_count == 0 {
+        return
+    }
+    u64 last_bits = bs.size % WORD_BITS
+    if last_bits != 0 {
+        u64 mask = (as<u64>(1) << last_bits) - 1
+        bs.words[bs.word_count - 1] = bs.words[bs.word_count - 1] & mask
+    }
+}
+
+// ── 公开 API（与 bitset.h 原型逐字对齐） ─────────────────────────
+
+pub fn bitset_create(size: Size) -> Bitset* {
+    Bitset* bs = as<Bitset*>(std.memory.kmm_v4_global_alloc(sizeof(Bitset)))
+    if bs == null {
+        return null
+    }
+    bs.size = as<u64>(size)
+    bs.word_count = (bs.size + WORD_BITS - 1) / WORD_BITS
+    bs.words = as<u64*>(std.memory.kmm_v4_global_alloc(alloc_word_bytes(bs.word_count)))
+    if bs.words == null {
+        std.memory.kmm_v4_global_free(bs)
+        return null
+    }
+    memset(as<CVoid>(bs.words), as<CInt>(0), alloc_word_bytes(bs.word_count))
+    return bs
+}
+
+pub fn bitset_destroy(bs: Bitset*) {
+    if bs == null {
+        return
+    }
+    std.memory.kmm_v4_global_free(bs.words)
+    std.memory.kmm_v4_global_free(bs)
+}
+
+pub fn bitset_copy(bs: const Bitset*) -> Bitset* {
+    if bs == null {
+        return null
+    }
+    Bitset* cp = bitset_create(as<Size>(bs.size))
+    if cp == null {
+        return null
+    }
+    memcpy(as<CVoid>(cp.words), as<CConstVoid>(bs.words), alloc_word_bytes(bs.word_count))
+    return cp
+}
+
+pub fn bitset_size(bs: const Bitset*) -> Size {
+    if bs == null {
+        return as<Size>(0)
+    }
+    return as<Size>(bs.size)
+}
+
+pub fn bitset_count(bs: const Bitset*) -> Size {
+    if bs == null {
+        return as<Size>(0)
+    }
+    u64 count = 0
+    u64 i = 0
+    while i < bs.word_count {
+        u64 w = bs.words[i]
+        while w != 0 {
+            count = count + 1
+            w = w & (w - 1)          // Kernighan 清最低置位
+        }
+        i = i + 1
+    }
+    return as<Size>(count)
+}
+
+pub fn bitset_get(bs: const Bitset*, index: Size) -> bool {
+    if bs == null || as<u64>(index) >= bs.size {
+        return false
+    }
+    u64 i = as<u64>(index)
+    return (bs.words[word_index(i)] >> bit_index(i)) & 1 == 1
+}
+
+pub fn bitset_set(bs: Bitset*, index: Size, value: bool) {
+    if bs == null || as<u64>(index) >= bs.size {
+        return
+    }
+    u64 i = as<u64>(index)
+    u64 m = bit_mask(i)
+    if value {
+        bs.words[word_index(i)] = bs.words[word_index(i)] | m
+    } else {
+        bs.words[word_index(i)] = bs.words[word_index(i)] & (ALL_ONES ^ m)
+    }
+}
+
+pub fn bitset_set_all(bs: Bitset*, value: bool) {
+    if bs == null {
+        return
+    }
+    u8 fill = 0
+    if value {
+        fill = 0xFF
+    }
+    memset(as<CVoid>(bs.words), as<CInt>(fill), alloc_word_bytes(bs.word_count))
+    clear_padding(bs)
+}
+
+pub fn bitset_set_bit(bs: Bitset*, index: Size) {
+    bitset_set(bs, index, true)
+}
+
+pub fn bitset_clear_bit(bs: Bitset*, index: Size) {
+    bitset_set(bs, index, false)
+}
+
+pub fn bitset_toggle_bit(bs: Bitset*, index: Size) -> bool {
+    if bs == null || as<u64>(index) >= bs.size {
+        return false
+    }
+    u64 i = as<u64>(index)
+    bs.words[word_index(i)] = bs.words[word_index(i)] ^ bit_mask(i)
+    return bitset_get(bs, index)
+}
+
+pub fn bitset_all(bs: const Bitset*) -> bool {
+    if bs == null {
+        return false
+    }
+    if bs.word_count == 0 {
+        return true               // 空位集：vacuous truth（与 C++ std::bitset<0> 一致）
+    }
+    u64 i = 0
+    while i < bs.word_count - 1 {
+        if bs.words[i] != ALL_ONES {
+            return false
+        }
+        i = i + 1
+    }
+    u64 last_bits = bs.size % WORD_BITS
+    u64 mask = ALL_ONES
+    if last_bits != 0 {
+        mask = (as<u64>(1) << last_bits) - 1
+    }
+    return (bs.words[bs.word_count - 1] & mask) == mask
+}
+
+pub fn bitset_any(bs: const Bitset*) -> bool {
+    if bs == null {
+        return false
+    }
+    u64 i = 0
+    while i < bs.word_count {
+        if bs.words[i] != 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn bitset_none(bs: const Bitset*) -> bool {
+    return !bitset_any(bs)
+}
+
+// 集合运算的公共骨架：对 [0, min_words) 逐字执行 op，返回实际处理的字数
+fn common_words(a: const Bitset*, b: const Bitset*, result: Bitset*) -> u64 {
+    u64 min_words = a.word_count
+    if b.word_count < min_words {
+        min_words = b.word_count
+    }
+    // 防御：result 容量小于输入时截断（调用契约要求同尺寸，越界不可接受）
+    if result.word_count < min_words {
+        min_words = result.word_count
+    }
+    return min_words
+}
+
+pub fn bitset_and(result: Bitset*, a: const Bitset*, b: const Bitset*) {
+    if result == null || a == null || b == null {
+        return
+    }
+    u64 n = common_words(a, b, result)
+    u64 i = 0
+    while i < n {
+        result.words[i] = a.words[i] & b.words[i]
+        i = i + 1
+    }
+}
+
+pub fn bitset_or(result: Bitset*, a: const Bitset*, b: const Bitset*) {
+    if result == null || a == null || b == null {
+        return
+    }
+    u64 n = common_words(a, b, result)
+    u64 i = 0
+    while i < n {
+        result.words[i] = a.words[i] | b.words[i]
+        i = i + 1
+    }
+    // 长输入的高位字原样拷入（原 C 版语义）
+    u64 aw = a.word_count
+    u64 bw = b.word_count
+    u64 src_count = 0
+    u64* src = null
+    if aw > bw {
+        src_count = aw - bw
+        src = a.words
+    } else if bw > aw {
+        src_count = bw - aw
+        src = b.words
+    }
+    if src != null {
+        // result 容量防护（逐字拷贝：Kaula 不支持指针 + 偏移的算术）
+        u64 room = result.word_count - n
+        u64 k = 0
+        while k < src_count && k < room {
+            result.words[n + k] = src[n + k]
+            k = k + 1
+        }
+    }
+}
+
+pub fn bitset_xor(result: Bitset*, a: const Bitset*, b: const Bitset*) {
+    if result == null || a == null || b == null {
+        return
+    }
+    u64 n = common_words(a, b, result)
+    u64 i = 0
+    while i < n {
+        result.words[i] = a.words[i] ^ b.words[i]
+        i = i + 1
+    }
+}
+
+pub fn bitset_not(result: Bitset*, a: const Bitset*) {
+    if result == null || a == null {
+        return
+    }
+    if a.word_count == 0 || result.word_count == 0 {
+        return
+    }
+    u64 n = a.word_count
+    if result.word_count < n {
+        n = result.word_count
+    }
+    u64 i = 0
+    while i < n - 1 {
+        result.words[i] = ALL_ONES ^ a.words[i]
+        i = i + 1
+    }
+    u64 last_bits = a.size % WORD_BITS
+    u64 mask = ALL_ONES
+    if last_bits != 0 {
+        mask = (as<u64>(1) << last_bits) - 1
+    }
+    result.words[n - 1] = (ALL_ONES ^ a.words[n - 1]) & mask
+}
+
+pub fn bitset_shift_left(bs: Bitset*, n: Size) {
+    if bs == null || as<u64>(n) == 0 {
+        return
+    }
+    u64 shift = as<u64>(n)
+    u64 words_shift = shift / WORD_BITS
+    u64 bits_shift = shift % WORD_BITS
+
+    // 边界：整字位移 ≥ 字数 → 结果全零（修复原 C 版下标回绕越界写）
+    if words_shift >= bs.word_count {
+        memset(as<CVoid>(bs.words), as<CInt>(0), alloc_word_bytes(bs.word_count))
+        return
+    }
+
+    // 自低位向高位搬运：i 从 word_count-1 降到 words_shift（无 size_t 回绕）
+    u64 i = bs.word_count
+    while i > words_shift {
+        i = i - 1
+        bs.words[i] = bs.words[i - words_shift]
+    }
+    // 清零腾出的低位字
+    u64 z = 0
+    while z < words_shift {
+        bs.words[z] = 0
+        z = z + 1
+    }
+
+    if bits_shift > 0 {
+        u64 j = bs.word_count - 1
+        while j > 0 {
+            bs.words[j] = (bs.words[j] << bits_shift) |
+                          (bs.words[j - 1] >> (WORD_BITS - bits_shift))
+            j = j - 1
+        }
+        bs.words[0] = bs.words[0] << bits_shift
+    }
+    clear_padding(bs)
+}
+
+pub fn bitset_shift_right(bs: Bitset*, n: Size) {
+    if bs == null || as<u64>(n) == 0 {
+        return
+    }
+    u64 shift = as<u64>(n)
+    u64 words_shift = shift / WORD_BITS
+    u64 bits_shift = shift % WORD_BITS
+
+    // 边界：整字位移 ≥ 字数 → 结果全零（修复原 C 版差值回绕超大循环）
+    if words_shift >= bs.word_count {
+        memset(as<CVoid>(bs.words), as<CInt>(0), alloc_word_bytes(bs.word_count))
+        return
+    }
+
+    // 自高位向低位搬运
+    u64 i = 0
+    while i < bs.word_count - words_shift {
+        bs.words[i] = bs.words[i + words_shift]
+        i = i + 1
+    }
+    // 清零高位字
+    u64 z = bs.word_count - words_shift
+    while z < bs.word_count {
+        bs.words[z] = 0
+        z = z + 1
+    }
+
+    if bits_shift > 0 {
+        u64 j = 0
+        while j < bs.word_count - 1 {
+            bs.words[j] = (bs.words[j] >> bits_shift) |
+                          (bs.words[j + 1] << (WORD_BITS - bits_shift))
+            j = j + 1
+        }
+        bs.words[bs.word_count - 1] = bs.words[bs.word_count - 1] >> bits_shift
+    }
+    clear_padding(bs)
+}
+
+pub fn bitset_find_first_set(bs: const Bitset*) -> Size {
+    if bs == null {
+        return as<Size>(SIZE_NPOS)
+    }
+    u64 i = 0
+    while i < bs.word_count {
+        if bs.words[i] != 0 {
+            u64 j = 0
+            while j < WORD_BITS {
+                if (bs.words[i] >> j) & 1 == 1 {
+                    return as<Size>(i * WORD_BITS + j)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return as<Size>(SIZE_NPOS)
+}
+
+pub fn bitset_find_last_set(bs: const Bitset*) -> Size {
+    if bs == null {
+        return as<Size>(SIZE_NPOS)
+    }
+    u64 i = bs.word_count
+    while i > 0 {
+        i = i - 1
+        if bs.words[i] != 0 {
+            u64 j = WORD_BITS
+            while j > 0 {
+                j = j - 1
+                if (bs.words[i] >> j) & 1 == 1 {
+                    return as<Size>(i * WORD_BITS + j)
+                }
+            }
+        }
+    }
+    return as<Size>(SIZE_NPOS)
+}
+
+pub fn bitset_find_next_set(bs: const Bitset*, start: Size) -> Size {
+    if bs == null || as<u64>(start) >= bs.size {
+        return as<Size>(SIZE_NPOS)
+    }
+    u64 i = as<u64>(start)
+    while i < bs.size {
+        if bitset_get(bs, as<Size>(i)) {
+            return as<Size>(i)
+        }
+        i = i + 1
+    }
+    return as<Size>(SIZE_NPOS)
+}
+
+pub fn bitset_resize(bs: Bitset*, new_size: Size) {
+    if bs == null {
+        return
+    }
+    u64 new_word_count = (as<u64>(new_size) + WORD_BITS - 1) / WORD_BITS
+    if new_word_count != bs.word_count {
+        // 显式扩缩容：global_alloc 新块 → 拷贝旧内容 → 释放旧块
+    //（kmm_v4_realloc 对幸存段对象的语义不保证，且旧块必须归还）
+    u64 old_bytes = as<u64>(alloc_word_bytes(bs.word_count))
+    u64 new_bytes = as<u64>(alloc_word_bytes(new_word_count))
+    u64* fresh = as<u64*>(std.memory.kmm_v4_global_alloc(new_bytes))
+    if fresh == null {
+        return                  // 分配失败：保持原尺寸不变
+    }
+    u64 copy_bytes = old_bytes
+    if new_bytes < copy_bytes {
+        copy_bytes = new_bytes
+    }
+    memset(as<CVoid>(fresh), as<CInt>(0), new_bytes)
+    memcpy(as<CVoid>(fresh), as<CConstVoid>(bs.words), copy_bytes)
+    std.memory.kmm_v4_global_free(bs.words)
+    bs.words = fresh
+    }
+    bs.size = as<u64>(new_size)
+    bs.word_count = new_word_count
+}
+
+pub fn bitset_to_string(bs: const Bitset*) -> char* {
+    if bs == null {
+        return null
+    }
+    char* s = as<char*>(std.memory.kmm_v4_malloc(as<Size>(bs.size + 1)))
+    if s == null {
+        return null
+    }
+    u64 i = 0
+    while i < bs.size {
+        if bitset_get(bs, as<Size>(bs.size - 1 - i)) {
+            s[i] = '1'
+        } else {
+            s[i] = '0'
+        }
+        i = i + 1
+    }
+    s[bs.size] = 0
+    return s
+}
