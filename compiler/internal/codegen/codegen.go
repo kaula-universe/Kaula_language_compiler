@@ -2746,9 +2746,36 @@ func (cg *CodeGenerator) Generate(program *ast.Program) string {
 			decl := cg.generateGlobalVarDeclString(cType, varDecl.Name)
 			isArray := strings.Contains(cType, "[") && strings.HasSuffix(cType, "]")
 			isStruct := cg.typeGenerator != nil && cg.typeGenerator.structTypes[varDecl.Type]
-			// 数组全局变量：标量初始化值转换为 {0}（字符串字面量初始化除外）
+			// 数组全局变量：数组字面量 → brace 初始化器（与局部路径同构）；
+			// 其余标量初始化值降级为 {0}（字符串字面量初始化除外）。
+			//
+			// 此前这里无条件把非字符串字面量初始化器替换为 {0}，数组字面量
+			// 也不例外——`u64 K[4] = [11, 22, 33, 44]` 生成 `uint64_t K[4] = {0};`
+			// 且**零告警零错误**：编译期静默丢弃全部初始值，运行期读到全 0
+			// （自举 std.hash 的 SHA512_K 常量表即触发）。与局部路径
+			// （stmtgen.go 定长数组分支发 brace 初始化器）行为对齐：
+			// 字面量元素逐一生成、逗号连接；声明尺寸与字面量长度不一致时
+			// 交给 clang 校验（短则 C 语义零填充、长则编译期报错）。
 			if isArray && !strings.HasPrefix(initValue, "\"") {
-				initValue = "{0}"
+				if arrLit, ok := varDecl.Value.(*ast.ArrayLiteral); ok {
+					var elems strings.Builder
+					elems.WriteString("{ ")
+					prevElem := cg.pendingArrayElemType
+					if kauraElem := inferArrayTypeElem(varDecl.Type); kauraElem != "" {
+						cg.pendingArrayElemType = kauraElem
+					}
+					for i, el := range arrLit.Elements {
+						if i > 0 {
+							elems.WriteString(", ")
+						}
+						elems.WriteString(cg.generateExpression(el))
+					}
+					cg.pendingArrayElemType = prevElem
+					elems.WriteString(" }")
+					initValue = elems.String()
+				} else {
+					initValue = "{0}"
+				}
 			}
 			// 无初始化器的结构体全局变量：{0} 零初始化（C 不允许 struct = 0）
 			if isStruct && varDecl.Value == nil {

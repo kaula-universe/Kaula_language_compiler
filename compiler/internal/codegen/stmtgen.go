@@ -3139,6 +3139,19 @@ func inferElementType(typeStr string) string {
 	return ""
 }
 
+// inferArrayTypeElem 从两种数组类型拼写中提取元素类型：
+//   - Kaula 前缀风格 `[]i32` / `[N]i32`（inferElementType 覆盖）
+//   - C 风格 `i32[10]` / `u64[80]`（全局定长数组声明走这条）
+func inferArrayTypeElem(typeStr string) string {
+	if elem := inferElementType(typeStr); elem != "" {
+		return elem
+	}
+	if lb := strings.Index(typeStr, "["); lb > 0 {
+		return strings.TrimSpace(typeStr[:lb])
+	}
+	return ""
+}
+
 // generateReturnStatement 生成 return 语句代码
 // 修复 #22：在 return 前补 kmm_v4_scope_pop()，防止 do-while(0) 作用域泄漏
 // KMM_V4_SCOPE_START/END 使用 do-while(0) 包裹，return 会跳过 KMM_V4_SCOPE_END
