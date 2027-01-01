@@ -60,6 +60,16 @@ SLOW_TESTS = {
 # Modules without fn main() (e.g. test/stat_helper.kl, imported by other tests)
 # are skipped: detection is automatic, see is_module().
 
+# Programs that MUST be compiled with --release: their algorithms rely on
+# unsigned wraparound (the std bootstrap modules' Kaula implementations —
+# bit operations, hashes, PRNG). Debug codegen emits overflow/narrowing guards
+# that abort on legitimate modular arithmetic, so these run in release only.
+RELEASE_TESTS = {
+    "std_bootstrap_bitset",
+    "std_bootstrap_random",
+    "std_bootstrap_hash",
+}
+
 MODES = ("default", "sor")
 
 # A test passes only if the process exits 0 AND no line starts with FAIL.
@@ -137,6 +147,8 @@ def compile_one(kaulac: Path, src: Path, mode: str, outdir: Path, timeout: int) 
     # the loser then executes a half-written binary (observed as exit
     # 0xC0000005). Separate dirs also keep the source tree clean.
     cmd = [str(kaulac), "-output-dir", str(outdir)]
+    if src.stem in RELEASE_TESTS:
+        cmd.append("--release")
     if mode == "sor":
         cmd.append("--sor")
     cmd.append(str(src))

@@ -42,6 +42,7 @@
 ### 集成与扩展
 
 - [标准库集成](stdlib-integration.md) - 配置驱动、自动发现、第三方库
+- [标准库自举](std-bootstrap.md) - std.bitset / std.random / std.hash 的纯 Kaula 实现、ABI 契约与边界修复
 - [`#[]` 高级属性扩展](attributes.md) - #[test] 测试、#[derive] 派生、#[command] 命令行解析
 - [错误处理](error-handling.md) - 错误类型、源码上下文、修复建议
 - [数值格式化选项](format-options.md) - std.format 的 FormatOptions 全部选项

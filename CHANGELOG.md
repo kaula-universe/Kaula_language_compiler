@@ -11,6 +11,51 @@
 
 ## [Unreleased]
 
+### Added
+- **标准库纯算法模块自举（std.bitset / std.random / std.hash）**：`bootstrap/std-pure-algo`
+  分支把三个模块的纯算法实现改用 Kaula 重写，与原 C 实现逐字对齐 ABI
+  （同名符号、同布局结构体、同原型，`size_t`/`int`/`const void*` 经 `adopt`
+  套用类型绑定），可互为替换：
+  - `std/bitset/bitset.kl`（25 个公开函数）——修掉 C 版 6 处边界缺陷：
+    `shift_left` 在 `words_shift == 0` 的 `size_t` 下标回绕越界写、
+    `shift_right` 在 `words_shift > word_count` 的 `wc-ws` 回绕、
+    `size == 0` 的 UB、`set_all` 把补齐位算进 `count`（100 位集合 `count` 由
+    128 修正为 100，建立「补齐位恒 0」不变式）、`and/or/xor` 对 `result` 容量
+    不足时不截断直写、以及改走幸存段分配后 `bitset_destroy` 真正归还内存。
+  - `std/random/random.kl`（23 个公开函数）——算法不变（splitmix64 + xorshift128+，
+    `seed=42` 首输出与 Python 独立参考实现逐位一致）；`random_seed_from_time`
+    改用 `time_now_ns()` 高精度混合（原 `time(NULL) ^ (clock()<<32)` 同一秒内
+    短进程种子相撞）；独立生成器改走幸存段分配并真正销毁。
+  - `std/hash/hash.kl`（21 个公开函数）——SHA-1 / SHA-384 / SHA-512（一次性与流式
+    上下文）、CRC-64/XZ、HMAC-SHA512、PBKDF2-HMAC-SHA512、`hash_compute` 分派；
+    `bytes_to_hex` 不再手写 `String` 的 SSO 内部结构；上下文销毁清零并真正归还内存。
+    SHA512 常量表使用**全局定长数组**（依赖下方 Fixed 段「全局数组字面量初始化」修复）。
+  - 语料：`test/std_bootstrap_bitset.kl`（44 断言）、`test/std_bootstrap_random.kl`
+    （21 断言）、`test/std_bootstrap_hash.kl`（28 断言，FIPS 180-4 / RFC 8018 向量）。
+    生成 C 必须以 `kaulac --release`（debug 溢出护栏会拦截合法回绕运算）。
+  - 构建接入：`toolkit_build.py:build_std_lib()` 现在把三个 `.kl` 经 kaulac
+    （`--release -no-cache`，空 main 驱动 + `KAULA_TU_EXPORT_DIR` 导出 TU C）
+    生成的 C 编进 `libkaula_std.a`，并把被取代的 `bitset.c` / `random.c` /
+    `hash_ext.c` 从源列表剔除；缺 kaulac 时退回 C 实现，生成失败则整体失败
+    （不静默混用）。kaulac 侧新增可选环境变量 `KAULA_TU_EXPORT_DIR`（多 TU 物化时
+    顺带导出各 TU 的 C 源，失败只告警）。
+  - 文档：新增 [`docs/std-bootstrap.md`](docs/std-bootstrap.md)（ABI 契约、边界修复、
+    构建接入方式、剩余缺口（kaulac 按需编译 std 对象仍走 C）与新增自举模块清单）。
+- **自举途中暴露并修复的编译器缺陷**（均已带单元测试与语料，`go test ./...` 全绿）：
+  - 跨文件零参 `pub` 函数返回类型推断为空 → 条件位置误报 `condition_type`
+    （`sema`：CLI 已收集的 `localImportReturns` 同步注入 sema，
+    `inferExpressionType` 回查命中即返回真实类型）。
+  - 同族缺陷：`type CI = adopt int` 后的 `const W = 64` 被 `parseTypeStringImpl`
+    吞进类型串（W 声明整条消失）、`extern fn` 之后的 `const` 被吞进返回类型。
+    `const` 只允许作类型串首限定符；基础类型之后的 IDENT 只接受 C 多词类型
+    延续词（`unsigned`/`long`/`short`/`signed`/…），否则结束类型解析；
+    附带把「类型串补空格」移到延续词判定之后（否则提前返回的类型串带尾空格，
+    sema 查表得到 `'CVoid '` 之类的未知类型）。
+  - 返回本文件 struct **值** 的函数不出前置原型 → 同 TU「先调用后定义」报 C 错误
+    `call to undeclared function`（`codegen.isUserDefinedType`；跨文件类型仍保守跳过）。
+  - `codegen` 测试辅助 `extractFuncC` 只匹配首个签名片段，新原型出现后命中原型行
+    （无函数体）→ 改为跳过以分号结尾的声明行。
+
 ### Docs
 - **文档版本号示例统一改为系列表述（v1.2 系列 / `v1.2.x`）**：`README.md` 版本号
   章节此前仍停留在 v1.0 时代（发布版本示例 `v1.0.42`、"x = 自 v1.0 以来的提交次数"
@@ -23,6 +68,24 @@
   归档记录，改为系列表述会破坏可推导性与信息量。
 
 ### Fixed
+- **全局定长数组的数组字面量初始化器被静默丢弃为 `{0}`**：全局变量生成路径
+  （`codegen.go` 顶层 `VariableDeclaration` 分支）把「非字符串字面量」的初始化器
+  无条件替换为 `{0}`，`u64 K[4] = [11, 22, 33, 44]` 生成 `uint64_t K[4] = {0};`
+  ——零告警零错误，全部初始值在编译期丢失，运行期读到全 0（`std.hash` 自举的
+  `SHA512_K[80]` 常量表实测触发：哈希会被静默算错）。
+  修复：数组字面量 → brace 初始化器逐元素生成（与局部定长数组路径对齐），元素
+  类型经新增的 `inferArrayTypeElem` 从 `[]i32` 与 `i32[10]` 两种拼写提取；
+  短于声明尺寸交给 C 语义零填充，超尺寸由 clang 编译期报错；其余标量初始化值
+  照旧降级 `{0}`（无初始化器的全局数组形态不变）。
+  回归：`codegen/global_array_init_test.go`（5 断言，含 `> i64max` 大常数与
+  短初始化器零填充）、语料 `test/global_array_init.kl`（debug/release 双模式）。
+- **含 `adopt` 别名值参数的 `pub` 函数缺失跨 TU 原型**：`isUserDefinedType` 对
+  `typeAliasTypes` 命中的值类型参数一律保守跳过前置声明 → `fn bitset_create(size: Size)`
+  （`Size = adopt size_t`）不进 TU header，其它 TU 调用时 clang 报
+  `call to undeclared function`（C99 无隐式声明；`std.bitset` 自举的跨 TU 调用实测触发）。
+  修复：本文件别名 typedef 在 `typeCode` 中先于 `forwardDecls` 输出，值类型参数
+  可安全进原型；跨文件别名（`localPubTypes`）仍保守跳过。
+  回归：`codegen/tu_header_adopt_proto_test.go`。
 - **页式大对象池 `madvise(MADV_FREE)` 100% 静默 EINVAL**：`kmm_v4_survivor_paged_free`
   直接把 `hdr`（`malloc` 返回的地址）交给 `madvise`，但 glibc 的 mmap 大块返回地址是
   页对齐 + `2*SIZE_SZ`（x86-64 上 mod 4096 = 16），动态 mmap 阈值抬高后改从 arena 出时

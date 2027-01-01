@@ -628,15 +628,137 @@ class CBuilder:
             print("[-] 创建静态库超时")
             return False
 
+    # ── std 自举模块（纯 Kaula 实现）───────────────────────────────────────
+    #
+    # 约定：`std/<mod>/<name>.kl` 与同名 `<name>.c` 共存时，.kl 是权威实现，
+    # .c 退化为参考/回退。构建时先让 kaulac 把 .kl 生成的多 TU C 导出来
+    # （KAULA_TU_EXPORT_DIR），编成对象进静态库，并把对应 .c 从源列表剔除。
+    #
+    # 为什么不直接编 .kl：kaulac 目前没有「模块 → 静态库对象」的编译模式
+    # （-output-format obj 仍要求 fn main，见 docs/std-bootstrap.md §6）。
+    # 这里借道「空 main 驱动 import 模块」触发模块 TU 的单文件 C 生成，
+    # 用环境变量导出，而不是去猜 kaulac 的临时目录。
+
+    def _std_bootstrap_modules(self):
+        """返回 std 自举模块列表 [(kl_path, [被取代的 .c ...])]。
+
+        判定：`std/<mod>/<name>.kl` 与同目录下 `<name>.c` 或 `<name>_*.c` 共存
+        （后者覆盖 hash.kl ↔ hash_ext.c 这种实现文件名带后缀的模块）。
+        单目录多个 .c 时全部视为该模块的实现 TU（如 hash_ext.c）。
+        """
+        mods = []
+        for kl in sorted(self.config.std_dir.glob("*/*.kl")):
+            stem = kl.stem
+            sibs = []
+            exact = kl.with_suffix(".c")
+            if exact.exists():
+                sibs.append(exact)
+            for cand in sorted(kl.parent.glob(stem + "_*.c")):
+                sibs.append(cand)
+            if sibs:
+                mods.append((kl, sibs))
+        return mods
+
+    @staticmethod
+    def _tu_c_name(abs_path):
+        """复刻 kaulac 的 TU 源文件名：<净化 basename>.<abs path sha256 前 4 字节>.tu.c。"""
+        base = "".join(
+            ch if (ch.isascii() and (ch.isalnum() or ch in "_-")) else "_"
+            for ch in Path(abs_path).name
+        ) or "tu"
+        digest = hashlib.sha256(str(abs_path).encode()).digest()[:4].hex()
+        return f"{base}.{digest}.tu.c"
+
+    def _generate_std_bootstrap_c(self):
+        """把自举模块的 .kl 生成 C。返回 (生成的 .c 列表, 被替换的 .c 列表)，失败返回 (None, None)。"""
+        mods = self._std_bootstrap_modules()
+        if not mods:
+            return [], []
+
+        exe = "kaulac.exe" if self.config.is_windows else "kaulac"
+        kaulac = self.config.bin_dir / exe
+        if not kaulac.exists():
+            print(f"[*] 未找到 {kaulac}，标准库沿用 C 实现"
+                  f"（先构建编译器即可启用 std 自举）")
+            return [], []
+
+        out_dir = self.config.build_dir / "std_bootstrap"
+        drv_dir = out_dir / "drivers"
+        exp_dir = out_dir / "tu"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        # 清掉上次导出的 TU C，避免把已删除模块的旧产物编进去
+        for stale in exp_dir.glob("*.tu.c"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+        stdlib_json = self.config.compiler_dir / "stdlib.json"
+        env = dict(os.environ)
+        env["KAULA_TU_EXPORT_DIR"] = str(exp_dir)
+
+        generated = []
+        replaced = []
+        for kl, cpaths in mods:
+            abs_kl = str(kl.resolve())
+            drv = drv_dir / f"bootstrap_{kl.stem}.kl"
+            drv.write_text(
+                f'import "{abs_kl}"\n'
+                f'import std.io\n\n'
+                f'fn main() {{\n'
+                f'    std.io.println("std bootstrap driver: {kl.stem}")\n'
+                f'}}\n',
+                encoding="utf-8",
+            )
+            cmd = [str(kaulac), "--release", "-no-cache", str(drv)]
+            if stdlib_json.exists():
+                cmd += ["-stdlib", str(stdlib_json)]
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=str(drv_dir), env=env, capture_output=True,
+                    timeout=180, **_TEXT_MODE
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                print(f"[-] 自举模块 {kl.name} 生成失败: {exc}")
+                return None, None
+
+            tu_name = self._tu_c_name(abs_kl)
+            tu_path = exp_dir / tu_name
+            if not tu_path.exists():
+                tail = "\n".join((proc.stdout or "").splitlines()[-12:]
+                                 + (proc.stderr or "").splitlines()[-6:])
+                print(f"[-] 自举模块 {kl.name} 未导出 TU C（期望 {tu_name}）\n{tail}")
+                return None, None
+
+            stable = out_dir / f"gen_{kl.parent.name}_{kl.stem}.c"
+            data = tu_path.read_bytes()
+            if not stable.exists() or stable.read_bytes() != data:
+                stable.write_bytes(data)
+            generated.append(stable)
+            replaced.extend(cpaths)
+            print(f"[+] 自举模块 {kl.relative_to(self.config.project_root)} -> {stable.name}")
+
+        return generated, replaced
+
     def build_std_lib(self):
         """构建标准库静态库"""
         print("\n=== 构建 Kaula 标准库 ===")
+        # 自举：std/<mod>/<name>.kl 取代同名 .c（失败则整体失败，不静默混用）
+        boot_c, boot_replaced = self._generate_std_bootstrap_c()
+        if boot_c is None:
+            return False
         sources = self._find_c_files(self.config.std_dir)
+        if boot_replaced:
+            replaced_set = {p.resolve() for p in boot_replaced}
+            sources = [s for s in sources if s.resolve() not in replaced_set]
+            sources.extend(boot_c)
         if not sources:
             print("[-] 未找到标准库源文件")
             return False
 
-        print(f"[*] 找到 {len(sources)} 个标准库源文件")
+        print(f"[*] 找到 {len(sources)} 个标准库源文件（其中自举生成 {len(boot_c)} 个）")
 
         old_objs = list(self.obj_files)
         self.obj_files = []

@@ -454,6 +454,24 @@ func writeTUSources(tuDir string, units []tuUnit) error {
 			return fmt.Errorf("写入 TU 源失败 (%s): %w", path, err)
 		}
 	}
+	// 可选导出：KAULA_TU_EXPORT_DIR 指向目录时，把每个 TU 源按同样文件名再写一份
+	// 到该目录。供工具链构建使用（std 自举：把 .kl 模块生成的 TU C 直接编进静态库，
+	// 而不是靠猜临时目录名）。目录不存在则创建；写入失败只告警不中断编译——
+	// 导出是旁路产物，不影响本次编译的正确性。
+	if expDir := os.Getenv("KAULA_TU_EXPORT_DIR"); expDir != "" {
+		if err := os.MkdirAll(expDir, 0755); err == nil {
+			for _, u := range units {
+				if u.Src == "" {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(expDir, u.Name+".c"), []byte(u.Src), 0644); err != nil {
+					fmt.Fprintf(os.Stderr, "[WARN] KAULA_TU_EXPORT_DIR 写入失败 (%s): %v\n", u.Name, err)
+				}
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "[WARN] KAULA_TU_EXPORT_DIR 目录创建失败: %v\n", err)
+		}
+	}
 	return nil
 }
 
