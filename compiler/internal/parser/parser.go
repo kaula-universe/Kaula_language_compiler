@@ -3246,6 +3246,18 @@ func (p *Parser) parseTypeFuncParam() *ast.TypeFuncParam {
 
 // parseTypeString 解析类型字符串（支持指针、数组等复合类型）
 // greedyReturn=true：void(T...)R 记法在 ) 后贪婪吃返回类型（用于独立类型位置：type 别名、函数返回类型、泛型实参）
+
+// cTypeContinuationWord 判断一个 IDENT 是否可能是 C 多词类型的延续词
+// （"unsigned int"、"long long"、"signed char" 的第二个词）。
+func cTypeContinuationWord(w string) bool {
+	switch w {
+	case "unsigned", "signed", "long", "short", "int", "char", "float", "double",
+		"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64":
+		return true
+	}
+	return false
+}
+
 func (p *Parser) parseTypeString() string {
 	return p.parseTypeStringImpl(true)
 }
@@ -3387,13 +3399,33 @@ func (p *Parser) parseTypeStringImpl(greedyReturn bool) string {
 	for {
 		switch p.curTok.Type {
 		case lexer.TOKEN_CONST:
+			// const 只允许作为类型串的**开头**限定符（"const char*"）。
+			// 基础类型之后再遇 const，必然是下一条语句的起始关键字
+			// （C 的 "char* const" 常量指针写法 Kaula 不支持）——此时必须
+			// 结束类型解析，否则下一条 const 声明被吞进类型串且声明消失：
+			//   type CI = adopt int
+			//   const W = 64
+			// 解析结果 UnderlyingType 变成 "int const W"，W 的声明丢失
+			// （与 CHANGELOG「类型别名字符串吞并下一条语句」同族，该修复
+			// 只覆盖了泛型闭合路径，此处是普通类型路径的漏网案例）。
+			if typeStr.Len() > 0 {
+				return typeStr.String()
+			}
 			typeStr.WriteString("const ")
 			p.nextToken()
 		case lexer.TOKEN_IDENT, lexer.TOKEN_TYPE_INT, lexer.TOKEN_TYPE_FLOAT, lexer.TOKEN_TYPE_DOUBLE,
 			lexer.TOKEN_TYPE_BOOL, lexer.TOKEN_TYPE_CHAR, lexer.TOKEN_TYPE_STRING, lexer.TOKEN_TYPE_VOID:
+			// 基础类型之后的 IDENT 只有是 C 多词类型的延续词时才继续吞
+			// （"unsigned int"、"long long"）。否则它是下一条语句的起始
+			// 标识符（`extern fn` 的 `extern`、赋值语句 `W = 5` 等）——
+			// 继续吞会吃掉整条语句。必须放在空格补齐**之前**返回，
+			// 否则类型串带尾部空格，sema 查表得到 'CVoid ' 之类的未知类型。
+			if sawBaseType && p.curTok.Type == lexer.TOKEN_IDENT && !cTypeContinuationWord(p.curTok.Value) {
+				return typeStr.String()
+			}
 			// 修复：连续两个标识符拼接时（C 多词类型如 "unsigned int"、"long long"、
 			// "unsigned char"），必须在中间保留空格，否则 typedef unsignedint CULong;
-			// 会生成非法 C。仅当上一段以字母/数字结尾时才补空格；const 分支已自带尾空格，
+			// 会生成非法 C。仅当上一段以字母/数字结尾时才补空格；const 分支已自带尾空格,
 			// * ( < [ , 等标点后不需要补。
 			if typeStr.Len() > 0 {
 				last := typeStr.String()[typeStr.Len()-1]

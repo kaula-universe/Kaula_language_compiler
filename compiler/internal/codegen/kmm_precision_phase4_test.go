@@ -12,17 +12,34 @@ import (
 // 正向：不分配的方法调用不再让裸块白套 KMM_V4_SCOPE。
 // 下界：分配方法、接口动态派发、同名方法任一分配、未知方法一律保守包壳。
 
-// extractFuncC 取 C 源码中某个函数签名起至函数结尾的片段（用于精确检查目标函数）。
+// extractFuncC 取 C 源码中某个函数**定义**（而非前置原型）起至函数结尾的片段。
+// 自 v1.3 起本文件 struct 值类型签名的函数也会输出前置原型
+// （`int64_t f(Factory* factory);`），若只匹配首个片段会命中原型（无函数体），
+// 故这里跳过以 ");" 结尾的原型行，定位真正的定义。
 func extractFuncC(c, sig string) string {
-	i := strings.Index(c, sig)
-	if i < 0 {
-		return ""
+	from := 0
+	for {
+		rel := strings.Index(c[from:], sig)
+		if rel < 0 {
+			return ""
+		}
+		i := from + rel
+		// 取该行剩余内容判断是否原型声明
+		lineEnd := strings.IndexByte(c[i:], '\n')
+		line := c[i:]
+		if lineEnd >= 0 {
+			line = c[i : i+lineEnd]
+		}
+		if strings.HasSuffix(strings.TrimSpace(line), ";") {
+			from = i + len(sig)
+			continue
+		}
+		j := strings.Index(c[i:], "\n}")
+		if j < 0 {
+			return c[i:]
+		}
+		return c[i : i+j+2]
 	}
-	j := strings.Index(c[i:], "\n}")
-	if j < 0 {
-		return c[i:]
-	}
-	return c[i : i+j+2]
 }
 
 func TestPureMethodCallNoBareBlockScope(t *testing.T) {

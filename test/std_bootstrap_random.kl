@@ -1,0 +1,159 @@
+import "../std/random/random.kl"
+import std.io
+
+fn check(cond: bool, label: string) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    // 确定性：同种子序列一致
+    random_seed(42)
+    u64 a0 = random_u64()
+    u64 a1 = random_u64()
+    random_seed(42)
+    check(a0 == random_u64() && a1 == random_u64(), "同种子序列一致")
+
+    // 参考值（Python 独立实现计算）
+    random_seed(42)
+    std.io.println("seed42 first u64 = ", random_u64())
+
+    random_seed(7)
+    u64 b0 = random_u64()
+    check(a0 != b0, "不同种子序列不同")
+
+    // range 语义
+    random_seed(123)
+    bool ok = true
+    u64 i = 0
+    while i < 10000 {
+        u32 v = random_range_u32(5, 10)
+        if v < 5 || v >= 10 {
+            ok = false
+        }
+        i = i + 1
+    }
+    check(ok, "range_u32 [5,10) 边界")
+
+    ok = true
+    i = 0
+    while i < 10000 {
+        i64 v = random_range_i32(-5, 5)
+        if v < -5 || v >= 5 {
+            ok = false
+        }
+        i = i + 1
+    }
+    check(ok, "range_i32 [-5,5) 边界")
+
+    check(random_range_u32(7, 7) == 7, "range min==max 返回 min")
+    check(random_range_u64(9, 3) == 9, "range min>max 返回 min")
+    check(random_range_f64(2.0, 2.0) == 2.0, "range_f64 退化区间")
+
+    // f64 ∈ [0,1)
+    random_seed(999)
+    ok = true
+    i = 0
+    while i < 100000 {
+        f64 x = random_f64()
+        if x < 0.0 || x >= 1.0 {
+            ok = false
+        }
+        i = i + 1
+    }
+    check(ok, "f64 ∈ [0,1)")
+
+    // bool/chance 边界
+    random_seed(1)
+    check(random_chance(0.0) == false, "chance(0) 恒 false")
+    check(random_chance(1.0) == true, "chance(1) 恒 true")
+    check(random_chance(-0.5) == false, "chance(负) false")
+    ok = true
+    i = 0
+    u64 trues = 0
+    while i < 20000 {
+        if random_bool() {
+            trues = trues + 1
+        }
+        i = i + 1
+    }
+    check(trues > 9000 && trues < 11000, "bool 频率收敛 ~50%")
+
+    // bytes 覆盖
+    u8 buf[32]
+    memset_buf_helper(buf)
+    random_bytes(buf, as<Size>(32))
+    u64 sum = 0
+    i = 0
+    while i < 32 {
+        sum = sum + as<u64>(buf[i])
+        i = i + 1
+    }
+    check(sum > 0, "bytes 非全零")
+    random_bytes(null, as<Size>(8))
+    check(true, "bytes null 不崩")
+
+    // 独立生成器
+    RandomGenerator* g1 = random_generator_create(100)
+    RandomGenerator* g2 = random_generator_create(100)
+    check(random_generator_next(g1) == random_generator_next(g2), "独立生成器确定性")
+    random_generator_next(g1)              // 只推进 g1
+    check(random_generator_next(g1) != random_generator_next(g2), "独立推进互不影响")
+    u64 x = random_generator_next(g1)
+    f64 fx = random_generator_next_f64(g1)
+    check(fx >= 0.0 && fx < 1.0, "generator_next_f64 范围")
+    random_generator_destroy(g1)
+    random_generator_destroy(g2)
+    random_generator_destroy(null)
+    check(random_generator_next(null) == 0, "null gen 返回 0")
+
+    // uuid 非零分布
+    random_seed(31337)
+    u64 coll = 0
+    u64 seen[64]
+    i = 0
+    while i < 64 {
+        seen[i] = random_uuid()
+        u64 j = 0
+        while j < i {
+            if seen[j] == seen[i] {
+                coll = coll + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    check(coll == 0, "uuid 64 抽样无碰撞")
+
+    // 全类型 range 采样收敛
+    random_seed(2024)
+    ok = true
+    i = 0
+    while i < 10000 {
+        i64 v = random_range_i64(-100, 101)
+        if v < -100 || v > 100 {
+            ok = false
+        }
+        i = i + 1
+    }
+    check(ok, "range_i64 [-100,100] 收敛")
+
+    // i32/i64 全域采样不崩
+    random_seed(555)
+    random_i32()
+    random_i64()
+    check(true, "i32/i64 全域采样")
+
+    std.io.println("random bootstrap 自测完成")
+}
+
+fn memset_buf_helper(buf: u8*) {
+    u64 i = 0
+    while i < 32 {
+        buf[i] = 0xAA
+        i = i + 1
+    }
+}

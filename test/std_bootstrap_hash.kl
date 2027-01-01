@@ -1,0 +1,208 @@
+import "../std/hash/hash.kl"
+import std.io
+import std.string
+import std.memory
+
+// 参考值（Python hashlib / 独立 CRC64 实现离线生成；PBKDF2_1 同时匹配 RFC 8018 向量 1）
+const SHA1_EMPTY = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+const SHA1_460 = "b9cf503328fc20919109b57a7785dbb664b2710e"
+const SHA384_ABC = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+const SHA384_460 = "31f54c2f7c20297b1ac254f1c2a82f5f209679fea59ddc9483a48aab44253ef2d3526213cdba719f1f1a02b9a795d042"
+const SHA512_460 = "639d69c040d95f378faba6f4f9f02f392c4dd985f1767c146319265f50888ad1a4fba8e362ced3b032f59463fc775825e3943c20d879c6045e2b60964353ca4a"
+const SHA1_ZEROS = "c577f7a37657053275f3e3ecc06ec22e6b909366"
+const CRC64_ABC = "2cd8094a1a277627"
+const CRC64_460 = "fb6d587effa47a75"
+const HMAC_TC = "2d2731f7ec502de435639e456f84fdd0534f8e0200e90fdb6dd39f34773f270aca13b6099d0e8b2c3e8ddc8fa972b046cbbb5f44a8552294687a4a2fdbf7afce"
+const HMAC_LONG = "6e542b8a90a125cb4df71578bc83d6b4a6479bcac292e63537dec871d4b1883102f44d63fb6c7af2242b18617af8cd8ef91a722184ef4b2f95a8828928b70d49"
+const PBKDF2_1 = "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"
+const PBKDF2_4096_32B = "d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5"
+
+fn str_eq(a: string, b: string) -> bool {
+    return a == b
+}
+
+// 驱动侧十六进制转换（hex_of 在 hash 模块内为私有内部函数）
+fn hex_of(data: u8*, n: u64) -> String {
+    char* buf = as<char*>(std.memory.kmm_v4_global_alloc(n * 2 + 1))
+    u64 i = 0
+    while i < n {
+        u8 b = data[i]
+        u64 hi = as<u64>(b >> 4)
+        u64 lo = as<u64>(b & 0x0F)
+        if hi < 10 { buf[i * 2] = as<char>(as<CInt>(48) + as<CInt>(hi)) } else { buf[i * 2] = as<char>(as<CInt>(87) + as<CInt>(hi)) }
+        if lo < 10 { buf[i * 2 + 1] = as<char>(as<CInt>(48) + as<CInt>(lo)) } else { buf[i * 2 + 1] = as<char>(as<CInt>(87) + as<CInt>(lo)) }
+        i = i + 1
+    }
+    buf[n * 2] = 0
+    return std.string.create(buf)
+}
+
+fn check_hex(got: String, want: string, label: string) {
+    if str_eq(std.string.create(got.ptr), want) {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label, " got=", got, " want=", want)
+    }
+}
+
+// 460 字节伪随机数据：0..255 + 0..203（字节和 53346 校验防数据错位）
+fn fill_data460(buf: u8*) {
+    u64 i = 0
+    while i < 256 {
+        buf[i] = as<u8>(i)
+        i = i + 1
+    }
+    while i < 460 {
+        buf[i] = as<u8>(i - 256)
+        i = i + 1
+    }
+}
+
+fn main() {
+    string abc = "abc"
+
+    // SHA-1
+    check_hex(sha1_hex(null, as<Size>(0)), SHA1_EMPTY, "sha1 空输入")
+    check_hex(sha1_hex(abc.ptr, as<Size>(3)), "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1(abc) FIPS 向量")
+
+    u8 data460[460]
+    fill_data460(&data460[0])
+    u64 dsum = 0
+    u64 zi = 0
+    while zi < 460 {
+        dsum = dsum + as<u64>(data460[zi])
+        zi = zi + 1
+    }
+    if dsum == 53346 {
+        std.io.println("PASS 数据填充校验和")
+    } else {
+        std.io.println("FAIL 数据填充校验和")
+    }
+    check_hex(sha1_hex(&data460[0], as<Size>(460)), SHA1_460, "sha1 460B 多块")
+
+    u8 zeros[1000]
+    u64 zi2 = 0
+    while zi2 < 1000 {
+        zeros[zi2] = 0
+        zi2 = zi2 + 1
+    }
+    check_hex(sha1_hex(&zeros[0], as<Size>(1000)), SHA1_ZEROS, "sha1 1000 零字节")
+
+    // SHA-384 / SHA-512
+    check_hex(sha384_hex(abc.ptr, as<Size>(3)), SHA384_ABC, "sha384(abc) FIPS 向量")
+    check_hex(sha384_hex(&data460[0], as<Size>(460)), SHA384_460, "sha384 460B 多块")
+    check_hex(sha512_hex(abc.ptr, as<Size>(3)), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "sha512(abc) FIPS 向量")
+    check_hex(sha512_hex(&data460[0], as<Size>(460)), SHA512_460, "sha512 460B 多块")
+
+    // CRC-64/XZ
+    check_hex(crc64_hex(abc.ptr, as<Size>(3)), CRC64_ABC, "crc64(abc)")
+    check_hex(crc64_hex(&data460[0], as<Size>(460)), CRC64_460, "crc64 460B")
+    u64 cv = crc64_compute(abc.ptr, as<Size>(3))
+    if cv == 0x2CD8094A1A277627 {
+        std.io.println("PASS crc64_compute u64")
+    } else {
+        std.io.println("FAIL crc64_compute u64")
+    }
+    CRC64Digest cd = crc64_hash(abc.ptr, as<Size>(3))
+    if cd.hash == 0x2CD8094A1A277627 {
+        std.io.println("PASS crc64_hash 结构体")
+    } else {
+        std.io.println("FAIL crc64_hash 结构体")
+    }
+
+    // HMAC-SHA512
+    string msg = "Using HMAC-SHA512"
+    string k_test = "test"
+    string k_long_msg = "test long key > block"
+    check_hex(hmac_sha512_hex(k_test.ptr, as<Size>(4), msg.ptr, as<Size>(17)), HMAC_TC, "hmac 短 key")
+    u8 longkey[131]
+    u64 lk = 0
+    while lk < 131 {
+        longkey[lk] = 0xAA
+        lk = lk + 1
+    }
+    check_hex(hmac_sha512_hex(&longkey[0], as<Size>(131), k_long_msg.ptr, as<Size>(21)), HMAC_LONG, "hmac key>块长")
+
+    // PBKDF2-HMAC-SHA512
+    string pw = "password"
+    string sl = "salt"
+    u8 dk[64]
+    pbkdf2_sha512(pw.ptr, as<Size>(8), sl.ptr, as<Size>(4), as<CInt>(1), &dk[0], as<Size>(64))
+    check_hex(hex_of(&dk[0], 64), PBKDF2_1, "pbkdf2 迭代 1（RFC 8018 向量）")
+    pbkdf2_sha512(pw.ptr, as<Size>(8), sl.ptr, as<Size>(4), as<CInt>(4096), &dk[0], as<Size>(64))
+    check_hex(hex_of(&dk[0], 32), PBKDF2_4096_32B, "pbkdf2 迭代 4096 前 32B")
+
+    // 流式上下文：分段 update == 一次性 hash
+    HashSHA1Context* c1 = sha1_ctx_create()
+    sha1_ctx_update(c1, &data460[0], as<Size>(100))
+    sha1_ctx_update(c1, &data460[100], as<Size>(200))
+    sha1_ctx_update(c1, &data460[300], as<Size>(160))
+    SHA1Digest sd = sha1_ctx_final(c1)
+    check_hex(hex_of(&sd.digest[0], 20), SHA1_460, "sha1 流式三段 == 一次性")
+    sha1_ctx_destroy(c1)
+
+    HashSHA512Context* c2 = sha512_ctx_create()
+    sha512_ctx_update(c2, &data460[0], as<Size>(7))
+    sha512_ctx_update(c2, &data460[7], as<Size>(1))
+    sha512_ctx_update(c2, &data460[8], as<Size>(127))
+    sha512_ctx_update(c2, &data460[135], as<Size>(325))
+    SHA512Digest sd2 = sha512_ctx_final(c2)
+    check_hex(hex_of(&sd2.digest[0], 64), SHA512_460, "sha512 流式四段 == 一次性")
+    sha512_ctx_destroy(c2)
+
+    // hash_compute 分派
+    string a_sha1 = "sha1"
+    string a_sha384 = "sha384"
+    string a_sha512 = "sha512"
+    string a_crc64 = "crc64"
+    string a_md5 = "md5"
+    check_hex(hash_compute(a_sha1.ptr, abc.ptr, as<Size>(3)), "a9993e364706816aba3e25717850c26c9cd0d89d", "hash_compute sha1")
+    check_hex(hash_compute(a_sha384.ptr, abc.ptr, as<Size>(3)), SHA384_ABC, "hash_compute sha384")
+    check_hex(hash_compute(a_sha512.ptr, abc.ptr, as<Size>(3)), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "hash_compute sha512")
+    check_hex(hash_compute(a_crc64.ptr, abc.ptr, as<Size>(3)), CRC64_ABC, "hash_compute crc64")
+    check_hex(hash_compute(a_md5.ptr, abc.ptr, as<Size>(3)), "", "hash_compute 未知算法空串")
+    check_hex(hash_compute(null, abc.ptr, as<Size>(3)), "", "hash_compute null 算法空串")
+
+    // null / 零长边界
+    SHA1Digest ne = sha1_hash(null, as<Size>(0))
+    SHA1Digest ze = sha1_hash(null, as<Size>(10))
+    // 语义（与原 C 一致）：data==null 时无论 len 都按空输入处理
+    bool same = true
+    u64 zj = 0
+    while zj < 20 {
+        if ne.digest[zj] != ze.digest[zj] {
+            same = false
+        }
+        zj = zj + 1
+    }
+    if same {
+        std.io.println("PASS null 数据按空输入处理（与 C 语义一致）")
+    } else {
+        std.io.println("FAIL null 数据按空输入处理")
+    }
+    if ne.digest[0] == 0xda && ne.digest[19] == 0x09 {
+        std.io.println("PASS 空输入 digest 首尾字节")
+    } else {
+        std.io.println("FAIL 空输入 digest 首尾字节")
+    }
+
+    // 上下文 null 安全
+    sha1_ctx_update(null, abc.ptr, as<Size>(3))
+    sha1_ctx_destroy(null)
+    SHA1Digest nf = sha1_ctx_final(null)
+    u64 nk = 0
+    u64 nsum = 0
+    while nk < 20 {
+        nsum = nsum + as<u64>(nf.digest[nk])
+        nk = nk + 1
+    }
+    if nsum == 0 {
+        std.io.println("PASS null ctx 零摘要")
+    } else {
+        std.io.println("FAIL null ctx 零摘要")
+    }
+    sha512_ctx_update(null, abc.ptr, as<Size>(3))
+    sha512_ctx_destroy(null)
+
+    std.io.println("hash bootstrap 自测完成")
+}

@@ -1,0 +1,127 @@
+import "../std/bitset/bitset.kl"
+import std.io
+
+fn check(cond: bool, label: string) {
+    if cond {
+        std.io.println("PASS ", label)
+    } else {
+        std.io.println("FAIL ", label)
+    }
+}
+
+fn main() {
+    Bitset* b = bitset_create(100)
+    check(b != null && as<u64>(bitset_size(b)) == 100, "create 100")
+    check(as<u64>(bitset_count(b)) == 0, "count 0")
+    bitset_set_bit(b, 0)
+    bitset_set_bit(b, 63)
+    bitset_set_bit(b, 64)
+    bitset_set_bit(b, 99)
+    check(bitset_get(b, 0) && bitset_get(b, 63) && bitset_get(b, 64) && bitset_get(b, 99), "set/get 边界位")
+    check(!bitset_get(b, 1), "get 未置位")
+    check(as<u64>(bitset_count(b)) == 4, "count 4")
+    check(!bitset_all(b), "all false")
+    check(bitset_any(b), "any true")
+    check(!bitset_none(b), "none false")
+
+    Bitset* c = bitset_copy(b)
+    check(c != null && as<u64>(bitset_count(c)) == 4, "copy")
+    check(bitset_get(c, 99), "copy 位保持")
+
+    bitset_clear_bit(b, 63)
+    check(!bitset_get(b, 63) && as<u64>(bitset_count(b)) == 3, "clear")
+    check(bitset_toggle_bit(b, 1), "toggle 置位返回 true")
+    check(!bitset_toggle_bit(b, 1), "toggle 清位返回 false")
+
+    bitset_set_all(b, true)
+    check(bitset_all(b), "set_all/all true")
+    check(as<u64>(bitset_count(b)) == 100, "count 100")
+    bitset_set_all(b, false)
+    check(bitset_none(b), "set_all false/none")
+
+    // 集合运算
+    Bitset* x = bitset_create(100)
+    Bitset* y = bitset_create(100)
+    bitset_set_bit(x, 1)
+    bitset_set_bit(x, 2)
+    bitset_set_bit(y, 2)
+    bitset_set_bit(y, 3)
+    Bitset* r = bitset_create(100)
+    bitset_and(r, x, y)
+    check(bitset_get(r, 2) && as<u64>(bitset_count(r)) == 1, "and")
+    bitset_or(r, x, y)
+    check(as<u64>(bitset_count(r)) == 3, "or")
+    bitset_xor(r, x, y)
+    check(as<u64>(bitset_count(r)) == 2 && bitset_get(r, 1) && bitset_get(r, 3), "xor")
+    bitset_not(r, x)
+    check(as<u64>(bitset_count(r)) == 98, "not")
+
+    // 移位（重点回归：words_shift == 0 与跨字移动）
+    Bitset* sh = bitset_create(200)
+    bitset_set_bit(sh, 0)
+    bitset_shift_left(sh, 3)
+    check(bitset_get(sh, 3) && as<u64>(bitset_count(sh)) == 1, "shift_left 3")
+    bitset_shift_left(sh, 70)
+    check(bitset_get(sh, 73) && as<u64>(bitset_count(sh)) == 1, "shift_left 70 跨字")
+    bitset_shift_left(sh, 300)
+    check(bitset_none(sh), "shift_left 300 越界全零")
+    bitset_set_bit(sh, 150)
+    bitset_shift_right(sh, 5)
+    check(bitset_get(sh, 145), "shift_right 5")
+    bitset_shift_right(sh, 128)
+    check(bitset_get(sh, 17) && as<u64>(bitset_count(sh)) == 1, "shift_right 128 跨字")
+    bitset_shift_right(sh, 500)
+    check(bitset_none(sh), "shift_right 500 越界全零")
+
+    // find
+    bitset_set_bit(sh, 17)
+    bitset_set_bit(sh, 99)
+    check(as<u64>(bitset_find_first_set(sh)) == 17, "find_first")
+    check(as<u64>(bitset_find_last_set(sh)) == 99, "find_last")
+    check(as<u64>(bitset_find_next_set(sh, 18)) == 99, "find_next")
+    check(as<u64>(bitset_find_next_set(sh, 100)) == 0xFFFFFFFFFFFFFFFF, "find_next 越界 NPOS")
+    bitset_set_all(sh, false)
+    check(as<u64>(bitset_find_first_set(sh)) == 0xFFFFFFFFFFFFFFFF, "find_first 空 NPOS")
+
+    // resize
+    bitset_resize(sh, 300)
+    check(as<u64>(bitset_size(sh)) == 300, "resize up")
+    bitset_set_bit(sh, 250)
+    check(bitset_get(sh, 250), "resize 后高位可用")
+    bitset_resize(sh, 40)
+    check(as<u64>(bitset_size(sh)) == 40 && !bitset_get(sh, 250), "resize down")
+
+    // to_string
+    Bitset* ts = bitset_create(8)
+    bitset_set_bit(ts, 7)
+    bitset_set_bit(ts, 5)
+    char* s = bitset_to_string(ts)
+    check(s != null && s[0] == '1' && s[1] == '0' && s[2] == '1' && s[3] == '0' && s[7] == '0', "to_string 高位在前")
+
+    // 边界：size 0
+    Bitset* e = bitset_create(0)
+    check(bitset_all(e), "size0 vacuous all")
+    check(!bitset_any(e), "size0 none any")
+    check(as<u64>(bitset_count(e)) == 0, "size0 count")
+    check(as<u64>(bitset_find_first_set(e)) == 0xFFFFFFFFFFFFFFFF, "size0 find NPOS")
+    check(as<u64>(bitset_size(e)) == 0, "size0 size")
+    bitset_shift_left(e, 10)
+    bitset_not(e, e)
+    check(true, "size0 操作不崩")
+
+    // null 安全
+    check(bitset_get(null, 0) == false, "null get")
+    check(as<u64>(bitset_count(null)) == 0, "null count")
+    bitset_destroy(null)
+    check(as<u64>(bitset_size(null)) == 0, "null size")
+
+    bitset_destroy(b)
+    bitset_destroy(c)
+    bitset_destroy(x)
+    bitset_destroy(y)
+    bitset_destroy(r)
+    bitset_destroy(sh)
+    bitset_destroy(ts)
+    bitset_destroy(e)
+    std.io.println("bitset bootstrap 自测完成")
+}

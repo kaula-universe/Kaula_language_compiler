@@ -3383,9 +3383,20 @@ _Static_assert(sizeof(long) == 4, "LLP64: long is 4 bytes, never treat it as 64-
 						// 指针类型只需目标类型已 typedef 即可生成原型；本文件 struct/
 						// class/enum/typeAlias 的 typedef 均在 typeCode 中先于
 						// forwardDecls 输出（见最终组装顺序），故指针参数/返回值可安全
-						// 生成前置声明。值类型仍保守跳过，避免改变既有生成形态。
+						// 生成前置声明。
 						if isPtr {
 							return false
+						}
+						// 本文件 struct 值类型参数/返回：typeCode 同样先于
+						// forwardDecls 输出，原型可安全生成。此前保守跳过 →
+						// 返回 struct 值的函数（如 `fn f() -> Digest`）不出
+						// 前置原型，同 TU 内「先调用后定义」即报
+						// "call to undeclared function"（std 自举 hash 语料
+						// 实测触发）。跨文件类型（localPubTypes）仍保守跳过。
+						if _, crossFile := cg.localPubTypes[base]; !crossFile {
+							if tg.structTypes[base] {
+								return false
+							}
 						}
 						return true
 					}

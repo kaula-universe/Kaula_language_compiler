@@ -1,0 +1,896 @@
+// hash.kl — std.hash / std.hash.ext 自举实现
+//（Kaula 重写自原 C 版 std/hash/hash_ext.c）
+//
+// 自举说明（bootstrap/std-pure-algo）：
+//   - 本文件是 std.hash / std.hash.ext 的纯 Kaula 实现，由 kaulac 编译为 C
+//     后并入 libkaula_std.a。公开 ABI 与 std/hash/hash_ext.h 逐字对齐：
+//       · Digest 值结构体字段布局与头文件完全一致（uint8_t digest[N]），
+//         按值返回；
+//       · 流式上下文 HashSHA1Context / HashSHA512Context 为不透明句柄，
+//         tag 名与头文件前置声明一致；
+//       · u8 out[64] 输出参数（C 原型退化为 u8*）、size_t/int/const void*
+//         参数类型逐字对齐（size_t/int 经 adopt 套用类型精确绑定）。
+//   - 算法逐字对齐参考实现：SHA-1 / SHA-512 / SHA-384（FIPS 180-4）、
+//     CRC-64/XZ（ECMA-182 反射多项式 0xC96C5795D7870F42）、
+//     HMAC-SHA512（RFC 2104）、PBKDF2-HMAC-SHA512（RFC 8018）。
+//     标准测试向量经语料 test/std_bootstrap_hash.kl 守护。
+//   - 实现风格：Kaula 不支持「指针 + 偏移」算术（u64* + u64），全部以
+//     base[off + k] 下标寻址表达；大端读写一律带 offset 参数。
+//   - 相比原 C 版的行为差异（有意为之，均有语料守护）：
+//       · bytes_to_hex / crc64_hex 不再手工写 String SSO 内部结构，统一经
+//         std.string.string_create 从临时缓冲构造（SSO 感知，语义一致）；
+//       · 流式上下文走幸存段分配（ctx_create 返回值逃逸作用域），销毁时
+//         清零敏感状态后真正归还内存（原 C 版 kmm_v4_free 为空操作）。
+//   - u64/u32 回绕运算依赖：构建必须以 kaulac --release 生成 C（debug
+//     溢出护栏会拦截合法的哈希回绕运算，同 bitset.kl / random.kl）。
+
+import std.memory
+import std.string
+
+// ── 常量 ───────────────────────────────────────────────────────
+
+const SHA1_H0_0 = 0x67452301
+const SHA1_H0_1 = 0xEFCDAB89
+const SHA1_H0_2 = 0x98BADCFE
+const SHA1_H0_3 = 0x10325476
+const SHA1_H0_4 = 0xC3D2E1F0
+const SHA1_K1 = 0x5A827999
+const SHA1_K2 = 0x6ED9EBA1
+const SHA1_K3 = 0x8F1BBCDC
+const SHA1_K4 = 0xCA62C1D6
+
+const SHA512_H0_0 = 0x6A09E667F3BCC908
+const SHA512_H0_1 = 0xBB67AE8584CAA73B
+const SHA512_H0_2 = 0x3C6EF372FE94F82B
+const SHA512_H0_3 = 0xA54FF53A5F1D36F1
+const SHA512_H0_4 = 0x510E527FADE682D1
+const SHA512_H0_5 = 0x9B05688C2B3E6C1F
+const SHA512_H0_6 = 0x1F83D9ABFB41BD6B
+const SHA512_H0_7 = 0x5BE0CD19137E2179
+
+const SHA384_H0_0 = 0xCBBB9D5DC1059ED8
+const SHA384_H0_1 = 0x629A292A367CD507
+const SHA384_H0_2 = 0x9159015A3070DD17
+const SHA384_H0_3 = 0x152FECD8F70E5939
+const SHA384_H0_4 = 0x67332667FFC00B31
+const SHA384_H0_5 = 0x8EB44A8768581511
+const SHA384_H0_6 = 0xDB0C2E0D64F98FA7
+const SHA384_H0_7 = 0x47B5481DBEFA4FA4
+
+// CRC-64/XZ：反射形式多项式（ECMA-182 poly 的位反转）
+const CRC64_POLY = 0xC96C5795D7870F42
+const CRC64_INIT = 0xFFFFFFFFFFFFFFFF
+
+// ── C ABI 套用类型 ─────────────────────────────────────────────
+
+type Size = adopt size_t
+type CConstVoid = adopt const void*
+type CVoid = adopt void*
+type CInt = adopt int
+type CStr = adopt const char*
+
+extern fn memcpy(dst: CVoid, src: CConstVoid, n: Size) -> CVoid
+extern fn memset(dst: CVoid, v: CInt, n: Size) -> CVoid
+
+// ── Digest 值结构体（与 hash_ext.h 字段布局一致，按值返回） ────────
+
+struct SHA1Digest {
+    digest: [20]u8
+}
+
+struct SHA384Digest {
+    digest: [48]u8
+}
+
+struct SHA512Digest {
+    digest: [64]u8
+}
+
+struct CRC64Digest {
+    hash: u64
+}
+
+struct MD5Digest {
+    digest: [16]u8
+}
+
+// ── 流式上下文句柄（tag 名与 hash_ext.h 前置声明对齐） ─────────────
+
+struct HashSHA1Context {
+    state: [5]u32,
+    bit_count: u64,
+    buffer: [64]u8,
+    buf_len: u64
+}
+
+struct HashSHA512Context {
+    state: [8]u64,
+    bit_count: u64,
+    buffer: [128]u8,
+    buf_len: u64
+}
+
+// ── SHA512 轮常数表（FIPS 180-4 §4.2.3） ────────────────────────
+
+u64 SHA512_K[80] = [
+    0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC,
+    0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118,
+    0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2,
+    0x72BE5D74F27B896F, 0x80DEB1FE3B1696B1, 0x9BDC06A725C71235, 0xC19BF174CF692694,
+    0xE49B69C19EF14AD2, 0xEFBE4786384F25E3, 0x0FC19DC68B8CD5B5, 0x240CA1CC77AC9C65,
+    0x2DE92C6F592B0275, 0x4A7484AA6EA6E483, 0x5CB0A9DCBD41FBD4, 0x76F988DA831153B5,
+    0x983E5152EE66DFAB, 0xA831C66D2DB43210, 0xB00327C898FB213F, 0xBF597FC7BEEF0EE4,
+    0xC6E00BF33DA88FC2, 0xD5A79147930AA725, 0x06CA6351E003826F, 0x142929670A0E6E70,
+    0x27B70A8546D22FFC, 0x2E1B21385C26C926, 0x4D2C6DFC5AC42AED, 0x53380D139D95B3DF,
+    0x650A73548BAF63DE, 0x766A0ABB3C77B2A8, 0x81C2C92E47EDAEE6, 0x92722C851482353B,
+    0xA2BFE8A14CF10364, 0xA81A664BBC423001, 0xC24B8B70D0F89791, 0xC76C51A30654BE30,
+    0xD192E819D6EF5218, 0xD69906245565A910, 0xF40E35855771202A, 0x106AA07032BBD1B8,
+    0x19A4C116B8D2D0C8, 0x1E376C085141AB53, 0x2748774CDF8EEB99, 0x34B0BCB5E19B48A8,
+    0x391C0CB3C5C95A63, 0x4ED8AA4AE3418ACB, 0x5B9CCA4F7763E373, 0x682E6FF3D6B2B8A3,
+    0x748F82EE5DEFB2FC, 0x78A5636F43172F60, 0x84C87814A1F0AB72, 0x8CC702081A6439EC,
+    0x90BEFFFA23631E28, 0xA4506CEBDE82BDE9, 0xBEF9A3F7B2C67915, 0xC67178F2E372532B,
+    0xCA273ECEEA26619C, 0xD186B8C721C0C207, 0xEADA7DD6CDE0EB1E, 0xF57D4F7FEE6ED178,
+    0x06F067AA72176FBA, 0x0A637DC5A2C898A6, 0x113F9804BEF90DAE, 0x1B710B35131C471B,
+    0x28DB77F523047D84, 0x32CAAB7B40C72493, 0x3C9EBE0A15C9BEBC, 0x431D67C49C100D4C,
+    0x4CC5D4BECB3E42B6, 0x597F299CFC657E2A, 0x5FCB6FAB3AD6FAEC, 0x6C44198C4A475817
+]
+
+// ── 内部工具：带偏移大端读写 ─────────────────────────────────────
+
+fn be32_read_at(p: const u8*, off: u64) -> u32 {
+    return (as<u32>(p[off + 0]) << 24) | (as<u32>(p[off + 1]) << 16) |
+           (as<u32>(p[off + 2]) << 8) | as<u32>(p[off + 3])
+}
+
+fn be32_write_at(p: u8*, off: u64, v: u32) {
+    p[off + 0] = as<u8>(v >> 24)
+    p[off + 1] = as<u8>(v >> 16)
+    p[off + 2] = as<u8>(v >> 8)
+    p[off + 3] = as<u8>(v)
+}
+
+fn be64_read_at(p: const u8*, off: u64) -> u64 {
+    return (as<u64>(p[off + 0]) << 56) | (as<u64>(p[off + 1]) << 48) |
+           (as<u64>(p[off + 2]) << 40) | (as<u64>(p[off + 3]) << 32) |
+           (as<u64>(p[off + 4]) << 24) | (as<u64>(p[off + 5]) << 16) |
+           (as<u64>(p[off + 6]) << 8) | as<u64>(p[off + 7])
+}
+
+fn be64_write_at(p: u8*, off: u64, v: u64) {
+    p[off + 0] = as<u8>(v >> 56)
+    p[off + 1] = as<u8>(v >> 48)
+    p[off + 2] = as<u8>(v >> 40)
+    p[off + 3] = as<u8>(v >> 32)
+    p[off + 4] = as<u8>(v >> 24)
+    p[off + 5] = as<u8>(v >> 16)
+    p[off + 6] = as<u8>(v >> 8)
+    p[off + 7] = as<u8>(v)
+}
+
+// ── 内部工具：hex 编码 ─────────────────────────────────────────
+
+fn hex_char(nib: u8) -> u8 {
+    if nib < 10 {
+        return as<u8>(48 + nib)                    // '0' + nib
+    }
+    return as<u8>(87 + nib)                        // 'a' + (nib - 10)
+}
+
+// 字节序列 → 小写 hex String（经 std.string.string_create，SSO 感知）
+fn bytes_to_hex(data: const u8*, n: u64) -> String {
+    u64 total = n * 2
+    char* buf = as<char*>(std.memory.kmm_v4_malloc(as<Size>(total + 1)))
+    if buf == null {
+        return std.string.create("")
+    }
+    u64 i = 0
+    while i < total {
+        u8 b = data[i / 2]
+        u8 nib = b & 0x0F
+        if i & 1 == 0 {
+            nib = (b >> 4) & 0x0F
+        }
+        buf[i] = as<char>(hex_char(nib))
+        i = i + 1
+    }
+    buf[total] = 0
+    String out = std.string.create(buf)
+    // string_create 已复制（SSO 或堆），临时缓冲随作用域回收
+    return out
+}
+
+// ── SHA-1（FIPS 180-4） ────────────────────────────────────────
+
+fn sha1_rotr(x: u32, n: u64) -> u32 {
+    return (x >> as<u32>(n)) | (x << as<u32>(32 - n))
+}
+
+fn sha1_transform(state: u32*, block: const u8*, off: u64) {
+    u32 w[80]
+    u64 i = 0
+    while i < 16 {
+        w[i] = be32_read_at(block, off + i * 4)
+        i = i + 1
+    }
+    i = 16
+    while i < 80 {
+        u32 x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+        w[i] = (x << 1) | (x >> 31)                // ROTL32(x,1)
+        i = i + 1
+    }
+    u32 a = state[0]
+    u32 b = state[1]
+    u32 c = state[2]
+    u32 d = state[3]
+    u32 e = state[4]
+    i = 0
+    while i < 80 {
+        u32 f = 0
+        u32 k = 0
+        if i < 20 {
+            f = (b & c) | ((~b) & d)
+            k = SHA1_K1
+        } else if i < 40 {
+            f = b ^ c ^ d
+            k = SHA1_K2
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = SHA1_K3
+        } else {
+            f = b ^ c ^ d
+            k = SHA1_K4
+        }
+        u32 t = sha1_rotr(a, 27) + f + e + k + w[i]   // ROTL32(a,5) = ROTR(a,27)
+        e = d
+        d = c
+        c = sha1_rotr(b, 2)                            // ROTL32(b,30)
+        b = a
+        a = t
+        i = i + 1
+    }
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+}
+
+fn sha1_init_core(state: u32*, bit_count: u64*) {
+    state[0] = SHA1_H0_0
+    state[1] = SHA1_H0_1
+    state[2] = SHA1_H0_2
+    state[3] = SHA1_H0_3
+    state[4] = SHA1_H0_4
+    *bit_count = 0
+}
+
+fn sha1_update_core(state: u32*, bit_count: u64*, buffer: u8*, buf_len: u64*,
+                    data: const u8*, len: u64) {
+    *bit_count = *bit_count + len * 8
+    u64 offset = 0
+
+    // 先填满残余缓冲
+    if *buf_len > 0 {
+        u64 need = 64 - *buf_len
+        if len < need {
+            u64 j = 0
+            while j < len {
+                buffer[*buf_len + j] = data[offset + j]
+                j = j + 1
+            }
+            *buf_len = *buf_len + len
+            return
+        }
+        u64 j = 0
+        while j < need {
+            buffer[*buf_len + j] = data[offset + j]
+            j = j + 1
+        }
+        sha1_transform(state, buffer, 0)
+        offset = offset + need
+        len = len - need
+        *buf_len = 0
+    }
+    // 整块直转
+    while len >= 64 {
+        sha1_transform(state, data, offset)
+        offset = offset + 64
+        len = len - 64
+    }
+    // 余量进缓冲
+    if len > 0 {
+        u64 j = 0
+        while j < len {
+            buffer[j] = data[offset + j]
+            j = j + 1
+        }
+        *buf_len = len
+    }
+}
+
+fn sha1_final_core(state: u32*, bit_count: u64, buffer: u8*, buf_len: u64, out: u8*) {
+    u64 pad_len = buf_len
+    buffer[pad_len] = 0x80
+    pad_len = pad_len + 1
+    if pad_len > 56 {
+        u64 j = pad_len
+        while j < 64 {
+            buffer[j] = 0
+            j = j + 1
+        }
+        sha1_transform(state, buffer, 0)
+        pad_len = 0
+    }
+    u64 j = pad_len
+    while j < 56 {
+        buffer[j] = 0
+        j = j + 1
+    }
+    be64_write_at(buffer, 56, bit_count)
+    sha1_transform(state, buffer, 0)
+    u64 i = 0
+    while i < 5 {
+        be32_write_at(out, i * 4, state[i])
+        i = i + 1
+    }
+}
+
+// ── SHA-512 / SHA-384（FIPS 180-4） ─────────────────────────────
+
+fn sha512_transform(state: u64*, block: const u8*, off: u64) {
+    u64 w[80]
+    u64 i = 0
+    while i < 16 {
+        w[i] = be64_read_at(block, off + i * 8)
+        i = i + 1
+    }
+    i = 16
+    while i < 80 {
+        u64 wm = w[i - 15]
+        u64 s0 = sha512_rotr(wm, 1) ^ sha512_rotr(wm, 8) ^ (wm >> 7)
+        u64 wn = w[i - 2]
+        u64 s1 = sha512_rotr(wn, 19) ^ sha512_rotr(wn, 61) ^ (wn >> 6)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        i = i + 1
+    }
+    u64 a = state[0]
+    u64 b = state[1]
+    u64 c = state[2]
+    u64 d = state[3]
+    u64 e = state[4]
+    u64 f = state[5]
+    u64 g = state[6]
+    u64 h = state[7]
+    i = 0
+    while i < 80 {
+        u64 S1 = sha512_rotr(e, 14) ^ sha512_rotr(e, 18) ^ sha512_rotr(e, 41)
+        u64 ch = (e & f) ^ ((~e) & g)
+        u64 t1 = h + S1 + ch + SHA512_K[i] + w[i]
+        u64 S0 = sha512_rotr(a, 28) ^ sha512_rotr(a, 34) ^ sha512_rotr(a, 39)
+        u64 maj = (a & b) ^ (a & c) ^ (b & c)
+        u64 t2 = S0 + maj
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i = i + 1
+    }
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+}
+
+fn sha512_rotr(x: u64, n: u64) -> u64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+fn sha512_init_core(state: u64*, bit_count: u64*, is_384: bool) {
+    if is_384 {
+        state[0] = SHA384_H0_0
+        state[1] = SHA384_H0_1
+        state[2] = SHA384_H0_2
+        state[3] = SHA384_H0_3
+        state[4] = SHA384_H0_4
+        state[5] = SHA384_H0_5
+        state[6] = SHA384_H0_6
+        state[7] = SHA384_H0_7
+    } else {
+        state[0] = SHA512_H0_0
+        state[1] = SHA512_H0_1
+        state[2] = SHA512_H0_2
+        state[3] = SHA512_H0_3
+        state[4] = SHA512_H0_4
+        state[5] = SHA512_H0_5
+        state[6] = SHA512_H0_6
+        state[7] = SHA512_H0_7
+    }
+    *bit_count = 0
+}
+
+fn sha512_update_core(state: u64*, bit_count: u64*, buffer: u8*, buf_len: u64*,
+                      data: const u8*, len: u64) {
+    *bit_count = *bit_count + len * 8
+    u64 offset = 0
+
+    if *buf_len > 0 {
+        u64 need = 128 - *buf_len
+        if len < need {
+            u64 j = 0
+            while j < len {
+                buffer[*buf_len + j] = data[offset + j]
+                j = j + 1
+            }
+            *buf_len = *buf_len + len
+            return
+        }
+        u64 j = 0
+        while j < need {
+            buffer[*buf_len + j] = data[offset + j]
+            j = j + 1
+        }
+        sha512_transform(state, buffer, 0)
+        offset = offset + need
+        len = len - need
+        *buf_len = 0
+    }
+    while len >= 128 {
+        sha512_transform(state, data, offset)
+        offset = offset + 128
+        len = len - 128
+    }
+    if len > 0 {
+        u64 j = 0
+        while j < len {
+            buffer[j] = data[offset + j]
+            j = j + 1
+        }
+        *buf_len = len
+    }
+}
+
+fn sha512_final_core(state: u64*, bit_count: u64, buffer: u8*, buf_len: u64,
+                     out: u8*, is_384: bool) {
+    u64 out_words = 8
+    if is_384 {
+        out_words = 6
+    }
+    u64 pad_len = buf_len
+    buffer[pad_len] = 0x80
+    pad_len = pad_len + 1
+    if pad_len > 112 {
+        u64 j = pad_len
+        while j < 128 {
+            buffer[j] = 0
+            j = j + 1
+        }
+        sha512_transform(state, buffer, 0)
+        pad_len = 0
+    }
+    u64 j = pad_len
+    while j < 112 {
+        buffer[j] = 0
+        j = j + 1
+    }
+    // 128 位大端位长（高位 64 位恒 0，实际消息长度远小于 2^64 位）
+    be64_write_at(buffer, 112, 0)
+    be64_write_at(buffer, 120, bit_count)
+    sha512_transform(state, buffer, 0)
+    u64 i = 0
+    while i < out_words {
+        be64_write_at(out, i * 8, state[i])
+        i = i + 1
+    }
+}
+
+// ── CRC-64/XZ（ECMA-182，反射） ─────────────────────────────────
+
+pub fn crc64_compute(data: CConstVoid, len: Size) -> u64 {
+    const u8* p = as<const u8*>(data)
+    u64 crc = CRC64_INIT
+    u64 i = 0
+    u64 n = as<u64>(len)
+    while i < n {
+        crc = crc ^ as<u64>(p[i])
+        u64 j = 0
+        while j < 8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ CRC64_POLY
+            } else {
+                crc = crc >> 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return crc ^ CRC64_INIT
+}
+
+// ── 公开 API（与 hash_ext.h 原型逐字对齐） ────────────────────────
+
+pub fn sha1_hash(data: CConstVoid, len: Size) -> SHA1Digest {
+    SHA1Digest result
+    u32 state[5]
+    u64 bit_count = 0
+    u8 buffer[64]
+    u64 buf_len = 0
+    sha1_init_core(&state[0], &bit_count)
+    if data != null && as<u64>(len) > 0 {
+        sha1_update_core(&state[0], &bit_count, &buffer[0], &buf_len,
+                         as<const u8*>(data), as<u64>(len))
+    }
+    sha1_final_core(&state[0], bit_count, &buffer[0], buf_len, &result.digest[0])
+    return result
+}
+
+pub fn sha1_hex(data: CConstVoid, len: Size) -> String {
+    SHA1Digest d = sha1_hash(data, len)
+    return bytes_to_hex(&d.digest[0], 20)
+}
+
+pub fn sha384_hash(data: CConstVoid, len: Size) -> SHA384Digest {
+    SHA384Digest result
+    u64 state[8]
+    u64 bit_count = 0
+    u8 buffer[128]
+    u64 buf_len = 0
+    sha512_init_core(&state[0], &bit_count, true)
+    if data != null && as<u64>(len) > 0 {
+        sha512_update_core(&state[0], &bit_count, &buffer[0], &buf_len,
+                           as<const u8*>(data), as<u64>(len))
+    }
+    sha512_final_core(&state[0], bit_count, &buffer[0], buf_len, &result.digest[0], true)
+    return result
+}
+
+pub fn sha384_hex(data: CConstVoid, len: Size) -> String {
+    SHA384Digest d = sha384_hash(data, len)
+    return bytes_to_hex(&d.digest[0], 48)
+}
+
+pub fn sha512_hash(data: CConstVoid, len: Size) -> SHA512Digest {
+    SHA512Digest result
+    u64 state[8]
+    u64 bit_count = 0
+    u8 buffer[128]
+    u64 buf_len = 0
+    sha512_init_core(&state[0], &bit_count, false)
+    if data != null && as<u64>(len) > 0 {
+        sha512_update_core(&state[0], &bit_count, &buffer[0], &buf_len,
+                           as<const u8*>(data), as<u64>(len))
+    }
+    sha512_final_core(&state[0], bit_count, &buffer[0], buf_len, &result.digest[0], false)
+    return result
+}
+
+pub fn sha512_hex(data: CConstVoid, len: Size) -> String {
+    SHA512Digest d = sha512_hash(data, len)
+    return bytes_to_hex(&d.digest[0], 64)
+}
+
+pub fn crc64_hash(data: CConstVoid, len: Size) -> CRC64Digest {
+    CRC64Digest d
+    d.hash = crc64_compute(data, len)
+    return d
+}
+
+pub fn crc64_hex(data: CConstVoid, len: Size) -> String {
+    u64 h = crc64_compute(data, len)
+    char* buf = as<char*>(std.memory.kmm_v4_malloc(as<Size>(17)))
+    if buf == null {
+        return std.string.create("")
+    }
+    u64 i = 0
+    while i < 16 {
+        buf[i] = as<char>(hex_char(as<u8>((h >> (60 - i * 4)) & 0x0F)))
+        i = i + 1
+    }
+    buf[16] = 0
+    String out = std.string.create(buf)
+    return out
+}
+
+// ── HMAC-SHA512（RFC 2104，块大小 128） ─────────────────────────
+
+fn hmac_sha512_core(key: const u8*, key_len: u64,
+                    data: const u8*, data_len: u64,
+                    out: u8*) {
+    u8 k[128]
+    u8 k_ipad[128]
+    u8 k_opad[128]
+    u8 inner[64]
+
+    memset(as<CVoid>(&k[0]), as<CInt>(0), as<Size>(128))
+    if key != null && key_len > 0 {
+        if key_len > 128 {
+            SHA512Digest tmp = sha512_hash(as<CConstVoid>(key), as<Size>(key_len))
+            memcpy(as<CVoid>(&k[0]), as<CConstVoid>(&tmp.digest[0]), as<Size>(64))
+        } else {
+            memcpy(as<CVoid>(&k[0]), as<CConstVoid>(key), as<Size>(key_len))
+        }
+    }
+    u64 i = 0
+    while i < 128 {
+        k_ipad[i] = k[i] ^ 0x36
+        k_opad[i] = k[i] ^ 0x5C
+        i = i + 1
+    }
+
+    // inner = H((K ^ ipad) || data)
+    HashSHA512Context* ctx = sha512_ctx_create()
+    if ctx == null {
+        return
+    }
+    sha512_ctx_update(ctx, as<CConstVoid>(&k_ipad[0]), as<Size>(128))
+    if data != null && data_len > 0 {
+        sha512_ctx_update(ctx, as<CConstVoid>(data), as<Size>(data_len))
+    }
+    SHA512Digest tmp2 = sha512_ctx_final(ctx)
+    memcpy(as<CVoid>(&inner[0]), as<CConstVoid>(&tmp2.digest[0]), as<Size>(64))
+    sha512_ctx_destroy(ctx)
+
+    // out = H((K ^ opad) || inner)
+    ctx = sha512_ctx_create()
+    if ctx == null {
+        return
+    }
+    sha512_ctx_update(ctx, as<CConstVoid>(&k_opad[0]), as<Size>(128))
+    sha512_ctx_update(ctx, as<CConstVoid>(&inner[0]), as<Size>(64))
+    SHA512Digest tmp3 = sha512_ctx_final(ctx)
+    memcpy(as<CVoid>(out), as<CConstVoid>(&tmp3.digest[0]), as<Size>(64))
+    sha512_ctx_destroy(ctx)
+
+    // 密钥派生材料安全清零
+    memset(as<CVoid>(&k[0]), as<CInt>(0), as<Size>(128))
+    memset(as<CVoid>(&k_ipad[0]), as<CInt>(0), as<Size>(128))
+    memset(as<CVoid>(&k_opad[0]), as<CInt>(0), as<Size>(128))
+    memset(as<CVoid>(&inner[0]), as<CInt>(0), as<Size>(64))
+}
+
+pub fn hmac_sha512(key: CConstVoid, key_len: Size,
+                   data: CConstVoid, data_len: Size,
+                   out: u8*) {
+    hmac_sha512_core(as<const u8*>(key), as<u64>(key_len),
+                     as<const u8*>(data), as<u64>(data_len), out)
+}
+
+pub fn hmac_sha512_hex(key: CConstVoid, key_len: Size,
+                       data: CConstVoid, data_len: Size) -> String {
+    u8 out[64]
+    hmac_sha512_core(as<const u8*>(key), as<u64>(key_len),
+                     as<const u8*>(data), as<u64>(data_len), &out[0])
+    return bytes_to_hex(&out[0], 64)
+}
+
+// ── PBKDF2-HMAC-SHA512（RFC 8018，hLen=64） ─────────────────────
+
+pub fn pbkdf2_sha512(password: CConstVoid, pw_len: Size,
+                     salt: CConstVoid, salt_len: Size,
+                     iterations: CInt, out: u8*, out_len: Size) {
+    const u64 HLEN = 64
+    if out == null || as<u64>(out_len) == 0 {
+        return
+    }
+    i64 iters = as<i64>(iterations)
+    if iters <= 0 {
+        iters = 1
+    }
+    u64 blocks = (as<u64>(out_len) + HLEN - 1) / HLEN
+
+    u8* salt_buf = as<u8*>(std.memory.kmm_v4_malloc(as<Size>(as<u64>(salt_len) + 4)))
+    if salt_buf == null {
+        return
+    }
+    if salt != null && as<u64>(salt_len) > 0 {
+        memcpy(as<CVoid>(&salt_buf[0]), as<CConstVoid>(salt), salt_len)
+    }
+
+    u8 U[64]
+    u8 T[64]
+    u64 b = 1
+    while b <= blocks {
+        // INT_32_BE(b)
+        salt_buf[as<u64>(salt_len) + 0] = as<u8>(b >> 24)
+        salt_buf[as<u64>(salt_len) + 1] = as<u8>(b >> 16)
+        salt_buf[as<u64>(salt_len) + 2] = as<u8>(b >> 8)
+        salt_buf[as<u64>(salt_len) + 3] = as<u8>(b)
+
+        // U_1 = HMAC(password, salt || INT_32_BE(b))
+        hmac_sha512_core(as<const u8*>(password), as<u64>(pw_len),
+                         &salt_buf[0], as<u64>(salt_len) + 4, &U[0])
+        memcpy(as<CVoid>(&T[0]), as<CConstVoid>(&U[0]), as<Size>(64))
+
+        // U_2 .. U_c
+        u64 it = 1
+        while it < as<u64>(iters) {
+            hmac_sha512_core(as<const u8*>(password), as<u64>(pw_len),
+                             &U[0], 64, &U[0])
+            u64 j = 0
+            while j < 64 {
+                T[j] = T[j] ^ U[j]
+                j = j + 1
+            }
+            it = it + 1
+        }
+
+        u64 offset = (b - 1) * HLEN
+        u64 copy_len = HLEN
+        if offset + HLEN > as<u64>(out_len) {
+            copy_len = as<u64>(out_len) - offset
+        }
+        // Kaula 无指针 + 偏移算术：逐字节写目标缓冲
+        u64 j2 = 0
+        while j2 < copy_len {
+            out[offset + j2] = T[j2]
+            j2 = j2 + 1
+        }
+        b = b + 1
+    }
+
+    memset(as<CVoid>(&U[0]), as<CInt>(0), as<Size>(64))
+    memset(as<CVoid>(&T[0]), as<CInt>(0), as<Size>(64))
+}
+
+// ── 流式上下文 ─────────────────────────────────────────────────
+
+pub fn sha1_ctx_create() -> HashSHA1Context* {
+    HashSHA1Context* ctx = as<HashSHA1Context*>(std.memory.kmm_v4_global_alloc(sizeof(HashSHA1Context)))
+    if ctx == null {
+        return null
+    }
+    sha1_init_core(&ctx.state[0], &ctx.bit_count)
+    ctx.buf_len = 0
+    return ctx
+}
+
+pub fn sha1_ctx_update(ctx: HashSHA1Context*, data: CConstVoid, len: Size) {
+    if ctx == null || data == null || as<u64>(len) == 0 {
+        return
+    }
+    sha1_update_core(&ctx.state[0], &ctx.bit_count, &ctx.buffer[0], &ctx.buf_len,
+                     as<const u8*>(data), as<u64>(len))
+}
+
+pub fn sha1_ctx_final(ctx: HashSHA1Context*) -> SHA1Digest {
+    SHA1Digest result
+    if ctx == null {
+        memset(as<CVoid>(&result.digest[0]), as<CInt>(0), as<Size>(20))
+        return result
+    }
+    sha1_final_core(&ctx.state[0], ctx.bit_count, &ctx.buffer[0], ctx.buf_len,
+                    &result.digest[0])
+    return result
+}
+
+pub fn sha1_ctx_destroy(ctx: HashSHA1Context*) {
+    if ctx == null {
+        return
+    }
+    // 敏感状态安全清零后归还内存
+    u64 i = 0
+    while i < 5 {
+        ctx.state[i] = 0
+        i = i + 1
+    }
+    ctx.bit_count = 0
+    i = 0
+    while i < 64 {
+        ctx.buffer[i] = 0
+        i = i + 1
+    }
+    ctx.buf_len = 0
+    std.memory.kmm_v4_global_free(ctx)
+}
+
+pub fn sha512_ctx_create() -> HashSHA512Context* {
+    HashSHA512Context* ctx = as<HashSHA512Context*>(std.memory.kmm_v4_global_alloc(sizeof(HashSHA512Context)))
+    if ctx == null {
+        return null
+    }
+    sha512_init_core(&ctx.state[0], &ctx.bit_count, false)
+    ctx.buf_len = 0
+    return ctx
+}
+
+pub fn sha512_ctx_update(ctx: HashSHA512Context*, data: CConstVoid, len: Size) {
+    if ctx == null || data == null || as<u64>(len) == 0 {
+        return
+    }
+    sha512_update_core(&ctx.state[0], &ctx.bit_count, &ctx.buffer[0], &ctx.buf_len,
+                       as<const u8*>(data), as<u64>(len))
+}
+
+pub fn sha512_ctx_final(ctx: HashSHA512Context*) -> SHA512Digest {
+    SHA512Digest result
+    if ctx == null {
+        memset(as<CVoid>(&result.digest[0]), as<CInt>(0), as<Size>(64))
+        return result
+    }
+    sha512_final_core(&ctx.state[0], ctx.bit_count, &ctx.buffer[0], ctx.buf_len,
+                      &result.digest[0], false)
+    return result
+}
+
+pub fn sha512_ctx_destroy(ctx: HashSHA512Context*) {
+    if ctx == null {
+        return
+    }
+    u64 i = 0
+    while i < 8 {
+        ctx.state[i] = 0
+        i = i + 1
+    }
+    ctx.bit_count = 0
+    i = 0
+    while i < 128 {
+        ctx.buffer[i] = 0
+        i = i + 1
+    }
+    ctx.buf_len = 0
+    std.memory.kmm_v4_global_free(ctx)
+}
+
+// ── 按算法名分派 ───────────────────────────────────────────────
+
+fn cstr_eq_buf(s: CStr, expected: const u8*, n: u64) -> bool {
+    u64 i = 0
+    while i < n {
+        if as<u8>(s[i]) != expected[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return s[n] == 0
+}
+
+pub fn hash_compute(algorithm: CStr, data: CConstVoid, len: Size) -> String {
+    if algorithm == null {
+        return std.string.create("")
+    }
+    u8 a_sha1[4]
+    a_sha1[0] = 's'
+    a_sha1[1] = 'h'
+    a_sha1[2] = 'a'
+    a_sha1[3] = '1'
+    if cstr_eq_buf(algorithm, &a_sha1[0], 4) {
+        return sha1_hex(data, len)
+    }
+    u8 a_sha384[6]
+    a_sha384[0] = 's'
+    a_sha384[1] = 'h'
+    a_sha384[2] = 'a'
+    a_sha384[3] = '3'
+    a_sha384[4] = '8'
+    a_sha384[5] = '4'
+    if cstr_eq_buf(algorithm, &a_sha384[0], 6) {
+        return sha384_hex(data, len)
+    }
+    u8 a_sha512[6]
+    a_sha512[0] = 's'
+    a_sha512[1] = 'h'
+    a_sha512[2] = 'a'
+    a_sha512[3] = '5'
+    a_sha512[4] = '1'
+    a_sha512[5] = '2'
+    if cstr_eq_buf(algorithm, &a_sha512[0], 6) {
+        return sha512_hex(data, len)
+    }
+    u8 a_crc64[5]
+    a_crc64[0] = 'c'
+    a_crc64[1] = 'r'
+    a_crc64[2] = 'c'
+    a_crc64[3] = '6'
+    a_crc64[4] = '4'
+    if cstr_eq_buf(algorithm, &a_crc64[0], 5) {
+        return crc64_hex(data, len)
+    }
+    return std.string.create("")
+}
