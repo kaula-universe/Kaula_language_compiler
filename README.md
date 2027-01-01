@@ -97,7 +97,7 @@ kaulac --release main.kl
 
 # 查看版本
 kaulac --version
-# 输出: kaulac v1.1.1 (26.10.5-master-xxxxxxx)
+# 输出: kaulac v1.2.9 (27.1.1-master-51b32dc)
 ```
 
 ### 长编译小游戏
@@ -122,26 +122,26 @@ Kaula 使用双版本号系统：
 
 | 类型       | 格式                    | 示例                       | 说明                 |
 | -------- | --------------------- | ------------------------ | ------------------ |
-| **发布版本** | `v1.0.x`              | `v1.0.42`                | x = 自 v1.0 以来的提交次数 |
-| **快照版本** | `YY.M.DD-branch-hash` | `26.8.23-master-67ffac3` | 构建时自动生成            |
+| **发布版本** | `v<MAJOR>.<MINOR>.<PATCH>` | `v1.2.9`                 | PATCH = 总提交数 − 当前 minor 的减法基准（严格减法，详见 [docs/tools/versioning.md](docs/tools/versioning.md)） |
+| **快照版本** | `YY.M.DD-branch-hash` | `27.1.1-master-51b32dc`  | 构建时自动生成            |
 
 版本号自动生成：
 
 ```bash
 # 查看当前版本
 python scripts/version.py
-# 输出: kaulac v1.1.1 (+N) (26.10.5-master-xxxxxxx)
+# 输出: kaulac v1.2.9 (+N) (27.1.1-master-51b32dc)
 
 # 更新 version.json（构建时自动调用）
 python scripts/version.py --update
 
 # 仅输出快照版本
 python scripts/version.py --snapshot
-# 输出: 26.8.23-master-67ffac3
+# 输出: 27.1.1-master-51b32dc
 
 # 仅输出发布版本
 python scripts/version.py --release
-# 输出: v1.0.42
+# 输出: v1.2.9
 ```
 
 详见 [docs/tools/versioning.md](docs/tools/versioning.md)。

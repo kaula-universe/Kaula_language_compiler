@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+### Docs
+- **文档版本号示例刷新至 v1.2.9（27.1.1-master-51b32dc）**：`README.md` 版本号章节
+  此前仍停留在 v1.0 时代（发布版本示例 `v1.0.42`、"x = 自 v1.0 以来的提交次数"的
+  旧计数口径），示例输出停留在 `v1.1.1`；`docs/tools/versioning.md` 命令示例与
+  `version.json` 格式示例、`docs/deployment.md` 真实版本号示例同步更新为当前
+  严格减法方案的真实输出（总提交 1008 − v1.2 基准 999 = v1.2.9）。历史性表述
+  （v1.1.378 起、v1.1.559、v1.0/v1.1 归档历史等）保持不变。
+
 ### Fixed
 - **页式大对象池 `madvise(MADV_FREE)` 100% 静默 EINVAL**：`kmm_v4_survivor_paged_free`
   直接把 `hdr`（`malloc` 返回的地址）交给 `madvise`，但 glibc 的 mmap 大块返回地址是
