@@ -2309,7 +2309,7 @@ func main() {
 		// fail-fast gate 会把语法错误与语义错误一起呈现。
 		flushLocalImportParseErrors(errorCollector)
 
-		concurrentSemanticAnalysisWithConfig(program, stdlibPath, stdlibConfig, errorCollector, cfg.SOR, cfg.Freestanding, localPubFuncs, localAllFuncs, localPubVars, localPubTypes, localPrefixStmts, localPrefixFuncs)
+		concurrentSemanticAnalysisWithConfig(program, stdlibPath, stdlibConfig, errorCollector, cfg.SOR, cfg.Freestanding, localPubFuncs, localAllFuncs, localPubVars, localPubTypes, localPrefixStmts, localPrefixFuncs, localImportReturns)
 		stage2Time = time.Since(stage2Start)
 		if verbose {
 			fmt.Printf(i18n.T(i18n.MsgStage2Completed)+"\n", stage2Time)
@@ -4188,7 +4188,7 @@ func concurrentSemanticAnalysis(program *ast.Program, stdlibPath string, errorCo
 
 // concurrentSemanticAnalysisWithConfig 执行语义分析（使用已加载的配置）
 // 注：原实现为假并发（单 goroutine + 立即 Wait），已改为直接同步调用。
-func concurrentSemanticAnalysisWithConfig(program *ast.Program, stdlibPath string, stdlibConfig *stdlib.StdlibConfig, errorCollector *errors.ErrorCollector, sorEnabled bool, freestanding bool, localPubFuncs map[string]bool, localAllFuncs map[string]bool, localPubVars map[string]bool, localPubTypes map[string]*sema.LocalPubTypeInfo, localPrefixStmts map[string]*ast.PrefixStatement, localPrefixFuncs map[string]*ast.FunctionStatement) *semaResult_t {
+func concurrentSemanticAnalysisWithConfig(program *ast.Program, stdlibPath string, stdlibConfig *stdlib.StdlibConfig, errorCollector *errors.ErrorCollector, sorEnabled bool, freestanding bool, localPubFuncs map[string]bool, localAllFuncs map[string]bool, localPubVars map[string]bool, localPubTypes map[string]*sema.LocalPubTypeInfo, localPrefixStmts map[string]*ast.PrefixStatement, localPrefixFuncs map[string]*ast.FunctionStatement, localImportReturns map[string]string) *semaResult_t {
 	result := &semaResult_t{ErrorCollector: errorCollector}
 
 	// stdlibPath 由调用方解析（findStdlib），避免 cwd 不在仓库根时
@@ -4201,6 +4201,7 @@ func concurrentSemanticAnalysisWithConfig(program *ast.Program, stdlibPath strin
 		sa.SetStdlibConfig(stdlibConfig)
 	}
 	sa.SetLocalImportFuncs(localPubFuncs)
+	sa.SetLocalImportReturnTypes(localImportReturns)
 	sa.SetLocalModuleFuncs(localAllFuncs)
 	sa.SetLocalPubVars(localPubVars)
 	sa.SetLocalPubTypes(localPubTypes)

@@ -1,0 +1,214 @@
+// random.kl — std.random 自举实现（Kaula 重写自原 C 版 std/random/random.c）
+//
+// 自举说明（bootstrap/std-pure-algo）：
+//   - 本文件是 std.random 的纯 Kaula 实现，由 kaulac 编译为 C 后并入
+//     libkaula_std.a。公开 ABI 与 std/random/random.h 逐字对齐：
+//     RandomGenerator 为不透明句柄结构体（tag 名不变）。
+//   - 算法不变：splitmix64 种子混合 + xorshift128+ 主生成器，
+//     RandomGenerator 为 splitmix64 独立实例。
+//   - 相比原 C 版的行为差异（有意为之，均有语料守护）：
+//       1) random_seed_from_time 的种子配方改为 time_now_ns() 高精度
+//          混合（原 C 版 time(NULL) ^ (clock()<<32) 在同一秒内启动的
+//          短进程会产生相同种子；ns 级时钟大幅降低碰撞概率）；
+//       2) random_generator_create 的分配走幸存段（global_alloc），
+//          generator_destroy 真正归还内存（原 C 版 kmm_v4_free 为空操作）。
+//   - u64 回绕运算依赖：构建必须以 kaulac --release 生成 C（同 bitset.kl）。
+
+import std.memory
+import std.time
+
+// ── 常量 ───────────────────────────────────────────────────────
+
+const SM_GOLDEN = 0x9E3779B97F4A7C15
+const SM_C1 = 0xBF58476D1CE4E5B9
+const SM_C2 = 0x94D049BB133111EB
+
+// ── C ABI 套用类型 ─────────────────────────────────────────────
+
+type Size = adopt size_t
+type CVoid = adopt void*
+type CConstVoid = adopt const void*
+type CInt = adopt int
+
+extern fn memcpy(dst: CVoid, src: CConstVoid, n: Size) -> CVoid
+
+// memset 与 memcpy 同为 libc 基础内存操作
+extern fn memset(dst: CVoid, v: CInt, n: Size) -> CVoid
+
+// ── 全局生成器状态（xorshift128+） ───────────────────────────────
+
+u64 g_seed = 1
+u64 g_s0 = 0
+u64 g_s1 = 0
+
+// ── 句柄结构体 ─────────────────────────────────────────────────
+
+struct RandomGenerator {
+    state: u64
+}
+
+// ── 内部：splitmix64（原地推进状态并输出混合值） ──────────────────
+
+fn splitmix64(x: u64*) -> u64 {
+    *x = *x + SM_GOLDEN
+    u64 z = *x
+    z = (z ^ (z >> 30)) * SM_C1
+    z = (z ^ (z >> 27)) * SM_C2
+    return z ^ (z >> 31)
+}
+
+// ── 内部：xorshift128+（就地更新 g_s0/g_s1） ─────────────────────
+
+fn xorshift128p() -> u64 {
+    u64 t = g_s0
+    u64 s = g_s1
+    g_s0 = s
+    t = t ^ (t << 23)
+    t = t ^ (t >> 17)
+    t = t ^ s ^ (s >> 26)
+    g_s1 = t
+    return t + s
+}
+
+// ── 公开 API（与 random.h 原型逐字对齐） ─────────────────────────
+
+pub fn random_init() {
+    random_seed_from_time()
+}
+
+pub fn random_seed(seed: u64) {
+    g_seed = seed
+    g_s0 = splitmix64(&g_seed)
+    g_s1 = splitmix64(&g_seed)
+}
+
+pub fn random_seed_from_time() {
+    // ns 级时间戳混合：同一秒内启动的进程不再共享种子（修复原 C 版碰撞）
+    u64 ns = as<u64>(std.time.time_now_ns())
+    random_seed(ns ^ (ns << 21) ^ (ns >> 35))
+}
+
+pub fn random_u32() -> u32 {
+    return as<u32>(xorshift128p())
+}
+
+pub fn random_u64() -> u64 {
+    return xorshift128p()
+}
+
+pub fn random_i32() -> i32 {
+    return as<i32>(random_u32())
+}
+
+pub fn random_i64() -> i64 {
+    return as<i64>(random_u64())
+}
+
+pub fn random_range_u32(min: u32, max: u32) -> u32 {
+    if min >= max {
+        return min
+    }
+    return min + random_u32() % (max - min)
+}
+
+pub fn random_range_u64(min: u64, max: u64) -> u64 {
+    if min >= max {
+        return min
+    }
+    return min + random_u64() % (max - min)
+}
+
+pub fn random_range_i32(min: i32, max: i32) -> i32 {
+    if min >= max {
+        return min
+    }
+    u32 range = as<u32>(max - min)
+    return min + as<i32>(random_u32() % range)
+}
+
+pub fn random_range_i64(min: i64, max: i64) -> i64 {
+    if min >= max {
+        return min
+    }
+    u64 range = as<u64>(max - min)
+    return min + as<i64>(random_u64() % range)
+}
+
+pub fn random_f32() -> f32 {
+    return as<f32>(as<f64>(random_u32()) * 2.3283064365386963e-10)   // 1/2^32
+}
+
+pub fn random_f64() -> f64 {
+    u64 x = random_u64()
+    return as<f64>(x >> 11) * 1.1102230246251565e-16                 // 1/2^53
+}
+
+pub fn random_range_f32(min: f32, max: f32) -> f32 {
+    return min + (max - min) * random_f32()
+}
+
+pub fn random_range_f64(min: f64, max: f64) -> f64 {
+    return min + (max - min) * random_f64()
+}
+
+pub fn random_bool() -> bool {
+    return (random_u32() & 1) == 1
+}
+
+pub fn random_chance(probability: f64) -> bool {
+    if probability <= 0.0 {
+        return false
+    }
+    if probability >= 1.0 {
+        return true
+    }
+    return random_f64() < probability
+}
+
+pub fn random_bytes(buffer: u8*, len: Size) {
+    if buffer == null {
+        return
+    }
+    u64 i = 0
+    u64 n = as<u64>(len)
+    while i < n {
+        buffer[i] = as<u8>(random_u32())
+        i = i + 1
+    }
+}
+
+pub fn random_generator_create(seed: u64) -> RandomGenerator* {
+    RandomGenerator* gen = as<RandomGenerator*>(std.memory.kmm_v4_global_alloc(sizeof(RandomGenerator)))
+    if gen == null {
+        return null
+    }
+    gen.state = seed
+    return gen
+}
+
+pub fn random_generator_destroy(gen: RandomGenerator*) {
+    if gen == null {
+        return
+    }
+    // 敏感状态清零后释放（防御后续堆扫描重放序列）
+    gen.state = 0
+    std.memory.kmm_v4_global_free(gen)
+}
+
+pub fn random_generator_next(gen: RandomGenerator*) -> u64 {
+    if gen == null {
+        return 0
+    }
+    return splitmix64(&gen.state)
+}
+
+pub fn random_generator_next_f64(gen: RandomGenerator*) -> f64 {
+    u64 x = random_generator_next(gen)
+    return as<f64>(x >> 11) * 1.1102230246251565e-16
+}
+
+pub fn random_uuid() -> u64 {
+    u64 a = random_u64()
+    u64 b = random_u64()
+    return (a << 32) | (b >> 32)
+}

@@ -44,6 +44,7 @@ type SemanticAnalyzer struct {
 	funcReturnTypes          map[string]string            // 函数名 -> 返回类型（用于调用表达式类型推断）
 	arrayLens                map[string]int               // 数组变量名 -> 元素个数（用于 spend 全集证明）
 	localImportFuncs         map[string]bool              // 本地 import 的 pub 函数名
+	localImportReturnTypes   map[string]string            // 本地 import 的 pub 函数名 -> 返回类型（跨文件调用推断）
 	localModuleFuncs         map[string]bool              // 本地 import 模块的全部函数名(含非 pub, 导出检查用)
 	localModuleFuncsByModule map[string]map[string]bool   // 本地 import 模块名 -> 该模块全部函数名(限定调用检查用)
 	localPubVars             map[string]bool              // 本地 import / export 的变量名（跨文件变量引用）
@@ -206,6 +207,17 @@ func (sa *SemanticAnalyzer) SetFreestanding(v bool) {
 // SetLocalImportFuncs 注册本地 import 的 pub 函数（跨文件调用）
 func (sa *SemanticAnalyzer) SetLocalImportFuncs(funcs map[string]bool) {
 	sa.localImportFuncs = funcs
+}
+
+// SetLocalImportReturnTypes 注册本地 import 的 pub 函数返回类型映射。
+//
+// 为什么需要它：inferExpressionType 对裸名调用查 funcReturnTypes，那里只有
+// 「本文件」函数——本地 import 的函数定义在别的 AST 里，查不到返回 ""。
+// 空返回类型流入 if/while 条件推断 → condition_type 误报；流入赋值推断 →
+// 靠目标类型兜底掩盖。零参函数（如 `fn flag() -> bool`）尤其暴露：无实参
+// 类型可借，条件位置直接报错。
+func (sa *SemanticAnalyzer) SetLocalImportReturnTypes(m map[string]string) {
+	sa.localImportReturnTypes = m
 }
 
 // SetLocalModuleFuncs 注册本地 import 模块的全部函数名（导出检查用）
@@ -5626,6 +5638,12 @@ func (sa *SemanticAnalyzer) inferExpressionType(expr ast.Expression) string {
 						retType = substituteTypeParams(retType, fn.TypeParams, e.TypeArgs)
 					}
 				}
+				return retType
+			}
+			// 本地 import 的 pub 函数：定义在另一个 AST 里，funcReturnTypes
+			// 查不到；用 CLI 注入的返回类型映射回查（零参布尔函数在 if/while
+			// 条件位置无实参类型可借，没有这张表就是空类型 → condition_type 误报）。
+			if retType, ok := sa.localImportReturnTypes[ident.Name]; ok && retType != "" {
 				return retType
 			}
 			symbol := sa.symbolTable.GetSymbol(ident.Name)
