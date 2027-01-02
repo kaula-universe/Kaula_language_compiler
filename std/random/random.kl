@@ -12,7 +12,8 @@
 //          短进程会产生相同种子；ns 级时钟大幅降低碰撞概率）；
 //       2) random_generator_create 的分配走幸存段（global_alloc），
 //          generator_destroy 真正归还内存（原 C 版 kmm_v4_free 为空操作）。
-//   - u64 回绕运算依赖：构建必须以 kaulac --release 生成 C（同 bitset.kl）。
+//   - 每个函数标注 #[no_kmm] + #[wrapping]（u64 回绕是 splitmix64/xorshift128+
+//     的算法语义；debug 溢出护栏会拦截合法回绕；内存显式走幸存段分配）。
 
 import std.memory
 import std.time
@@ -49,6 +50,8 @@ struct RandomGenerator {
 
 // ── 内部：splitmix64（原地推进状态并输出混合值） ──────────────────
 
+#[no_kmm]
+#[wrapping]
 fn splitmix64(x: u64*) -> u64 {
     *x = *x + SM_GOLDEN
     u64 z = *x
@@ -59,6 +62,8 @@ fn splitmix64(x: u64*) -> u64 {
 
 // ── 内部：xorshift128+（就地更新 g_s0/g_s1） ─────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn xorshift128p() -> u64 {
     u64 t = g_s0
     u64 s = g_s1
@@ -72,38 +77,54 @@ fn xorshift128p() -> u64 {
 
 // ── 公开 API（与 random.h 原型逐字对齐） ─────────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn random_init() {
     random_seed_from_time()
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_seed(seed: u64) {
     g_seed = seed
     g_s0 = splitmix64(&g_seed)
     g_s1 = splitmix64(&g_seed)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_seed_from_time() {
     // ns 级时间戳混合：同一秒内启动的进程不再共享种子（修复原 C 版碰撞）
     u64 ns = as<u64>(std.time.time_now_ns())
     random_seed(ns ^ (ns << 21) ^ (ns >> 35))
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_u32() -> u32 {
     return as<u32>(xorshift128p())
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_u64() -> u64 {
     return xorshift128p()
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_i32() -> i32 {
     return as<i32>(random_u32())
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_i64() -> i64 {
     return as<i64>(random_u64())
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_u32(min: u32, max: u32) -> u32 {
     if min >= max {
         return min
@@ -111,6 +132,8 @@ pub fn random_range_u32(min: u32, max: u32) -> u32 {
     return min + random_u32() % (max - min)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_u64(min: u64, max: u64) -> u64 {
     if min >= max {
         return min
@@ -118,6 +141,8 @@ pub fn random_range_u64(min: u64, max: u64) -> u64 {
     return min + random_u64() % (max - min)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_i32(min: i32, max: i32) -> i32 {
     if min >= max {
         return min
@@ -126,6 +151,8 @@ pub fn random_range_i32(min: i32, max: i32) -> i32 {
     return min + as<i32>(random_u32() % range)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_i64(min: i64, max: i64) -> i64 {
     if min >= max {
         return min
@@ -134,27 +161,39 @@ pub fn random_range_i64(min: i64, max: i64) -> i64 {
     return min + as<i64>(random_u64() % range)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_f32() -> f32 {
     return as<f32>(as<f64>(random_u32()) * 2.3283064365386963e-10)   // 1/2^32
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_f64() -> f64 {
     u64 x = random_u64()
     return as<f64>(x >> 11) * 1.1102230246251565e-16                 // 1/2^53
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_f32(min: f32, max: f32) -> f32 {
     return min + (max - min) * random_f32()
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_range_f64(min: f64, max: f64) -> f64 {
     return min + (max - min) * random_f64()
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_bool() -> bool {
     return (random_u32() & 1) == 1
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_chance(probability: f64) -> bool {
     if probability <= 0.0 {
         return false
@@ -165,6 +204,8 @@ pub fn random_chance(probability: f64) -> bool {
     return random_f64() < probability
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_bytes(buffer: u8*, len: Size) {
     if buffer == null {
         return
@@ -177,6 +218,8 @@ pub fn random_bytes(buffer: u8*, len: Size) {
     }
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_generator_create(seed: u64) -> RandomGenerator* {
     RandomGenerator* gen = as<RandomGenerator*>(std.memory.kmm_v4_global_alloc(sizeof(RandomGenerator)))
     if gen == null {
@@ -186,6 +229,8 @@ pub fn random_generator_create(seed: u64) -> RandomGenerator* {
     return gen
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_generator_destroy(gen: RandomGenerator*) {
     if gen == null {
         return
@@ -195,6 +240,8 @@ pub fn random_generator_destroy(gen: RandomGenerator*) {
     std.memory.kmm_v4_global_free(gen)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_generator_next(gen: RandomGenerator*) -> u64 {
     if gen == null {
         return 0
@@ -202,11 +249,15 @@ pub fn random_generator_next(gen: RandomGenerator*) -> u64 {
     return splitmix64(&gen.state)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_generator_next_f64(gen: RandomGenerator*) -> f64 {
     u64 x = random_generator_next(gen)
     return as<f64>(x >> 11) * 1.1102230246251565e-16
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn random_uuid() -> u64 {
     u64 a = random_u64()
     u64 b = random_u64()

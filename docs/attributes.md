@@ -370,6 +370,56 @@ fn main() {
 
 ---
 
+## `#[wrapping]` 回绕算术
+
+### 概述
+
+`#[wrapping]` 是函数级属性：**本函数体内的整数算术按模 2^N 回绕语义**，
+不发射 debug 的溢出检查与窄类型截断检查。
+
+### 为什么需要
+
+Kaula 在 debug 构建下给 `+ - *` 与窄类型赋值加了运行期护栏
+（`kaula_add_i64` / `kaula_trunc_chk_u32` …），越界即 `FATAL`。这对普通业务
+代码是保护，但对**算法本身依赖回绕**的代码（哈希、CRC、PRNG、位运算、
+加解密）是硬阻断：合法运算被护栏 abort，只能整体切到 `--release`。
+
+加 `#[wrapping]` 后这类函数在 debug 构建下也能正确执行，而其它函数的护栏
+照旧生效（作用域精确到被标记的函数，退出即恢复）。
+
+### 基本用法
+
+```kaula
+#[wrapping]
+fn splitmix_step(x: u64) -> u64 {
+    u64 z = x + 0x9E3779B97F4A7C15   // 允许 u64 回绕（不 abort）
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    return z ^ (z >> 27)
+}
+
+fn normal_add(a: u32, b: u32) -> u32 {
+    return a + b                      // 照旧受溢出护栏保护
+}
+```
+
+等价语义：C 的无符号回绕、Rust 的 `wrapping_add` / `wrapping_mul` 系列。
+显式 `as<T>()` 强转本就豁免截断检查（用户自担截断意图），无需本属性。
+
+### 与 `#[no_kmm]` 的组合
+
+两者正交，可同时标记（`std.bitset` / `std.random` / `std.hash` 的自举实现
+每个函数都是 `#[no_kmm]` + `#[wrapping]`）：`no_kmm` 关掉编译器插入的
+KMM 作用域与自动回收（这些模块自己用 `kmm_v4_global_alloc` 成套管理内存），
+`wrapping` 关掉整数护栏（哈希/PRNG 的模运算语义）。
+
+### 注意事项
+
+- 属性只影响**代码生成**，不改类型系统与运行期数值表示。
+- 作用域仅限被标记函数的函数体：`defer` 恢复外层开关，后续函数不会被"污染"。
+- 若函数体里调用了别的普通函数，被调函数的护栏状态由**被调函数自身**的属性
+  决定（不在调用点继承）。
+- 常量折叠与字面量规则不受影响。
+
 ## 属性组合使用
 
 多个属性可以组合使用，发挥更大威力：
@@ -438,7 +488,7 @@ fn test_config_defaults() {
 ### 与已有属性的关系
 
 Kaula 已支持的属性（函数/变量/类型级）不受影响：
-- 函数：`inline`、`naked`、`section`、`weak`、`deprecated`、`asm`、`no_kmm`、`sor`、`prefix`、`tree`、`root`
+- 函数：`inline`、`naked`、`section`、`weak`、`deprecated`、`asm`、`no_kmm`、`wrapping`、`sor`、`prefix`、`tree`、`root`
 
 > `#[no_kmm]` 的语义是「该函数体内不自动发射任何 KMM 代码」：函数级/块级作用域、
 > 逐对象回收（`survivor_free`/深释放/`string_survivor_free`）、跨作用域提升

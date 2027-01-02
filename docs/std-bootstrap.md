@@ -10,11 +10,14 @@
 与 C 版**逐字对齐 ABI**（同名符号、同布局结构体、同原型），使二者互为可直接
 替换的实现：
 
-| 模块 | C 原实现 | Kaula 自举实现 | 公开函数 |
+| 模块 | C 原实现（参考） | Kaula 自举实现（唯一参与构建） | 公开函数 |
 |---|---|---|---|
 | std.bitset | `std/bitset/bitset.c` | `std/bitset/bitset.kl` | 25 |
 | std.random | `std/random/random.c` | `std/random/random.kl` | 23 |
 | std.hash / std.hash.ext | `std/hash/hash_ext.c` | `std/hash/hash.kl` | 21 |
+
+> 三个模块的 `.c` 文件已**不再参与任何构建**（`libkaula_std.a` 与 kaulac 按需
+> 编译的 std 对象都来自 `.kl`），仅作为 ABI/语义参考保留在仓库里。
 
 ## 2. ABI 契约（不能改的部分）
 
@@ -67,22 +70,30 @@
 
 ## 4. 构建与验证
 
-自举模块的 C 代码由 kaulac 生成，**必须用 `--release`**：
+自举模块的每个函数都带两个属性：`#[no_kmm]`（不发射编译器插入的 KMM
+作用域/自动回收——模块自己用 `kmm_v4_global_alloc` / `kmm_v4_global_free`
+成套管理内存，与原 C 实现一致）与 `#[wrapping]`（整数算术按模 2^N 回绕，
+不发射 debug 溢出/窄化截断护栏——哈希/CRC/PRNG 的算法语义）。
+
+因此 **debug 与 `--release` 两种构建都能直接跑自举模块**：
 
 ```bash
-# 生成 C 并构建（debug 溢出护栏会拦截合法的 u32/u64 回绕运算）
-build/bin/kaulac --release -no-cache test/std_bootstrap_bitset.kl && ./std_bootstrap_bitset
-build/bin/kaulac --release -no-cache test/std_bootstrap_random.kl && ./std_bootstrap_random
-build/bin/kaulac --release -no-cache test/std_bootstrap_hash.kl   && ./std_bootstrap_hash
+# debug（默认）即可，无需 --release
+build/bin/kaulac -no-cache test/std_bootstrap_bitset.kl && ./std_bootstrap_bitset
+build/bin/kaulac -no-cache test/std_bootstrap_random.kl && ./std_bootstrap_random
+build/bin/kaulac -no-cache test/std_bootstrap_hash.kl   && ./std_bootstrap_hash
+
+# 全量语料（含这三份，default + sor 两种模式）
+python3 scripts/run_tests.py --filter std_bootstrap
 ```
 
 三份语料均以相对路径 `import "../std/<mod>/<mod>.kl"` 引入模块本身，所以它们同时
 是**自举模块的端到端用例**与**跨文件 `pub` 调用链的回归**。
 
-> `--release` 的原因：Kaula 在 debug 模式会发射无符号溢出/窄化截断护栏，
-> 而哈希常数混合、CRC 与 splitmix64 的回绕是算法本身语义，不是缺陷。C 版靠 C 的
-> 无符号回绕语义免费获得，Kaula 侧必须关闭护栏（与 `std.bitset` 的 `count` 一致）。
-> 校验逻辑不受影响：写错算法会立刻从向量比对暴露。
+> `#[wrapping]` 为什么必要：Kaula 在 debug 模式给 `+ - *` 与窄类型赋值加了
+> 运行期护栏（`kaula_add_i64` / `kaula_trunc_chk_u32` …），越界即 FATAL；而哈希
+> 常数混合、CRC、splitmix64 的回绕是**算法本身语义**。C 版靠 C 的无符号回绕
+> 免费获得，Kaula 侧显式声明。护栏属性只作用于被标记的函数，其它代码照旧受保护。
 
 ## 5. 自举途中修复的编译器缺陷
 
@@ -97,19 +108,41 @@ build/bin/kaulac --release -no-cache test/std_bootstrap_hash.kl   && ./std_boots
 | 4 | 跨文件零参 `pub` 函数返回类型推断为空 → 条件位置误报 `condition_type` | `sema`（`SetLocalImportReturnTypes` 注入 + `inferExpressionType` 回查） | `test/std_bootstrap_random.kl` |
 | 5 | 返回本文件 struct **值** 的函数不出前置原型 → 先调用后定义报 C 错误 | `codegen`（`isUserDefinedType`，跨文件类型仍保守跳过） | `codegen/struct_value_proto_test.go` |
 
-## 6. 构建系统接入（已完成的部分与剩余缺口）
+## 6. 构建系统接入：一套实现
 
-### 已接入：`libkaula_std.a`
+「只有一套实现」有两层，均已接通——**C 文件不再参与构建**，只作为 ABI/语义参考保留：
 
-`toolkit_build.py` 的 `build_std_lib()` 现在：
+### 6.1 kaulac 按需编译的 std 模块对象
+
+用户程序 `import std.bitset` 时，kaulac 原本把 `std/bitset/bitset.c` 现场编译成
+`cache/std-objects/<目标指纹>/bitset_bitset.o`。现在模块目录存在
+`<dir>.kl`（`std/bitset/bitset.kl`）时改走自举路径
+（`cmd/kaulac/std_bootstrap.go`）：
+
+1. `stdBootstrapKLPath(moduleDir)` 只认「目录名同名 `.kl`」，普通模块目录不受影响；
+2. `compileStdBootstrapModuleToC(kl, stdlibConfig, cfg)`：parse（跳过 main 检查）
+   → sema（`SetLibraryMode(true)`）→ 与主流程同源的 AST 优化
+   （`opt.OptimizeProgram`）→ codegen（`TUMode = "definition"`，**不生成 main**）；
+3. 生成的 C 落到 `cache/std-objects/.../<module>_<dir>.o.klgen.c`
+   （仅内容变化时重写，避免 mtime 抖动引发无意义重编），随后用与普通 std 模块
+   `.c` 完全相同的 clang 命令编译成 `.o`；
+4. 缓存判据（`moduleSource.stampSrc`）= `.kl` 的内容摘要 + 编译指令指纹
+   （不是生成出来的 C——否则改 `.kl` 反而不会触发重建）。
+
+由此用户程序真正执行 Kaula 自举实现。可用行为差异验证：100 位 bitset
+`set_all(true)` 后 `count` 为 100（自举版），旧 C 版会给 128。
+
+### 6.2 静态库 `libkaula_std.a`
+
+`toolkit_build.py` 的 `build_std_lib()`：
 
 1. 扫描 `std/<mod>/<name>.kl`，与同目录 `name.c` / `name_*.c` 配对
    （`hash.kl` ↔ `hash_ext.c` 这类实现文件名带后缀的模块靠通配配对）；
-2. 对每个模块生成一个**空 main 驱动**（`build/std_bootstrap/drivers/bootstrap_*.kl`，
-   内容为 `import "<abs .kl>"` + `import std.io`），以 `--release -no-cache` 调 kaulac；
+2. 对每个模块生成一个**空 main 驱动**（`build/std_bootstrap/drivers/bootstrap_*.kl`），
+   以 `--release -no-cache` 调 kaulac；
 3. kaulac 多 TU 构建时通过 `KAULA_TU_EXPORT_DIR` 环境变量把各 TU 的 C 源导出到
    `build/std_bootstrap/tu/`，脚本按「TU 文件名 = 净化 basename + 绝对路径 sha256
-   前 4 字节」精确取回模块自己的 `*.tu.c`，改名落盘为
+   前 4 字节」精确取回模块自己的 `*.tu.c`，落盘为
    `build/std_bootstrap/gen_<dir>_<name>.c`；
 4. 把该 C 编进 `libkaula_std.a`，并把被取代的 `std/<mod>/<name>.c` 从源列表剔除
    （`ar t build/lib/libkaula_std.a | grep bitset` 只剩
@@ -121,20 +154,10 @@ build/bin/kaulac --release -no-cache test/std_bootstrap_hash.kl   && ./std_boots
 - `kaulac` 存在但生成失败（未导出 TU C / 超时 / 编译报错）时 **std 构建整体失败**，
   不静默混用两套实现。
 
-### 剩余缺口：kaulac 按需编译的 std 对象
-
-用户程序用 `import std.bitset` 时，kaulac 走的是「把 `std/bitset/bitset.c` 现场编译成
-`cache/std-objects/.../o`」的路径，**这条路径仍是 C 实现**。统一它需要把
-「`std/<mod>/<mod>.kl` 存在则以其生成 C 代替 `.c`」接到 kaulac 的 std 模块对象编译里
-（编译器侧早有预留的 glue 层搜索逻辑 `glueSearchRoots`，但从未接线）。
-在接线之前，两套实现在符号与语义上等价（本文件 §3 的语料就是验收标准）。
-
-### 其它待办
+### 6.3 其它待办
 
 - **encoding / compress / archive / regex 等模块**：仍以 C 实现为主，多数依赖
   可变参数、位域或大量平台宏，需要分别评估后再决定是否自举。
-- **debug 模式自举运行**：需要 Kaula 提供显式回绕算术（如 `wrapping_add` / 属性），
-  在此之前自举模块只能以 `--release` 生成 C。
 
 ## 7. 新增自举模块的检查清单
 
@@ -144,6 +167,9 @@ build/bin/kaulac --release -no-cache test/std_bootstrap_hash.kl   && ./std_boots
 3. 找指针算术：Kaula **不支持 `p + n`**，一律改成 `p[off + k]` 加偏移参数。
 4. 逃逸出函数作用域的对象必须用 `kmm_v4_global_alloc` / `kmm_v4_global_free`
    （作用域分配的 bump 区会在 `return` 时整体回卷）。
-5. 写一份 `test/std_bootstrap_<mod>.kl`：标准向量（可离线用 Python 参考实现生成）、
+5. 函数标注 `#[no_kmm]`（显式内存管理，不要编译器插 KMM 作用域）与
+   `#[wrapping]`（回绕算术，debug 可运行）；两者缺一都会在 debug / 独立生成时报错。
+6. 写一份 `test/std_bootstrap_<mod>.kl`：标准向量（可离线用 Python 参考实现生成）、
    边界（0 尺寸 / null / 越界）、收敛或确定性断言，debug/release 双跑。
-6. 补文档（本节所在文件）与 CHANGELOG；提交前 `go test ./...` 必须全绿。
+7. 完成后在 `scripts/run_tests.py` 的语料里应直接通过（不需任何特例）。
+8. 补文档（本节所在文件）与 CHANGELOG；提交前 `go test ./...` 必须全绿。

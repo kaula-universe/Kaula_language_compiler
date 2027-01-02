@@ -15,9 +15,10 @@
 //       3) bitset_create(0)：word_count == 0 时 words 指针仍保证有效
 //          （分配至少 1 个字），all/any/not/shift 等函数对空位集定义良好；
 //       4) bitset_and/or/xor 对 result 容量小于输入的防御性截断。
-//   - u64 乘法/移位语义依赖回绕：构建必须以 kaulac --release 生成 C
-//     （debug 代码生成的溢出护栏会拦截合法的哈希/回绕运算，见
-//     toolkit_build.py 注释）。
+//   - 每个函数标注 #[no_kmm]（本模块自己用 kmm_v4_global_alloc /
+//     kmm_v4_global_free 成套管理内存，不要编译器插入 KMM 作用域与自动回收）
+//     与 #[wrapping]（u64 回绕是算法语义，debug 溢出护栏会拦截合法回绕）。
+//     因此 debug 与 --release 两种构建都能正确运行。
 //   - 内存策略：bitset_create/bitset_copy/bitset_to_string 返回的对象
 //     会逃逸出函数作用域，必须走幸存段 kmm_v4_global_alloc（作用域
 //     bump 区在 return 时整体回卷，逃逸对象会悬垂）；销毁走
@@ -58,6 +59,8 @@ struct Bitset {
 // ── 内部工具 ───────────────────────────────────────────────────
 
 // 分配至少 1 个字，保证 words 永远有效（word_count == 0 时占位）
+#[no_kmm]
+#[wrapping]
 fn alloc_word_bytes(word_count: u64) -> Size {
     if word_count == 0 {
         return as<Size>(8)
@@ -65,14 +68,20 @@ fn alloc_word_bytes(word_count: u64) -> Size {
     return as<Size>(word_count * 8)
 }
 
+#[no_kmm]
+#[wrapping]
 fn word_index(idx: u64) -> u64 {
     return idx / WORD_BITS
 }
 
+#[no_kmm]
+#[wrapping]
 fn bit_index(idx: u64) -> u64 {
     return idx % WORD_BITS
 }
 
+#[no_kmm]
+#[wrapping]
 fn bit_mask(idx: u64) -> u64 {
     return as<u64>(1) << bit_index(idx)
 }
@@ -80,6 +89,8 @@ fn bit_mask(idx: u64) -> u64 {
 // 尺寸不变式：最后一个字的补齐位（size 之后的填充位）恒为 0。
 // 所有可能把 1 写进补齐位的操作（set_all(true)、shift）收尾时必须调用。
 // 这让 count/find 等逐字扫描的函数无需逐位判断即得正确结果。
+#[no_kmm]
+#[wrapping]
 fn clear_padding(bs: Bitset*) {
     if bs == null || bs.word_count == 0 {
         return
@@ -93,6 +104,8 @@ fn clear_padding(bs: Bitset*) {
 
 // ── 公开 API（与 bitset.h 原型逐字对齐） ─────────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_create(size: Size) -> Bitset* {
     Bitset* bs = as<Bitset*>(std.memory.kmm_v4_global_alloc(sizeof(Bitset)))
     if bs == null {
@@ -109,6 +122,8 @@ pub fn bitset_create(size: Size) -> Bitset* {
     return bs
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_destroy(bs: Bitset*) {
     if bs == null {
         return
@@ -117,6 +132,8 @@ pub fn bitset_destroy(bs: Bitset*) {
     std.memory.kmm_v4_global_free(bs)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_copy(bs: const Bitset*) -> Bitset* {
     if bs == null {
         return null
@@ -129,6 +146,8 @@ pub fn bitset_copy(bs: const Bitset*) -> Bitset* {
     return cp
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_size(bs: const Bitset*) -> Size {
     if bs == null {
         return as<Size>(0)
@@ -136,6 +155,8 @@ pub fn bitset_size(bs: const Bitset*) -> Size {
     return as<Size>(bs.size)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_count(bs: const Bitset*) -> Size {
     if bs == null {
         return as<Size>(0)
@@ -153,6 +174,8 @@ pub fn bitset_count(bs: const Bitset*) -> Size {
     return as<Size>(count)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_get(bs: const Bitset*, index: Size) -> bool {
     if bs == null || as<u64>(index) >= bs.size {
         return false
@@ -161,6 +184,8 @@ pub fn bitset_get(bs: const Bitset*, index: Size) -> bool {
     return (bs.words[word_index(i)] >> bit_index(i)) & 1 == 1
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_set(bs: Bitset*, index: Size, value: bool) {
     if bs == null || as<u64>(index) >= bs.size {
         return
@@ -174,6 +199,8 @@ pub fn bitset_set(bs: Bitset*, index: Size, value: bool) {
     }
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_set_all(bs: Bitset*, value: bool) {
     if bs == null {
         return
@@ -186,14 +213,20 @@ pub fn bitset_set_all(bs: Bitset*, value: bool) {
     clear_padding(bs)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_set_bit(bs: Bitset*, index: Size) {
     bitset_set(bs, index, true)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_clear_bit(bs: Bitset*, index: Size) {
     bitset_set(bs, index, false)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_toggle_bit(bs: Bitset*, index: Size) -> bool {
     if bs == null || as<u64>(index) >= bs.size {
         return false
@@ -203,6 +236,8 @@ pub fn bitset_toggle_bit(bs: Bitset*, index: Size) -> bool {
     return bitset_get(bs, index)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_all(bs: const Bitset*) -> bool {
     if bs == null {
         return false
@@ -225,6 +260,8 @@ pub fn bitset_all(bs: const Bitset*) -> bool {
     return (bs.words[bs.word_count - 1] & mask) == mask
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_any(bs: const Bitset*) -> bool {
     if bs == null {
         return false
@@ -239,11 +276,15 @@ pub fn bitset_any(bs: const Bitset*) -> bool {
     return false
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_none(bs: const Bitset*) -> bool {
     return !bitset_any(bs)
 }
 
 // 集合运算的公共骨架：对 [0, min_words) 逐字执行 op，返回实际处理的字数
+#[no_kmm]
+#[wrapping]
 fn common_words(a: const Bitset*, b: const Bitset*, result: Bitset*) -> u64 {
     u64 min_words = a.word_count
     if b.word_count < min_words {
@@ -256,6 +297,8 @@ fn common_words(a: const Bitset*, b: const Bitset*, result: Bitset*) -> u64 {
     return min_words
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_and(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     if result == null || a == null || b == null {
         return
@@ -268,6 +311,8 @@ pub fn bitset_and(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     }
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_or(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     if result == null || a == null || b == null {
         return
@@ -301,6 +346,8 @@ pub fn bitset_or(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     }
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_xor(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     if result == null || a == null || b == null {
         return
@@ -313,6 +360,8 @@ pub fn bitset_xor(result: Bitset*, a: const Bitset*, b: const Bitset*) {
     }
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_not(result: Bitset*, a: const Bitset*) {
     if result == null || a == null {
         return
@@ -337,6 +386,8 @@ pub fn bitset_not(result: Bitset*, a: const Bitset*) {
     result.words[n - 1] = (ALL_ONES ^ a.words[n - 1]) & mask
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_shift_left(bs: Bitset*, n: Size) {
     if bs == null || as<u64>(n) == 0 {
         return
@@ -376,6 +427,8 @@ pub fn bitset_shift_left(bs: Bitset*, n: Size) {
     clear_padding(bs)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_shift_right(bs: Bitset*, n: Size) {
     if bs == null || as<u64>(n) == 0 {
         return
@@ -415,6 +468,8 @@ pub fn bitset_shift_right(bs: Bitset*, n: Size) {
     clear_padding(bs)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_find_first_set(bs: const Bitset*) -> Size {
     if bs == null {
         return as<Size>(SIZE_NPOS)
@@ -435,6 +490,8 @@ pub fn bitset_find_first_set(bs: const Bitset*) -> Size {
     return as<Size>(SIZE_NPOS)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_find_last_set(bs: const Bitset*) -> Size {
     if bs == null {
         return as<Size>(SIZE_NPOS)
@@ -455,6 +512,8 @@ pub fn bitset_find_last_set(bs: const Bitset*) -> Size {
     return as<Size>(SIZE_NPOS)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_find_next_set(bs: const Bitset*, start: Size) -> Size {
     if bs == null || as<u64>(start) >= bs.size {
         return as<Size>(SIZE_NPOS)
@@ -469,6 +528,8 @@ pub fn bitset_find_next_set(bs: const Bitset*, start: Size) -> Size {
     return as<Size>(SIZE_NPOS)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_resize(bs: Bitset*, new_size: Size) {
     if bs == null {
         return
@@ -496,6 +557,8 @@ pub fn bitset_resize(bs: Bitset*, new_size: Size) {
     bs.word_count = new_word_count
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn bitset_to_string(bs: const Bitset*) -> char* {
     if bs == null {
         return null

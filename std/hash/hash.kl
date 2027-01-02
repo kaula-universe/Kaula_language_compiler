@@ -21,8 +21,9 @@
 //         std.string.string_create 从临时缓冲构造（SSO 感知，语义一致）；
 //       · 流式上下文走幸存段分配（ctx_create 返回值逃逸作用域），销毁时
 //         清零敏感状态后真正归还内存（原 C 版 kmm_v4_free 为空操作）。
-//   - u64/u32 回绕运算依赖：构建必须以 kaulac --release 生成 C（debug
-//     溢出护栏会拦截合法的哈希回绕运算，同 bitset.kl / random.kl）。
+//   - 每个函数标注 #[no_kmm]（显式幸存段分配，无编译器 KMM 作用域）与
+//     #[wrapping]（u64/u32 回绕是哈希/CRC 的算法语义，debug 溢出护栏会拦截
+//     合法回绕）；因此 debug 与 --release 两种构建都能正确运行。
 
 import std.memory
 import std.string
@@ -137,11 +138,15 @@ u64 SHA512_K[80] = [
 
 // ── 内部工具：带偏移大端读写 ─────────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn be32_read_at(p: const u8*, off: u64) -> u32 {
     return (as<u32>(p[off + 0]) << 24) | (as<u32>(p[off + 1]) << 16) |
            (as<u32>(p[off + 2]) << 8) | as<u32>(p[off + 3])
 }
 
+#[no_kmm]
+#[wrapping]
 fn be32_write_at(p: u8*, off: u64, v: u32) {
     p[off + 0] = as<u8>(v >> 24)
     p[off + 1] = as<u8>(v >> 16)
@@ -149,6 +154,8 @@ fn be32_write_at(p: u8*, off: u64, v: u32) {
     p[off + 3] = as<u8>(v)
 }
 
+#[no_kmm]
+#[wrapping]
 fn be64_read_at(p: const u8*, off: u64) -> u64 {
     return (as<u64>(p[off + 0]) << 56) | (as<u64>(p[off + 1]) << 48) |
            (as<u64>(p[off + 2]) << 40) | (as<u64>(p[off + 3]) << 32) |
@@ -156,6 +163,8 @@ fn be64_read_at(p: const u8*, off: u64) -> u64 {
            (as<u64>(p[off + 6]) << 8) | as<u64>(p[off + 7])
 }
 
+#[no_kmm]
+#[wrapping]
 fn be64_write_at(p: u8*, off: u64, v: u64) {
     p[off + 0] = as<u8>(v >> 56)
     p[off + 1] = as<u8>(v >> 48)
@@ -169,6 +178,8 @@ fn be64_write_at(p: u8*, off: u64, v: u64) {
 
 // ── 内部工具：hex 编码 ─────────────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn hex_char(nib: u8) -> u8 {
     if nib < 10 {
         return as<u8>(48 + nib)                    // '0' + nib
@@ -177,6 +188,8 @@ fn hex_char(nib: u8) -> u8 {
 }
 
 // 字节序列 → 小写 hex String（经 std.string.string_create，SSO 感知）
+#[no_kmm]
+#[wrapping]
 fn bytes_to_hex(data: const u8*, n: u64) -> String {
     u64 total = n * 2
     char* buf = as<char*>(std.memory.kmm_v4_malloc(as<Size>(total + 1)))
@@ -201,10 +214,14 @@ fn bytes_to_hex(data: const u8*, n: u64) -> String {
 
 // ── SHA-1（FIPS 180-4） ────────────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn sha1_rotr(x: u32, n: u64) -> u32 {
     return (x >> as<u32>(n)) | (x << as<u32>(32 - n))
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha1_transform(state: u32*, block: const u8*, off: u64) {
     u32 w[80]
     u64 i = 0
@@ -255,6 +272,8 @@ fn sha1_transform(state: u32*, block: const u8*, off: u64) {
     state[4] = state[4] + e
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha1_init_core(state: u32*, bit_count: u64*) {
     state[0] = SHA1_H0_0
     state[1] = SHA1_H0_1
@@ -264,6 +283,8 @@ fn sha1_init_core(state: u32*, bit_count: u64*) {
     *bit_count = 0
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha1_update_core(state: u32*, bit_count: u64*, buffer: u8*, buf_len: u64*,
                     data: const u8*, len: u64) {
     *bit_count = *bit_count + len * 8
@@ -308,6 +329,8 @@ fn sha1_update_core(state: u32*, bit_count: u64*, buffer: u8*, buf_len: u64*,
     }
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha1_final_core(state: u32*, bit_count: u64, buffer: u8*, buf_len: u64, out: u8*) {
     u64 pad_len = buf_len
     buffer[pad_len] = 0x80
@@ -337,6 +360,8 @@ fn sha1_final_core(state: u32*, bit_count: u64, buffer: u8*, buf_len: u64, out: 
 
 // ── SHA-512 / SHA-384（FIPS 180-4） ─────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn sha512_transform(state: u64*, block: const u8*, off: u64) {
     u64 w[80]
     u64 i = 0
@@ -389,10 +414,14 @@ fn sha512_transform(state: u64*, block: const u8*, off: u64) {
     state[7] = state[7] + h
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha512_rotr(x: u64, n: u64) -> u64 {
     return (x >> n) | (x << (64 - n))
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha512_init_core(state: u64*, bit_count: u64*, is_384: bool) {
     if is_384 {
         state[0] = SHA384_H0_0
@@ -416,6 +445,8 @@ fn sha512_init_core(state: u64*, bit_count: u64*, is_384: bool) {
     *bit_count = 0
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha512_update_core(state: u64*, bit_count: u64*, buffer: u8*, buf_len: u64*,
                       data: const u8*, len: u64) {
     *bit_count = *bit_count + len * 8
@@ -457,6 +488,8 @@ fn sha512_update_core(state: u64*, bit_count: u64*, buffer: u8*, buf_len: u64*,
     }
 }
 
+#[no_kmm]
+#[wrapping]
 fn sha512_final_core(state: u64*, bit_count: u64, buffer: u8*, buf_len: u64,
                      out: u8*, is_384: bool) {
     u64 out_words = 8
@@ -493,6 +526,8 @@ fn sha512_final_core(state: u64*, bit_count: u64, buffer: u8*, buf_len: u64,
 
 // ── CRC-64/XZ（ECMA-182，反射） ─────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn crc64_compute(data: CConstVoid, len: Size) -> u64 {
     const u8* p = as<const u8*>(data)
     u64 crc = CRC64_INIT
@@ -516,6 +551,8 @@ pub fn crc64_compute(data: CConstVoid, len: Size) -> u64 {
 
 // ── 公开 API（与 hash_ext.h 原型逐字对齐） ────────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_hash(data: CConstVoid, len: Size) -> SHA1Digest {
     SHA1Digest result
     u32 state[5]
@@ -531,11 +568,15 @@ pub fn sha1_hash(data: CConstVoid, len: Size) -> SHA1Digest {
     return result
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_hex(data: CConstVoid, len: Size) -> String {
     SHA1Digest d = sha1_hash(data, len)
     return bytes_to_hex(&d.digest[0], 20)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha384_hash(data: CConstVoid, len: Size) -> SHA384Digest {
     SHA384Digest result
     u64 state[8]
@@ -551,11 +592,15 @@ pub fn sha384_hash(data: CConstVoid, len: Size) -> SHA384Digest {
     return result
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha384_hex(data: CConstVoid, len: Size) -> String {
     SHA384Digest d = sha384_hash(data, len)
     return bytes_to_hex(&d.digest[0], 48)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_hash(data: CConstVoid, len: Size) -> SHA512Digest {
     SHA512Digest result
     u64 state[8]
@@ -571,17 +616,23 @@ pub fn sha512_hash(data: CConstVoid, len: Size) -> SHA512Digest {
     return result
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_hex(data: CConstVoid, len: Size) -> String {
     SHA512Digest d = sha512_hash(data, len)
     return bytes_to_hex(&d.digest[0], 64)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn crc64_hash(data: CConstVoid, len: Size) -> CRC64Digest {
     CRC64Digest d
     d.hash = crc64_compute(data, len)
     return d
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn crc64_hex(data: CConstVoid, len: Size) -> String {
     u64 h = crc64_compute(data, len)
     char* buf = as<char*>(std.memory.kmm_v4_malloc(as<Size>(17)))
@@ -600,6 +651,8 @@ pub fn crc64_hex(data: CConstVoid, len: Size) -> String {
 
 // ── HMAC-SHA512（RFC 2104，块大小 128） ─────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn hmac_sha512_core(key: const u8*, key_len: u64,
                     data: const u8*, data_len: u64,
                     out: u8*) {
@@ -655,6 +708,8 @@ fn hmac_sha512_core(key: const u8*, key_len: u64,
     memset(as<CVoid>(&inner[0]), as<CInt>(0), as<Size>(64))
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn hmac_sha512(key: CConstVoid, key_len: Size,
                    data: CConstVoid, data_len: Size,
                    out: u8*) {
@@ -662,6 +717,8 @@ pub fn hmac_sha512(key: CConstVoid, key_len: Size,
                      as<const u8*>(data), as<u64>(data_len), out)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn hmac_sha512_hex(key: CConstVoid, key_len: Size,
                        data: CConstVoid, data_len: Size) -> String {
     u8 out[64]
@@ -672,6 +729,8 @@ pub fn hmac_sha512_hex(key: CConstVoid, key_len: Size,
 
 // ── PBKDF2-HMAC-SHA512（RFC 8018，hLen=64） ─────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn pbkdf2_sha512(password: CConstVoid, pw_len: Size,
                      salt: CConstVoid, salt_len: Size,
                      iterations: CInt, out: u8*, out_len: Size) {
@@ -741,6 +800,8 @@ pub fn pbkdf2_sha512(password: CConstVoid, pw_len: Size,
 
 // ── 流式上下文 ─────────────────────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_ctx_create() -> HashSHA1Context* {
     HashSHA1Context* ctx = as<HashSHA1Context*>(std.memory.kmm_v4_global_alloc(sizeof(HashSHA1Context)))
     if ctx == null {
@@ -751,6 +812,8 @@ pub fn sha1_ctx_create() -> HashSHA1Context* {
     return ctx
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_ctx_update(ctx: HashSHA1Context*, data: CConstVoid, len: Size) {
     if ctx == null || data == null || as<u64>(len) == 0 {
         return
@@ -759,6 +822,8 @@ pub fn sha1_ctx_update(ctx: HashSHA1Context*, data: CConstVoid, len: Size) {
                      as<const u8*>(data), as<u64>(len))
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_ctx_final(ctx: HashSHA1Context*) -> SHA1Digest {
     SHA1Digest result
     if ctx == null {
@@ -770,6 +835,8 @@ pub fn sha1_ctx_final(ctx: HashSHA1Context*) -> SHA1Digest {
     return result
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha1_ctx_destroy(ctx: HashSHA1Context*) {
     if ctx == null {
         return
@@ -790,6 +857,8 @@ pub fn sha1_ctx_destroy(ctx: HashSHA1Context*) {
     std.memory.kmm_v4_global_free(ctx)
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_ctx_create() -> HashSHA512Context* {
     HashSHA512Context* ctx = as<HashSHA512Context*>(std.memory.kmm_v4_global_alloc(sizeof(HashSHA512Context)))
     if ctx == null {
@@ -800,6 +869,8 @@ pub fn sha512_ctx_create() -> HashSHA512Context* {
     return ctx
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_ctx_update(ctx: HashSHA512Context*, data: CConstVoid, len: Size) {
     if ctx == null || data == null || as<u64>(len) == 0 {
         return
@@ -808,6 +879,8 @@ pub fn sha512_ctx_update(ctx: HashSHA512Context*, data: CConstVoid, len: Size) {
                        as<const u8*>(data), as<u64>(len))
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_ctx_final(ctx: HashSHA512Context*) -> SHA512Digest {
     SHA512Digest result
     if ctx == null {
@@ -819,6 +892,8 @@ pub fn sha512_ctx_final(ctx: HashSHA512Context*) -> SHA512Digest {
     return result
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn sha512_ctx_destroy(ctx: HashSHA512Context*) {
     if ctx == null {
         return
@@ -840,6 +915,8 @@ pub fn sha512_ctx_destroy(ctx: HashSHA512Context*) {
 
 // ── 按算法名分派 ───────────────────────────────────────────────
 
+#[no_kmm]
+#[wrapping]
 fn cstr_eq_buf(s: CStr, expected: const u8*, n: u64) -> bool {
     u64 i = 0
     while i < n {
@@ -851,6 +928,8 @@ fn cstr_eq_buf(s: CStr, expected: const u8*, n: u64) -> bool {
     return s[n] == 0
 }
 
+#[no_kmm]
+#[wrapping]
 pub fn hash_compute(algorithm: CStr, data: CConstVoid, len: Size) -> String {
     if algorithm == null {
         return std.string.create("")

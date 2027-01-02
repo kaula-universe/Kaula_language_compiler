@@ -5378,6 +5378,10 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		cPath        string
 		objPath      string
 		needsRebuild bool
+		// stampSrc 是指纹/缓存判据的“源文件”（空 = 用 cPath）。
+		// 自举模块的 cPath 是由 .kl 生成的产物，判据必须是 .kl 本身：
+		// 否则上一轮生成的 C 决定指纹，改 .kl 会被静默忽略。
+		stampSrc string
 	}
 	var moduleSources []moduleSource
 
@@ -5419,6 +5423,47 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 		for _, stdPath := range searchPaths {
 			moduleDir := filepath.Join(stdPath, moduleDirName)
 			if _, err := os.Stat(moduleDir); err == nil {
+				// 自举模块：目录内存在 <dir>.kl（std/bitset/bitset.kl 等）时，
+				// 以它生成的 C 代替该目录全部 .c —— 标准库只剩一套实现，
+				// 不再依赖「同名 C 与 .kl 两个实现永远保持同步」。
+				if klPath := stdBootstrapKLPath(moduleDir); klPath != "" {
+					base := filepath.Base(moduleDir)
+					objName := moduleDirName + "_" + base + ".o"
+					if isFreeModule {
+						objName = "fs_" + objName
+					}
+					objFullPath := filepath.Join(objectCacheDir, objName)
+					bootStamp := moduleObjectStamp(compilerCmd, compilerPrefix, optLevel, klPath, moduleSemanticDefines, cfgCFlags(cfg), isFreestanding, bootArchArgs(cfg)...)
+					needsRebuild := true
+					if kInfo, kErr := os.Stat(klPath); kErr == nil {
+						if oInfo, oErr := os.Stat(objFullPath); oErr == nil &&
+							!oInfo.ModTime().Before(kInfo.ModTime()) &&
+							objectStampMatches(objFullPath, bootStamp) {
+							needsRebuild = false
+						}
+					}
+					cPath := klPath
+					if needsRebuild {
+						cCode, gErr := compileStdBootstrapModuleToC(klPath, stdlibConfig, cfg)
+						if gErr != nil {
+							return fmt.Errorf("std 自举模块 %s 生成 C 失败: %w", klPath, gErr)
+						}
+						genPath := objFullPath + ".klgen.c"
+						if old, rErr := os.ReadFile(genPath); rErr != nil || string(old) != cCode {
+							if wErr := os.WriteFile(genPath, []byte(cCode), 0644); wErr != nil {
+								return fmt.Errorf("写入自举生成 C 失败 (%s): %w", genPath, wErr)
+							}
+						}
+						cPath = genPath
+					}
+					moduleSources = append(moduleSources, moduleSource{
+						cPath:        cPath,
+						objPath:      objFullPath,
+						needsRebuild: needsRebuild,
+						stampSrc:     klPath,
+					})
+					continue
+				}
 				entries, _ := os.ReadDir(moduleDir)
 				for _, entry := range entries {
 					if !entry.IsDir() && filepath.Ext(entry.Name()) == ".c" {
@@ -5492,7 +5537,11 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 			}
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(cPath, objPath string) {
+			stampSrc := ms.stampSrc
+			if stampSrc == "" {
+				stampSrc = ms.cPath
+			}
+			go func(cPath, objPath, stampPath string) {
 				defer wg.Done()
 				defer func() { <-sem }()
 
@@ -5503,7 +5552,7 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 				// 单独重跑又好了。这里做两件事把这一类瞬时失败吃掉：
 				//   1) 每次编译前确保目录还在（开头只 MkdirAll 过一次）
 				//   2) 失败后退避重试两次
-				objStamp := moduleObjectStamp(compilerCmd, compilerPrefix, optLevel, cPath, moduleSemanticDefines, cfgCFlags(cfg), isFreestanding, bootArchArgs(cfg)...)
+				objStamp := moduleObjectStamp(compilerCmd, compilerPrefix, optLevel, stampPath, moduleSemanticDefines, cfgCFlags(cfg), isFreestanding, bootArchArgs(cfg)...)
 				// 保留真正执行的最后一条命令，失败时原样打出来。
 				// 这里不能再自己拼一个"看起来差不多"的命令：之前是
 				// compilerCommand(cmd, "-c", optLevel, cPath, "-o", objPath)，
@@ -5576,7 +5625,7 @@ func compileCCodePlan(cFile, outputFile, workDir string, usedModules []string, c
 						"  "+filepath.Base(cPath), ranCmd, err, []byte(output)))
 					errMu.Unlock()
 				}
-			}(ms.cPath, ms.objPath)
+			}(ms.cPath, ms.objPath, stampSrc)
 		}
 		wg.Wait()
 

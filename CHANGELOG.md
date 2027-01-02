@@ -12,6 +12,36 @@
 ## [Unreleased]
 
 ### Added
+- **`#[wrapping]` 函数属性：函数体内整数算术按回绕语义**（不发射 debug 溢出 /
+  窄类型截断护栏）。Kaula debug 给 `+ - *` 与窄类型赋值加了运行期护栏
+  （`kaula_add_i64` / `kaula_trunc_chk_u32`…），对业务代码是保护，但对
+  哈希/CRC/PRNG/位运算这类**算法本身依赖模 2^N 回绕**的代码是硬阻断（合法运算
+  被 abort，只能整体切 `--release`）。属性把「关护栏」精确限定在被标记函数：
+  `FunctionGenerator.GenerateFunctionStatement` 入口按 `ast.HasAttribute(stmt.Attributes,
+  "wrapping")` 关 `enableOverflowCheck` 并 `defer` 恢复（退出即还原，不污染后续
+  函数；嵌套函数随外层）；属性只影响代码生成，不改类型系统与数值表示。
+  测试：`codegen/wrapping_attr_test.go`（3 用例：算术护栏关闭/兄弟函数保留、
+  窄化截断关闭、四次函数交替标记验证作用域恢复无泄漏）。文档：`docs/attributes.md`
+  新增 `#[wrapping]` 章节、`docs/pointer-bounds.md` 兼容性契约补一行。
+- **std 自举模块改为一套实现（kaulac 按需编译 std 对象走 `.kl`）**：
+  kaulac 收集 std 模块源时，目录内存在 `<dir>.kl`（`std/bitset/bitset.kl` 等）
+  即以它生成的 C 代替该目录全部 `.c`（`compileCCodePlan` 新增分支 +
+  `cmd/kaulac/std_bootstrap.go`：`stdBootstrapKLPath` / `compileStdBootstrapModuleToC`
+  走 parse（跳过 main 检查）→ sema（库模式）→ 同源 AST 优化 → codegen
+  `TUMode="definition"`（不生成 main））。生成的 C 落
+  `cache/std-objects/.../<module>_<dir>.o.klgen.c`（内容变化才重写），编译命令与
+  普通 std 模块 `.c` 完全一致；缓存判据经新增的 `moduleSource.stampSrc` 绑定到
+  **`.kl` 的内容摘要**（不是生成的 C，否则改 `.kl` 反而不重建）。
+  自举模块函数统一标注 `#[no_kmm]`（显式 `kmm_v4_global_alloc` 管理，不要编译器
+  插 KMM 作用域——同时消除原 return-escape 误报）+ `#[wrapping]`（回绕算术），
+  因此 **debug 与 --release 双模式都能跑**（`scripts/run_tests.py` 原先为这三份
+  语料加的 `RELEASE_TESTS` 特例已删除）。行为差异验证：100 位 bitset
+  `set_all(true)` 后 `count` 为 100（自举版），旧 C 版给 128。
+  测试：`cmd/kaulac/std_bootstrap_test.go`（`stdBootstrapKLPath` 识别/普通目录
+  不误判/不存在目录、三模块独立生成 C 含核心符号且无 `main` 且不发射溢出护栏、
+  缺失 `.kl` 报错）；`test/std_bootstrap_*` 三份语料 debug+release 全过；
+  `scripts/run_tests.py --quick` 206/206。文档：`docs/std-bootstrap.md` §4/§6
+  重写为「一套实现」并补 `#[no_kmm]`+`#[wrapping]` 说明与新增模块清单。
 - **标准库纯算法模块自举（std.bitset / std.random / std.hash）**：`bootstrap/std-pure-algo`
   分支把三个模块的纯算法实现改用 Kaula 重写，与原 C 实现逐字对齐 ABI
   （同名符号、同布局结构体、同原型，`size_t`/`int`/`const void*` 经 `adopt`

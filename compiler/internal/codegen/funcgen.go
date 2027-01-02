@@ -280,6 +280,23 @@ func (fg *FunctionGenerator) needsKMMScopeNonSOR(bodyCode string) bool {
 }
 
 func (fg *FunctionGenerator) GenerateFunctionStatement(stmt *ast.FunctionStatement) string {
+	// #[wrapping]：本函数体内整数算术按**回绕语义**（不发射 debug 溢出/窄化
+	// 截断护栏），等价于 C 的无符号回绕 / Rust 的 wrapping_* 系列。
+	//
+	// 为什么需要：Kaula debug 模式给 + - * 与窄类型赋值加了运行期护栏
+	// （kaula_add_i64 / kaula_trunc_chk_u32 …），对普通业务代码是保护，
+	// 但对哈希、CRC、PRNG、位运算这类**算法本身依赖模 2^N 回绕**的代码
+	// 是硬阻断——合法运算会被护栏 abort，只能退回 --release。加本属性后
+	// 这类函数在 debug 构建里也能正确执行，同时护栏对其它函数照旧生效。
+	//
+	// 作用域：整个函数体（含嵌套函数体，因为嵌套函数在生成时也进本开关
+	// 的持续时间段；defer 恢复外层值，嵌套 #[wrapping] 不会泄漏到外面）。
+	prevOverflowCheck := fg.codegen.enableOverflowCheck
+	if ast.HasAttribute(stmt.Attributes, "wrapping") {
+		fg.codegen.enableOverflowCheck = false
+	}
+	defer func() { fg.codegen.enableOverflowCheck = prevOverflowCheck }()
+
 	// conc fn: 并发函数，生成 Frame 结构体 + resume 函数
 	if stmt.IsConcurrent {
 		return fg.generateConcurrentFunction(stmt)
